@@ -579,19 +579,24 @@ public final class Inkling2BytesRows: @unchecked Sendable {
                 bytes_mma_1pair(acc, p0, ub.x, vb.x); bytes_mma_1pair(acc, p1, ub.y, vb.y);
                 bytes_mma_1pair(acc, p2, ub.z, vb.z); bytes_mma_1pair(acc, p3, ub.w, vb.w);
             }
+            inline void bytes_pre_mma_clean_2x(
+                thread simdgroup_float8x8& a0, thread simdgroup_float8x8& a1,
+                uint4 wA, uint2 wB, uint b2, bfloat4 ub, bfloat4 vb) {
+                bytes_mma_1pair(a0, (wA.x & 0x87FF87FFu) + b2, ub.x, vb.x);
+                bytes_mma_1pair(a1, (wA.w & 0x87FF87FFu) + b2, ub.x, vb.x);
+                bytes_mma_1pair(a0, (wA.y & 0x87FF87FFu) + b2, ub.y, vb.y);
+                bytes_mma_1pair(a1, (wB.x & 0x87FF87FFu) + b2, ub.y, vb.y);
+                bytes_mma_1pair(a0, (wA.z & 0x87FF87FFu) + b2, ub.z, vb.z);
+                bytes_mma_1pair(a1, (wB.y & 0x87FF87FFu) + b2, ub.z, vb.z);
+                bytes_mma_1pair(a0, bytes_pre_q67(wA.x, wA.y, wA.z) + b2, ub.w, vb.w);
+                bytes_mma_1pair(a1, bytes_pre_q67(wA.w, wB.x, wB.y) + b2, ub.w, vb.w);
+            }
             inline void bytes_pre_mma_2x(
                 thread simdgroup_float8x8& a0, thread simdgroup_float8x8& a1,
                 uint4 wA, uint2 wB, uint tag, uint fallback, const device uint* esc, const device uint* offs,
                 uint row0, uint d1, uint k0, uint b2, bfloat4 ub, bfloat4 vb) {
                 if (__builtin_expect(tag == 0u, 1)) {
-                    bytes_mma_1pair(a0, (wA.x & 0x87FF87FFu) + b2, ub.x, vb.x);
-                    bytes_mma_1pair(a1, (wA.w & 0x87FF87FFu) + b2, ub.x, vb.x);
-                    bytes_mma_1pair(a0, (wA.y & 0x87FF87FFu) + b2, ub.y, vb.y);
-                    bytes_mma_1pair(a1, (wB.x & 0x87FF87FFu) + b2, ub.y, vb.y);
-                    bytes_mma_1pair(a0, (wA.z & 0x87FF87FFu) + b2, ub.z, vb.z);
-                    bytes_mma_1pair(a1, (wB.y & 0x87FF87FFu) + b2, ub.z, vb.z);
-                    bytes_mma_1pair(a0, bytes_pre_q67(wA.x, wA.y, wA.z) + b2, ub.w, vb.w);
-                    bytes_mma_1pair(a1, bytes_pre_q67(wA.w, wB.x, wB.y) + b2, ub.w, vb.w);
+                    bytes_pre_mma_clean_2x(a0, a1, wA, wB, b2, ub, vb);
                 } else {
                     const uint correction = tag == fallback ? 0u : 15u + tag;
                     bytes_pre_mma_esc_row(a0, wA.x, wA.y, wA.z, b2, correction, esc, offs, row0, k0, ub, vb);
@@ -925,7 +930,7 @@ public final class Inkling2BytesRows: @unchecked Sendable {
             """)
 
     /// Builds tile-interleaved NR=2 Pre-Add `packedPreTile` `[numTiles, NSB, 192]` + uniform
-    /// `escMask` `[numTiles, SK]` and GPU self-verifies every word and mask bit against `packed`.
+    /// `escMask` `[numTiles, SK]` and GPU self-verifies packed words and escape tags.
     fileprivate static func buildPreTile2GPU(
         packed: MLXArray, original: MLXArray, base: Int, k: Int, sk: Int, sizes: [Int]
     ) -> (tiled: MLXArray, escMask: MLXArray, mismatches: MLXArray, numTiles: Int) {
@@ -1076,7 +1081,13 @@ bool bad = (any(a != ea) || any(b != eb));
 // Independently validate the effective exponent against the source.
 const uint bits = nsb <= 10u * sk ? 3u : (nsb <= 16u * sk ? 2u : 1u);
 const uint search = (1u << bits) - 1u, base = prm[3];
-const uint tag = (escMask[tile * sk + (s % sk)] >> ((s / sk) * bits)) & search;
+const uint tags = escMask[tile * sk + (s % sk)];
+const uint tag = (tags >> ((s / sk) * bits)) & search;
+if (lane == 0u && s < sk) {
+    // The decode prefix uses the word as its loop bound.
+    const uint used = ((nsb - 1u - s) / sk + 1u) * bits;
+    if (used < 32u && (tags >> used) != 0u) bad = true;
+}
 if (bits == 1u || !anyE) {
     if (tag != uint(anyE)) bad = true;
 } else {
@@ -1436,6 +1447,53 @@ if constexpr (NR == 2) {
 """,
         header: header)
 
+    private static func preTileLoops(rowDelta: String, loadInputs: String) -> String {
+        let loadStep = """
+        uint4 nA = uint4(0u); uint2 nB = uint2(0u);
+        if (s + SK < NSB) {
+            tp += SK * 192u;
+            nA = ((const device uint4*)tp)[lane];
+            nB = ((const device uint2*)(tp + 128u))[lane];
+        }
+        \(loadInputs)
+        """
+        return """
+        // The verified tag word is uniform in each SIMD group and has no unused bits set.
+        int s = ks;
+        #pragma clang loop unroll(disable)
+        for (; em != 0u; s += SK) {
+            \(loadStep)
+            bytes_pre_mma_2x(a0, a1, wA, wB, em & SEARCH_TAG, SEARCH_TAG,
+                esc, offs, wrow0, \(rowDelta), uint(s) * 32u + sub * 8u, B2, ub, vb);
+            wA = nA; wB = nB; em >>= STEP_BITS;
+        }
+        #pragma clang loop unroll(disable)
+        for (; s < NSB; s += SK) {
+            \(loadStep)
+            bytes_pre_mma_clean_2x(a0, a1, wA, wB, B2, ub, vb);
+            wA = nA; wB = nB;
+        }
+        """
+    }
+
+    private static let segmentedPreInputs = """
+    bfloat4 ub, vb;
+    if constexpr (PAIRED_X) {
+        const uint4 xy = *pairInput; pairInput += SK * 8u;
+        ub = as_type<bfloat4>(ushort4(xy));
+        vb = as_type<bfloat4>(ushort4(xy >> 16u));
+    } else if constexpr (SHUF) {
+        const uint4 xw = *((const device uint4*)xP); xP += SK * 32u;
+        const uint2 mr = as_type<uint2>(ushort4(xw >> sh));
+        ub = as_type<bfloat4>(uint2(simd_shuffle(mr.x, ushort(src01)), simd_shuffle(mr.y, ushort(src01))));
+        vb = as_type<bfloat4>(uint2(simd_shuffle(mr.x, ushort(src01 >> 16)), simd_shuffle(mr.y, ushort(src01 >> 16))));
+    } else {
+        ub = as_type<bfloat4>(ushort4((*((const device uint4*)xp0)) >> sh));
+        vb = xDelta == 0u ? ub : as_type<bfloat4>(ushort4((*((const device uint4*)(xp0 + xDelta))) >> sh));
+        xp0 += SK * 32u;
+    }
+    """
+
     fileprivate static let segmentedPreSource = """
 constexpr int NSB = K / 32;
 constexpr uint B2 = (uint(BASE) * 0x10001u) << 7;
@@ -1482,32 +1540,7 @@ if (ks < NSB) {
     const device uint* tp = packed + (size_t(gtile) * NSB + ks) * 192u;
     uint4 wA = ((const device uint4*)tp)[lane];
     uint2 wB = ((const device uint2*)(tp + 128u))[lane];
-    #pragma clang loop unroll(disable)
-    for (int s = ks; s < NSB; s += SK) {
-        uint4 nA = uint4(0u); uint2 nB = uint2(0u);
-        if (s + SK < NSB) {
-            tp += SK * 192u;
-            nA = ((const device uint4*)tp)[lane];
-            nB = ((const device uint2*)(tp + 128u))[lane];
-        }
-        bfloat4 ub, vb;
-        if constexpr (PAIRED_X) {
-            const uint4 xy = *pairInput; pairInput += SK * 8u;
-            ub = as_type<bfloat4>(ushort4(xy));
-            vb = as_type<bfloat4>(ushort4(xy >> 16u));
-        } else if constexpr (SHUF) {
-            const uint4 xw = *((const device uint4*)xP); xP += SK * 32u;
-            const uint2 mr = as_type<uint2>(ushort4(xw >> sh));
-            ub = as_type<bfloat4>(uint2(simd_shuffle(mr.x, ushort(src01)), simd_shuffle(mr.y, ushort(src01))));
-            vb = as_type<bfloat4>(uint2(simd_shuffle(mr.x, ushort(src01 >> 16)), simd_shuffle(mr.y, ushort(src01 >> 16))));
-        } else {
-            ub = as_type<bfloat4>(ushort4((*((const device uint4*)xp0)) >> sh));
-            vb = xDelta == 0u ? ub : as_type<bfloat4>(ushort4((*((const device uint4*)(xp0 + xDelta))) >> sh));
-            xp0 += SK * 32u;
-        }
-        bytes_pre_mma_2x(a0, a1, wA, wB, em & SEARCH_TAG, SEARCH_TAG, esc, offs, wrow0, d1, uint(s) * 32u + sub * 8u, B2, ub, vb);
-        wA = nA; wB = nB; em >>= STEP_BITS;
-    }
+    \(preTileLoops(rowDelta: "d1", loadInputs: segmentedPreInputs))
 }
 threadgroup float* mine = buf + ks * STRIDE;
 if constexpr (SEG_COMPACT == 1) {
@@ -1988,6 +2021,18 @@ if constexpr (PAREPI) {
         header: transformedHeader,
         ensureRowContiguous: false)
 
+    private static let oProjPrePackedInputs = """
+    const uint4 xy = *pairAtt; pairAtt += SK * 8u;
+    const bfloat4 ub = as_type<bfloat4>(ushort4(xy));
+    const bfloat4 vb = as_type<bfloat4>(ushort4(xy >> 16u));
+    """
+
+    private static let oProjPreInputs = """
+    bfloat4 ub, vb;
+    bytes_load_og_bf16<SHUF, PREGATED>(att, prod, aBase, pBase, a0Base, a1Base,
+        p0Base, p1Base, sameR, sh, src01, s, ub, vb);
+    """
+
     fileprivate static let oProjPostAttnConvPreSource = """
 constexpr int NSB = K / 32;
 constexpr uint B2 = (uint(BASE) * 0x10001u) << 7;
@@ -2036,20 +2081,7 @@ if (ks < NSB) {
     if constexpr (PREPACKED) {
         const device uint4* pairAtt = (const device uint4*)(att + (fn != 0u ? 2u * uint(K) : 0u))
             + uint(ks) * 8u + fm;
-        #pragma clang loop unroll(disable)
-        for (int s = ks; s < NSB; s += SK) {
-            uint4 nA = uint4(0u); uint2 nB = uint2(0u);
-            if (s + SK < NSB) {
-                tp += SK * 192u;
-                nA = ((const device uint4*)tp)[lane];
-                nB = ((const device uint2*)(tp + 128u))[lane];
-            }
-            const uint4 xy = *pairAtt; pairAtt += SK * 8u;
-            const bfloat4 ub = as_type<bfloat4>(ushort4(xy));
-            const bfloat4 vb = as_type<bfloat4>(ushort4(xy >> 16u));
-            bytes_pre_mma_2x(a0, a1, wA, wB, em & SEARCH_TAG, SEARCH_TAG, esc, offs, wrow0, 8u, uint(s) * 32u + sub * 8u, B2, ub, vb);
-            wA = nA; wB = nB; em >>= STEP_BITS;
-        }
+        \(preTileLoops(rowDelta: "8u", loadInputs: oProjPrePackedInputs))
     } else {
         const uint sh = (fm & 1u) ? 16u : 0u;
         const uint xoff = (fm >> 1) * 8u;
@@ -2062,19 +2094,7 @@ if (ks < NSB) {
         const uint p0Base = r0 * uint(PNTOT) + uint(GO) + xoff, p1Base = r1 * uint(PNTOT) + uint(GO) + xoff;
         const uint src01 = uint(bytes_shuf_lane(baseLane, int(r0)))
             | (uint(bytes_shuf_lane(baseLane, int(r1))) << 16);
-        #pragma clang loop unroll(disable)
-        for (int s = ks; s < NSB; s += SK) {
-            uint4 nA = uint4(0u); uint2 nB = uint2(0u);
-            if (s + SK < NSB) {
-                tp += SK * 192u;
-                nA = ((const device uint4*)tp)[lane];
-                nB = ((const device uint2*)(tp + 128u))[lane];
-            }
-            bfloat4 ub, vb;
-            bytes_load_og_bf16<SHUF, PREGATED>(att, prod, aBase, pBase, a0Base, a1Base, p0Base, p1Base, sameR, sh, src01, s, ub, vb);
-            bytes_pre_mma_2x(a0, a1, wA, wB, em & SEARCH_TAG, SEARCH_TAG, esc, offs, wrow0, 8u, uint(s) * 32u + sub * 8u, B2, ub, vb);
-            wA = nA; wB = nB; em >>= STEP_BITS;
-        }
+        \(preTileLoops(rowDelta: "8u", loadInputs: oProjPreInputs))
     }
 }
 threadgroup float* mine = buf + ks * O_STRIDE;
