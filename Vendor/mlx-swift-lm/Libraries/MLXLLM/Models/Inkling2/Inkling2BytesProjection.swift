@@ -1898,7 +1898,30 @@ if constexpr (PAREPI) {
         header: transformedHeader,
         ensureRowContiguous: false)
 
-    fileprivate static let oProjPostAttnConvPreSource = """
+    private static func oProjPostAttnConvPreSource(fourColumns: Bool) -> String {
+        // The four-row pair layout uses columns 0...3, including convolution history.
+        // Both output tiles have two FP32 words per lane in each retained pair.
+        let cols = fourColumns ? 4 : 8
+        let scratch =
+            fourColumns
+            ? "threadgroup float2 pairs[SK * 32];\nthreadgroup float* buf = (threadgroup float*)pairs;"
+            : "threadgroup float buf[SK * 128];"
+        let publish =
+            fourColumns
+            ? """
+            const float2 p0 = float2(a0.thread_elements()[0], a0.thread_elements()[1]);
+            const float2 p1 = float2(a1.thread_elements()[0], a1.thread_elements()[1]);
+            if (fn < 4u) {
+                const uint at = uint(ks) * 32u + fm * 2u + (fn >> 1);
+                pairs[at] = p0;
+                pairs[at + 16u] = p1;
+            }
+            """
+            : """
+            threadgroup float* mine = buf + ks * 128;
+            simdgroup_store(a0, mine, 8); simdgroup_store(a1, mine + 64, 8);
+            """
+        return """
 constexpr int NSB = K / 32;
 constexpr uint B2 = (uint(BASE) * 0x10001u) << 7;
 const uint lane = thread_index_in_simdgroup;
@@ -1910,7 +1933,7 @@ const uint qid = lane >> 2, fm = (qid & 4u) + ((lane >> 1) & 3u), fn = ((qid & 2
 const uint sub = fn >> 1;
 const uint wrow0 = uint(first0) + fm;
 uint em = escMask[gtile * SK + ks];
-threadgroup float buf[SK * 128];
+\(scratch)
 // OHOIST: the epilogue's conv weights, residual and conv-state reads, issued before the K loop.
 float4 oh_c4 = float4(0.0f);
 float oh_hv = 0.0f;
@@ -1983,8 +2006,7 @@ if (ks < NSB) {
         }
     }
 }
-threadgroup float* mine = buf + ks * 128;
-simdgroup_store(a0, mine, 8); simdgroup_store(a1, mine + 64, 8);
+\(publish)
 threadgroup_barrier(mem_flags::mem_threadgroup);
 const int tid = int(thread_index_in_threadgroup);
 if constexpr (PAREPI) {
@@ -1996,7 +2018,7 @@ if constexpr (PAREPI) {
         const bool sib = (L == 3) && (lp[1] != 0.0f);
         const int b = LC == 1 ? r : (r / L);
         const int t = LC == 1 ? 0 : (r % L);
-        const int baseAt = h * 64 + nl * 8;
+        const int baseAt = h * \(cols * 8) + nl * \(cols);
         const float4 c4 = OHOIST ? oh_c4 : ((const device float4*)cw)[n];
         const float norm = 1.0f / metal::precise::sqrt(5.0f);
         const float hv = OHOIST ? oh_hv : (BOUNDARY ? 0.0f : float(hid[size_t(r) * N + n]));
@@ -2012,13 +2034,13 @@ if constexpr (PAREPI) {
             } else {
                 const int atq = baseAt + (r - t) + (q - 3);
                 float vq = buf[atq];
-                for (int s = 1; s < SK; s++) vq += buf[s * 128 + atq];
+                for (int s = 1; s < SK; s++) vq += buf[s * \(cols * 16) + atq];
                 hh[j] = static_cast<bfloat>(vq);
             }
         }
         const int at = baseAt + r;
         float v = buf[at];
-        for (int s = 1; s < SK; s++) v += buf[s * 128 + at];
+        for (int s = 1; s < SK; s++) v += buf[s * \(cols * 16) + at];
         const bfloat h3 = static_cast<bfloat>(v);
         float acc = fma(float(hh[0]), c4.x, 0.0f);
         acc = fma(float(hh[1]), c4.y, acc);
@@ -2042,7 +2064,7 @@ if constexpr (PAREPI) {
     const int L = LC > 0 ? LC : int(lp[0]);
     const bool sib = (L == 3) && (lp[1] != 0.0f);
     const int64_t aps0 = ap_strides[0], aps1 = ap_strides[1], aps2 = ap_strides[2];
-    const int baseAt = h * 64 + nl * 8;
+    const int baseAt = h * \(cols * 8) + nl * \(cols);
     bfloat h0 = bfloat(0), h1 = bfloat(0), h2 = bfloat(0);
     bfloat sh0 = bfloat(0), sh1 = bfloat(0), sh2 = bfloat(0);
     for (int r = 0; r < lr; r++) {
@@ -2056,7 +2078,7 @@ if constexpr (PAREPI) {
         }
         const int at = baseAt + r;
         float v = buf[at];
-        for (int s = 1; s < SK; s++) v += buf[s * 128 + at];
+        for (int s = 1; s < SK; s++) v += buf[s * \(cols * 16) + at];
         const bfloat h3 = static_cast<bfloat>(v);
         float acc = fma(float(h0), c4.x, 0.0f);
         acc = fma(float(h1), c4.y, acc);
@@ -2077,6 +2099,7 @@ if constexpr (PAREPI) {
     }
 }
 """
+    }
 
     /// Tile-interleaved NR=2 PF=1 Pre-Add `oProjPostAttnConv` (`uint4+uint2` coalesced stream,
     /// uniform `escMask` skipping `simd_any`, 0-ULP identical to `oProjPostAttnConvKernel`).
@@ -2084,19 +2107,27 @@ if constexpr (PAREPI) {
         name: "inkling2_bytes_oproj_post_attn_conv_pre",
         inputNames: ["att", "prod", "packed", "esc", "offs", "escMask", "ap", "cw", "hid", "lp", "liveRows"],
         outputNames: ["res", "an"],
-        source: oProjPostAttnConvPreSource,
+        source: oProjPostAttnConvPreSource(fourColumns: false),
         header: transformedHeader,
         ensureRowContiguous: false)
 
     /// Identical to `oProjPostAttnConvPreKernel` with an unused `slcDep` binding to anchor a
     /// concurrent `slcTouchKernel` launch in MLX's scheduler (0 extra instructions, 0-ULP).
-    fileprivate static let oProjPostAttnConvPreTouchKernel = MLXFast.metalKernel(
-        name: "inkling2_bytes_oproj_post_attn_conv_pre_touch",
-        inputNames: ["att", "prod", "packed", "esc", "offs", "escMask", "ap", "cw", "hid", "lp", "liveRows", "slcDep"],
-        outputNames: ["res", "an"],
-        source: "(void)slcDep;\n" + oProjPostAttnConvPreSource,
-        header: transformedHeader,
-        ensureRowContiguous: false)
+    fileprivate static let oProjPostAttnConvPreTouchKernel = makeOProjPreTouch(fourColumns: false)
+    fileprivate static let oProjPostAttnConvPreFourKernel = makeOProjPreTouch(fourColumns: true)
+
+    private static func makeOProjPreTouch(fourColumns: Bool) -> MLXFast.MLXFastKernel {
+        MLXFast.metalKernel(
+            name: "inkling2_bytes_oproj_post_attn_conv_pre_touch",
+            inputNames: [
+                "att", "prod", "packed", "esc", "offs", "escMask", "ap", "cw", "hid", "lp",
+                "liveRows", "slcDep",
+            ],
+            outputNames: ["res", "an"],
+            source: "(void)slcDep;\n" + oProjPostAttnConvPreSource(fourColumns: fourColumns),
+            header: transformedHeader,
+            ensureRowContiguous: false)
+    }
 
     /// One-row split-K segmented GEMV reading a concatenated interleaved coded bank: bit-identical
     /// to `Inkling2Kernels.segmentedGemvKernel` (SPLIT=true), reading 75 % of the weight bytes.
@@ -3099,9 +3130,15 @@ public enum Inkling2BytesProjection {
                 sizesHash: pntot, sourcesHash: offset, flags: flags)
             let outStateRows = capture ? rows : rows / tokens
             let launch = launches.launch(key) {
-                let kernel = hasTouch
-                    ? Inkling2BytesRows.oProjPostAttnConvPreTouchKernel
-                    : Inkling2BytesRows.oProjPostAttnConvPreKernel
+                let kernel: MLXFast.MLXFastKernel
+                if hasTouch && prepacked && shuf && parRows {
+                    kernel = Inkling2BytesRows.oProjPostAttnConvPreFourKernel
+                } else {
+                    kernel =
+                        hasTouch
+                        ? Inkling2BytesRows.oProjPostAttnConvPreTouchKernel
+                        : Inkling2BytesRows.oProjPostAttnConvPreKernel
+                }
                 return kernel.prepare(
                     template: [
                         ("N", n), ("K", k), ("SK", sk), ("BASE", bank.base),
