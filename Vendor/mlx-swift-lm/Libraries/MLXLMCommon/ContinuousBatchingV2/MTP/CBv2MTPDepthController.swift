@@ -1048,6 +1048,27 @@ enum CBv2MTPFastAdaptiveConfig {
 /// with zero extra host syncs, zero allocations on the hot path, and rapid
 /// 2-4 round adaptation across prose (peaks at d2-d3) and code (peaks at d5-d7).
 struct CBv2MTPFastAdaptiveRequestState: Equatable {
+    // The next draft starts before this round is resolved. Its prefix can
+    // still be shortened when the current outcome is known.
+    var burstRun = 0
+    var burstPlan = 2
+
+    // One byte of unary bits per finalized draft. Shifting retains the last
+    // eight rounds. Popcount gives accepted and drafted token totals.
+    private var recentAccepted: UInt64 = 0
+    private var recentDrafted: UInt64 = 0
+
+    mutating func recordBurst(drafted: Int, accepted: Int) {
+        let k = min(max(drafted, 0), 7)
+        let a = min(max(accepted, 0), k)
+        recentDrafted = (recentDrafted << 8) | ((UInt64(1) << k) - 1)
+        recentAccepted = (recentAccepted << 8) | ((UInt64(1) << a) - 1)
+    }
+
+    var supportsEarlyBurst: Bool {
+        recentDrafted != 0 && 10 * recentAccepted.nonzeroBitCount >= 7 * recentDrafted.nonzeroBitCount
+    }
+
     static let maximumDepth = CBv2MTPFastAdaptiveConfig.maximumDepth
     /// Exponential decay per observed round (half-life ~3.1 rounds).
     static let decay = 0.80

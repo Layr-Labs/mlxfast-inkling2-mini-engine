@@ -813,7 +813,7 @@ extension EngineLoopV2 {
     /// Legacy fixed-N override (`DARKBLOOM_INKLING2_LOOKUP_N`); respected when `PL_MIN_N`/`PL_MAX_N` are unset.
     static let mtpLookupMatch: Int? =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_LOOKUP_N"].flatMap(Int.init)
-    /// Multi-N cascade bounds (`DARKBLOOM_INKLING2_PL_MIN_N` / `DARKBLOOM_INKLING2_PL_MAX_N`, default `8...16`).
+    /// Multi-N cascade bounds (`DARKBLOOM_INKLING2_PL_MIN_N` / `DARKBLOOM_INKLING2_PL_MAX_N`, default `4...16`).
     /// The longest match wins. Shorter matches propose worse tokens than the drafter they replace.
     static let mtpLookupMinN: Int = {
         if let v = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_MIN_N"].flatMap(Int.init) {
@@ -853,20 +853,23 @@ extension EngineLoopV2 {
         let v = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_EXTEND_MIN_N"].flatMap(Int.init) ?? 12
         return max(3, v)
     }()
-    /// Agreement-filtered prompt lookup (`DARKBLOOM_INKLING2_PL_AGREE=0/1/2`, default `1`):
-    /// `1` rejects ambiguous short matches (`matchLen < PL_AGREE_MIN_N`, default `5`) whose
-    /// competing occurrences disagree on the 1st continuation token; `2` checks first 2 tokens.
+    /// Agreement-filtered prompt lookup (`DARKBLOOM_INKLING2_PL_AGREE=0/1/2/3`, default `3`):
+    /// Mode 1 checks one successor. Modes 2 and 3 check up to two.
+    /// Mode 3 checks ties for matches shorter than eight tokens by default.
+    /// Mode 3 also requires a second disjoint occurrence with the same
+    /// successors, or an active period overlapping the suffix by two tokens.
+    /// Explicit legacy agreement modes continue to use their original limit.
     static let mtpLookupAgreeModeEnv: Int = {
         guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_AGREE"],
             let v = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines)),
-            (0 ... 2).contains(v)
-        else { return 0 }
+            (0 ... 3).contains(v)
+        else { return 3 }
         return v
     }()
     @TaskLocal public static var mtpLookupAgreeOverride: Int? = nil
     public static var mtpLookupAgreeActive: Int { mtpLookupAgreeOverride ?? mtpLookupAgreeModeEnv }
-    static let mtpLookupAgreeMinN: Int = max(
-        4, ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_AGREE_MIN_N"].flatMap(Int.init) ?? 5)
+    private static let mtpLookupAgreeMinNOverride =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_AGREE_MIN_N"].flatMap(Int.init)
     /// `DARKBLOOM_INKLING2_SAM_LOOKUP=0` falls back to linear scan (default on: O(1) suffix index).
     static let mtpSAMLookupEnabled: Bool = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SAM_LOOKUP"]?.lowercased()
@@ -885,7 +888,7 @@ extension EngineLoopV2 {
             return nil
         }
         let agreeMode = mtpLookupAgreeActive
-        let agreeMinN = mtpLookupAgreeMinN
+        let agreeMinN = max(4, mtpLookupAgreeMinNOverride ?? (agreeMode == 3 ? 8 : 5))
         if mtpSAMLookupEnabled, minN >= 4, let rid = requestID {
             return CBv2PromptSuffixStore.shared.lookup(
                 requestID: rid, confirmed: confirmed, carry: carry,
@@ -912,6 +915,7 @@ extension EngineLoopV2 {
                 var next0 = -1
                 var next1 = -1
                 var ambiguous = false
+                var corroborated = false
                 let checkAgree = agreeMode > 0 && n < agreeMinN
                 while start >= 0 {
                     if tokenAt(start + n - 1) == lastTok && tokenAt(start) == firstTok {
@@ -933,6 +937,9 @@ extension EngineLoopV2 {
                                 next0 = tokenAt(start + n)
                                 next1 = agreeCheck2 ? tokenAt(start + n + 1) : -1
                             } else {
+                                if foundStart - start >= n + (agreeCheck2 ? 2 : 1) {
+                                    corroborated = true
+                                }
                                 if tokenAt(start + n) != next0
                                     || (agreeCheck2 && tokenAt(start + n + 1) != next1)
                                 {
@@ -947,6 +954,9 @@ extension EngineLoopV2 {
                 if foundStart >= 0 {
                     if ambiguous { return nil }
                     let avail = end - (foundStart + n)
+                    if agreeMode == 3 && checkAgree && !corroborated && avail > n - 2 {
+                        return nil
+                    }
                     let take = (n >= mtpLookupExtendMinN && maxK > minK && avail >= maxK) ? maxK : minK
                     var out: [Int] = []
                     out.reserveCapacity(take)
@@ -1510,6 +1520,7 @@ extension EngineLoopV2 {
         else { return }
         var requestedDepths: [Int] = []
         if Self.mtpWarmVerifyEnabled || (extK > baseDepth && mtp.drafter is any CBv2MTPExternalDraftBypassing) {
+            if mtp.usesBurstDepth { requestedDepths.append(2) }
             requestedDepths.append(baseDepth)
         }
         if extK > baseDepth, mtp.drafter is any CBv2MTPExternalDraftBypassing {
