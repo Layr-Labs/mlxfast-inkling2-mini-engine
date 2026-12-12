@@ -2464,11 +2464,11 @@ extension Inkling2Kernels {
                 w = ink2e_e2m1_byte<J>(wv.w) * sb_; a0 = ink2e_fma_f2<T>(w, x03, a0); a1 = ink2e_fma_f2<T>(w, x13, a1); a2 = ink2e_fma_f2<T>(w, x23, a2); a3 = ink2e_fma_f2<T>(w, x33, a3);
             }
 
-            template <int K, bool WTILE, typename WT>
+            template <int K, bool WTILE, int WTILE_ROWS = (K == 2304 ? 8 : 4), typename WT>
             __attribute__((always_inline))
             inline const device WT* ink2e_sc5_weight_base(const device WT* w, size_t row, uint sub) {
                 if constexpr (WTILE) {
-                    constexpr uint ROWS = K == 2304 ? 8 : 4;
+                    constexpr uint ROWS = uint(WTILE_ROWS);
                     constexpr uint WIDTH = K / 32 < 8 ? K / 32 : 8;
                     if constexpr (WIDTH < 8) sub = min(sub, WIDTH - 1);
                     return w + (row / ROWS) * ROWS * (K / 8) + ((row % ROWS) * WIDTH + sub) * 4;
@@ -2476,11 +2476,11 @@ extension Inkling2Kernels {
                 return w + row * ink2_row_stride<1, K>();
             }
 
-            template <int K, bool WTILE>
+            template <int K, bool WTILE, int WTILE_ROWS = (K == 2304 ? 8 : 4)>
             __attribute__((always_inline))
             inline uint4 ink2e_sc5_weight(const device uint4* w, uint s, uint step, uint rowInTile) {
                 if constexpr (!WTILE) return w[s];
-                constexpr uint STRIDE = (K == 2304 ? 8 : 4) * 8;
+                constexpr uint STRIDE = uint(WTILE_ROWS) * 8u;
                 constexpr uint FULL = (K / 32) / 8;
                 constexpr uint REM = (K / 32) % 8;
                 if constexpr (FULL != 0 && REM != 0) {
@@ -2494,7 +2494,7 @@ extension Inkling2Kernels {
             template <
                 typename T, typename WT, int K, int SK, int MAXP, int DIV, int MODE, int PF1,
                 int MPOPT, bool ALL_FIT = false, bool NP4_OPT = false, bool WTILE = false,
-                int DEC_UNPACK = 0, bool DEC_BITREV = false, bool SW_SHIFT = false, bool NARROW_MUL = false, bool UP_PLANE3 = false, typename PL>
+                int DEC_UNPACK = 0, bool DEC_BITREV = false, bool SW_SHIFT = false, bool NARROW_MUL = false, bool UP_PLANE3 = false, int WTILE_ROWS = (K == 2304 ? 8 : 4), typename PL>
             __attribute__((always_inline))
             inline void ink2e_group_nvfp4_sc5_loop(
                 const device T* x, PL list, int np, const device WT* row, const device uchar* srow,
@@ -2517,14 +2517,14 @@ extension Inkling2Kernels {
                         for (int p = 0; p < PF1; p++) {
                             const int ps = ks + p * SK;
                             if (ps < K / 32) {
-                                qw[p] = WTILE && p == 0 ? firstWeight : ink2e_sc5_weight<K, WTILE>(wq, ps, p, rowInTile);
+                                qw[p] = WTILE && p == 0 ? firstWeight : ink2e_sc5_weight<K, WTILE, WTILE_ROWS>(wq, ps, p, rowInTile);
                             }
                         }
                         uint it = 0u;
                         for (int s = ks; s < K / 32; s += SK, it++) {
                             const int ns = s + PF1 * SK;
                             if (ns < K / 32) {
-                                qw[PF1] = ink2e_sc5_weight<K, WTILE>(wq, ns, it + PF1, rowInTile);
+                                qw[PF1] = ink2e_sc5_weight<K, WTILE, WTILE_ROWS>(wq, ns, it + PF1, rowInTile);
                             }
                             if constexpr (NARROW_MUL && (DEC_UNPACK >= 1 || DEC_BITREV)) {
                                 if constexpr (PLANE_ALL) {
@@ -2552,17 +2552,17 @@ extension Inkling2Kernels {
                             if constexpr (NARROW_MUL && (DEC_UNPACK >= 1 || DEC_BITREV)) {
                                 if constexpr (PLANE_ALL) {
                                     a0 = ink2e_dot_nvfp4_plane_h2<T, DEC_BITREV>(
-                                        ink2e_sc5_weight<K, WTILE>(wq, s, it, rowInTile), ink2e_sc5_h2<MODE, ALL_FIT, SW_SHIFT>(sc, sw, srow, s, it), xp0 + s * 4, a0);
+                                        ink2e_sc5_weight<K, WTILE, WTILE_ROWS>(wq, s, it, rowInTile), ink2e_sc5_h2<MODE, ALL_FIT, SW_SHIFT>(sc, sw, srow, s, it), xp0 + s * 4, a0);
                                 } else {
                                     a0 = ink2e_dot_nvfp4_u4_h2<T, DEC_BITREV>(
-                                        ink2e_sc5_weight<K, WTILE>(wq, s, it, rowInTile), ink2e_sc5_h2<MODE, ALL_FIT, SW_SHIFT>(sc, sw, srow, s, it), xp0 + s * 4, a0);
+                                        ink2e_sc5_weight<K, WTILE, WTILE_ROWS>(wq, s, it, rowInTile), ink2e_sc5_h2<MODE, ALL_FIT, SW_SHIFT>(sc, sw, srow, s, it), xp0 + s * 4, a0);
                                 }
                             } else if constexpr (PLANE_ALL && (DEC_UNPACK >= 1 || DEC_BITREV)) {
                                 a0 = ink2e_dot_nvfp4_plane_f2<T, DEC_UNPACK, DEC_BITREV>(
-                                    ink2e_sc5_weight<K, WTILE>(wq, s, it, rowInTile), ink2e_sc5_f2<MODE, ALL_FIT, SW_SHIFT>(sc, sw, srow, s, it), xp0 + s * 4, a0);
+                                    ink2e_sc5_weight<K, WTILE, WTILE_ROWS>(wq, s, it, rowInTile), ink2e_sc5_f2<MODE, ALL_FIT, SW_SHIFT>(sc, sw, srow, s, it), xp0 + s * 4, a0);
                             } else {
                                 a0 = ink2e_dot_nvfp4_u4_f2<T, DEC_UNPACK, DEC_BITREV>(
-                                    ink2e_sc5_weight<K, WTILE>(wq, s, it, rowInTile), ink2e_sc5_f2<MODE, ALL_FIT, SW_SHIFT>(sc, sw, srow, s, it), xp0 + s * 4, a0);
+                                    ink2e_sc5_weight<K, WTILE, WTILE_ROWS>(wq, s, it, rowInTile), ink2e_sc5_f2<MODE, ALL_FIT, SW_SHIFT>(sc, sw, srow, s, it), xp0 + s * 4, a0);
                             }
                         }
                     }
@@ -2577,10 +2577,10 @@ extension Inkling2Kernels {
                         uint4 wv = (MPOPT == 2 && ks < K / 32) ? (WTILE ? firstWeight : wq[ks]) : uint4(0);
                         uint it = 0u;
                         for (int s = ks; s < K / 32; s += SK, it++) {
-                            if constexpr (MPOPT == 1) { wv = ink2e_sc5_weight<K, WTILE>(wq, s, it, rowInTile); }
+                            if constexpr (MPOPT == 1) { wv = ink2e_sc5_weight<K, WTILE, WTILE_ROWS>(wq, s, it, rowInTile); }
                             uint4 nwv;
                             if constexpr (MPOPT == 2) {
-                                nwv = (s + SK < K / 32) ? ink2e_sc5_weight<K, WTILE>(wq, s + SK, it + 1, rowInTile) : uint4(0);
+                                nwv = (s + SK < K / 32) ? ink2e_sc5_weight<K, WTILE, WTILE_ROWS>(wq, s + SK, it + 1, rowInTile) : uint4(0);
                             }
                             const device uint4* p0 = xb + o0 + s * 4;
                             const device uint4* p1 = xb + o1 + s * 4;
@@ -2641,7 +2641,7 @@ extension Inkling2Kernels {
                         const device uint2* x2_1 = (const device uint2*)(xb + o1);
                         uint it = 0u;
                         for (int s = ks; s < K / 32; s += SK, it++) {
-                            const uint4 wv = ink2e_sc5_weight<K, WTILE>(wq, s, it, rowInTile);
+                            const uint4 wv = ink2e_sc5_weight<K, WTILE, WTILE_ROWS>(wq, s, it, rowInTile);
                             const float2 sab = ink2e_sc5_f2<MODE, ALL_FIT, SW_SHIFT>(sc, sw, srow, s, it) * (NARROW_MUL ? (1.0f / 128.0f) : 1.0f);
                             const float sa = sab.x, sb_ = sab.y;
                             const uint q0 = wv.x, q1 = wv.y, q2 = wv.z, q3 = wv.w;
@@ -2693,10 +2693,10 @@ extension Inkling2Kernels {
                             uint4 wv = (MPOPT == 2 && ks < K / 32) ? (WTILE ? firstWeight : wq[ks]) : uint4(0);
                             uint it = 0u;
                             for (int s = ks; s < K / 32; s += SK, it++) {
-                                if constexpr (MPOPT == 1) { wv = ink2e_sc5_weight<K, WTILE>(wq, s, it, rowInTile); }
+                                if constexpr (MPOPT == 1) { wv = ink2e_sc5_weight<K, WTILE, WTILE_ROWS>(wq, s, it, rowInTile); }
                                 uint4 nwv;
                                 if constexpr (MPOPT == 2) {
-                                    nwv = (s + SK < K / 32) ? ink2e_sc5_weight<K, WTILE>(wq, s + SK, it + 1, rowInTile) : uint4(0);
+                                    nwv = (s + SK < K / 32) ? ink2e_sc5_weight<K, WTILE, WTILE_ROWS>(wq, s + SK, it + 1, rowInTile) : uint4(0);
                                 }
                                 const device uint4* p0 = xb + o0 + s * 4;
                                 const device uint4* p1 = xb + o1 + s * 4;
@@ -2764,7 +2764,7 @@ extension Inkling2Kernels {
                             const device uint* x1_2 = (const device uint*)(xb + o2);
                             uint it = 0u;
                             for (int s = ks; s < K / 32; s += SK, it++) {
-                                const uint4 wv = ink2e_sc5_weight<K, WTILE>(wq, s, it, rowInTile);
+                                const uint4 wv = ink2e_sc5_weight<K, WTILE, WTILE_ROWS>(wq, s, it, rowInTile);
                                 const float2 sab = ink2e_sc5_f2<MODE, ALL_FIT, SW_SHIFT>(sc, sw, srow, s, it) * (NARROW_MUL ? (1.0f / 128.0f) : 1.0f);
                                 const float sa = sab.x, sb_ = sab.y;
                                 const uint q0 = wv.x, q1 = wv.y, q2 = wv.z, q3 = wv.w;
@@ -2808,7 +2808,7 @@ extension Inkling2Kernels {
                         uint it = 0u;
                         #pragma clang loop unroll(disable)
                         for (int s = ks; s < NSB; s += SK, it++) {
-                            const uint4 nwv = (s + SK < NSB) ? ink2e_sc5_weight<K, WTILE>(wq, s + SK, it + 1, rowInTile) : uint4(0);
+                            const uint4 nwv = (s + SK < NSB) ? ink2e_sc5_weight<K, WTILE, WTILE_ROWS>(wq, s + SK, it + 1, rowInTile) : uint4(0);
                             const device uint4* p0 = xb + o0 + s * 4;
                             const device uint4* p1 = xb + o1 + s * 4;
                             const device uint4* p2 = xb + o2 + s * 4;
@@ -2852,7 +2852,7 @@ extension Inkling2Kernels {
                         const device uint* x1_3 = (const device uint*)(xb + o3);
                         uint it = 0u;
                         for (int s = ks; s < K / 32; s += SK, it++) {
-                            const uint4 wv = ink2e_sc5_weight<K, WTILE>(wq, s, it, rowInTile);
+                            const uint4 wv = ink2e_sc5_weight<K, WTILE, WTILE_ROWS>(wq, s, it, rowInTile);
                             const float2 sab = ink2e_sc5_f2<MODE, ALL_FIT, SW_SHIFT>(sc, sw, srow, s, it) * (NARROW_MUL ? (1.0f / 128.0f) : 1.0f);
                             const float sa = sab.x, sb_ = sab.y;
                             const uint q0 = wv.x, q1 = wv.y, q2 = wv.z, q3 = wv.w;
@@ -2892,7 +2892,7 @@ extension Inkling2Kernels {
 template <
     typename T, typename WT, int K, int SK, int MAXP, int DIV, int MODE, int PF1,
     int MPOPT, bool ALL_FIT, bool SPLIT, bool NP4_OPT = false, bool WTILE = false,
-    int DEC_UNPACK = 0, bool DEC_BITREV = false, bool SW_SHIFT = false, bool NARROW_MUL = false, bool UP_PLANE3 = false, typename PL>
+    int DEC_UNPACK = 0, bool DEC_BITREV = false, bool SW_SHIFT = false, bool NARROW_MUL = false, bool UP_PLANE3 = false, int WTILE_ROWS = (K == 2304 ? 8 : 4), typename PL>
 __attribute__((always_inline))
 inline void ink2e_group_nvfp4_sc5_r1(
     const device T* x, PL list, int np, const device WT* row, const device uchar* srow,
@@ -2912,14 +2912,14 @@ inline void ink2e_group_nvfp4_sc5_r1(
                     const float2 sab = float2(
                         ink2_e4m3_shifted(s16 & 0xFFu) * rawMul,
                         ink2_e4m3_shifted(s16 >> 8) * rawMul);
-                    a = ink2e_dot_nvfp4_u4_f2<T, DEC_UNPACK, DEC_BITREV>(ink2e_sc5_weight<K, WTILE>(wq, s, it, rowInTile), sab, xp + s * 4, a);
+                    a = ink2e_dot_nvfp4_u4_f2<T, DEC_UNPACK, DEC_BITREV>(ink2e_sc5_weight<K, WTILE, WTILE_ROWS>(wq, s, it, rowInTile), sab, xp + s * 4, a);
                 }
                 acc[p * accStride] = a;
             }
             return;
         }
     }
-    ink2e_group_nvfp4_sc5_loop<T, WT, K, SK, MAXP, DIV, MODE, PF1, MPOPT, ALL_FIT || SPLIT, NP4_OPT, WTILE, DEC_UNPACK, DEC_BITREV, SW_SHIFT, NARROW_MUL, UP_PLANE3>(
+    ink2e_group_nvfp4_sc5_loop<T, WT, K, SK, MAXP, DIV, MODE, PF1, MPOPT, ALL_FIT || SPLIT, NP4_OPT, WTILE, DEC_UNPACK, DEC_BITREV, SW_SHIFT, NARROW_MUL, UP_PLANE3, WTILE_ROWS>(
         x, list, np, row, srow, sc, ks, acc, accStride, rowInTile, firstWeight);
 }
 
@@ -3677,16 +3677,16 @@ inline void ink2e_mxp6_dot_r1(
             constexpr uint TILE_STRIDE = (MODE == 2 || MODE == 6) ? 80u : ((MODE == 1) ? 96u : 48u);
             const device uint* tileBase = sc5
                 + (size_t(expert) * uint(N / 4) + (row >> 2)) * TILE_STRIDE;
-            const auto wBase = ink2e_sc5_weight_base<K, WTILE>(w, r0, uint(sub));
+            const auto wBase = ink2e_sc5_weight_base<K, WTILE, WTILE_ROWS>(w, r0, uint(sub));
             const uint4 firstWeight = WTILE && sub < K / 32
                 ? *((const device uint4*)wBase) : uint4(0);
             const ink2e_sc5_regs scRegs = ink2e_sc5_preload<MODE>(tileBase, row & 3u, uint(sub));
             for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
                 const int nb = SINGLE ? pairs : min(MAXP, pairs - first);
                 float acc[MAXP];
-                ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, TOPK, (MODE == 6 ? 1 : MODE), PF1, MPOPT, ALL_FIT, SPLIT, NP4_OPT, WTILE, DEC_UNPACK, DEC_BITREV, SW_SHIFT, NARROW_MUL, UP_PLANE3>(
+                ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, TOPK, (MODE == 6 ? 1 : MODE), PF1, MPOPT, ALL_FIT, SPLIT, NP4_OPT, WTILE, DEC_UNPACK, DEC_BITREV, SW_SHIFT, NARROW_MUL, UP_PLANE3, WTILE_ROWS>(
                     x, ink2_list + first, nb, wBase,
-                    sc + r0 * ink2_scale_stride<1, K>(), scRegs, sub, acc, 1, row % (K == 2304 ? 8u : 4u), firstWeight);
+                    sc + r0 * ink2_scale_stride<1, K>(), scRegs, sub, acc, 1, row % uint(WTILE_ROWS), firstWeight);
                 #pragma unroll
                 for (int p = 0; p < MAXP; p++) {
                     if (p >= nb) {
@@ -3730,16 +3730,16 @@ inline void ink2e_mxp6_dot_r1(
             constexpr uint TILE_STRIDE = (MODE == 2) ? 80u : ((MODE == 1) ? 96u : 48u);
             const device uint* tileBase = sc5
                 + (size_t(expert) * uint(N / 4) + (row >> 2)) * TILE_STRIDE;
-            const auto wBase = ink2e_sc5_weight_base<K, WTILE>(w, r0, uint(sub));
+            const auto wBase = ink2e_sc5_weight_base<K, WTILE, WTILE_ROWS>(w, r0, uint(sub));
             const uint4 firstWeight = WTILE && sub < K / 32
                 ? *((const device uint4*)wBase) : uint4(0);
             const ink2e_sc5_regs scRegs = ink2e_sc5_preload<MODE>(tileBase, row & 3u, uint(sub));
             for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
                 const int nb = SINGLE ? pairs : min(MAXP, pairs - first);
                 float acc[MAXP];
-                ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, 1, MODE, PF1, MPOPT, ALL_FIT, SPLIT, NP4_OPT, WTILE, DEC_UNPACK, DEC_BITREV, SW_SHIFT, NARROW_MUL>(
+                ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, 1, MODE, PF1, MPOPT, ALL_FIT, SPLIT, NP4_OPT, WTILE, DEC_UNPACK, DEC_BITREV, SW_SHIFT, NARROW_MUL, false, WTILE_ROWS>(
                     x, ink2_list + first, nb, wBase,
-                    sc + r0 * ink2_scale_stride<1, K>(), scRegs, sub, acc, 1, row % (K == 2304 ? 8u : 4u), firstWeight);
+                    sc + r0 * ink2_scale_stride<1, K>(), scRegs, sub, acc, 1, row % uint(WTILE_ROWS), firstWeight);
                 #pragma unroll
                 for (int p = 0; p < MAXP; p++) {
                     if (p >= nb) {
@@ -3832,7 +3832,7 @@ inline void ink2e_mxp6_dot_r1(
                 constexpr uint TILE_STRIDE = (MODE == 2) ? 80u : ((MODE == 1) ? 96u : 48u);
                 const device uint* tileBase = sc5
                     + (size_t(effExpert) * uint(N / 4) + (row >> 2)) * TILE_STRIDE;
-                const auto wBase = ink2e_sc5_weight_base<K, WTILE>(w, r0, uint(sub));
+                const auto wBase = ink2e_sc5_weight_base<K, WTILE, WTILE_ROWS>(w, r0, uint(sub));
                 const uint4 firstWeight = WTILE && sub < K / 32
                     ? *((const device uint4*)wBase) : uint4(0);
                 const ink2e_sc5_regs scRegs = ink2e_sc5_preload<MODE>(tileBase, row & 3u, uint(sub));
@@ -3840,9 +3840,9 @@ inline void ink2e_mxp6_dot_r1(
                     const int nb = SINGLE ? sgPairs : min(MAXP, pairs - first);
                     const int storePairs = SINGLE ? pairs : min(MAXP, pairs - first);
                     float acc[MAXP];
-                    ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, 1, MODE, PF1, MPOPT, ALL_FIT, SPLIT, NP4_OPT, WTILE, DEC_UNPACK, DEC_BITREV, SW_SHIFT, NARROW_MUL>(
+                    ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, 1, MODE, PF1, MPOPT, ALL_FIT, SPLIT, NP4_OPT, WTILE, DEC_UNPACK, DEC_BITREV, SW_SHIFT, NARROW_MUL, false, WTILE_ROWS>(
                         x, ink2_list + first, nb, wBase,
-                        sc + r0 * ink2_scale_stride<1, K>(), scRegs, sub, acc, 1, row % (K == 2304 ? 8u : 4u), firstWeight);
+                        sc + r0 * ink2_scale_stride<1, K>(), scRegs, sub, acc, 1, row % uint(WTILE_ROWS), firstWeight);
                     #pragma unroll
                     for (int p = 0; p < MAXP; p++) {
                         if (p >= storePairs) {
@@ -4850,6 +4850,7 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                     ? Inkling2ExpertWeightTiles.lookupEntry(gateUp.weight) : nil
                 let weight = wtEntry?.packed ?? gateUp.weight
                 let useWTile = wtEntry?.isTiled ?? false
+                let wTileRows = useWTile ? (wtEntry?.tileRows ?? 4) : 4
                 let useBitrev = wtEntry?.isBitrev ?? false
                 let useSwShift = !isMx && expertDecSwShift
                 let useNarrow = !isMx && expertDecNarrowMul && (expertDecUnpack >= 1 || useBitrev)
@@ -4871,7 +4872,8 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                         + (actTable ? 400_000 : 0) + 1_000_000 * upThreads + 1_000_000_000 * p6B + (moeBit4 ? 4_000_000_000 : 0)
                         + (useWTile ? 16_000_000_000 : 0) + (usePlane3 ? 32_000_000_000 : 0) + (packedPlan ? 1_000_000_000_000 : 0)
                         + (!isMx ? 4_000_000_000_000 * expertDecUnpack + (useBitrev ? 128_000_000_000_000 : 0)
-                            + (useSwShift ? 512_000_000_000_000 : 0) + (useNarrow ? 1_024_000_000_000_000 : 0) : 0),
+                            + (useSwShift ? 512_000_000_000_000 : 0) + (useNarrow ? 1_024_000_000_000_000 : 0)
+                            + (useWTile ? 2_048_000_000_000_000 * wTileRows : 0) : 0),
                     b: gateUp.outputs, c: hidden, d: experts, e: topK, f: rows)
                 let upLaunch = launches.launch(upKey) {
                     var extra: [(String, any KernelTemplateArg)] =
@@ -4880,6 +4882,7 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                         + (isMx
                             ? [("MXOPT", mpOpt), ("MX_U4", moeBit4)]
                             : [("MPOPT", mpOpt), ("SPLIT", expertSc5Split), ("NP4_OPT", moeBit4), ("WTILE", useWTile),
+                               ("WTILE_ROWS", wTileRows),
                                ("DEC_UNPACK", expertDecUnpack), ("DEC_BITREV", useBitrev), ("SW_SHIFT", useSwShift),
                                ("NARROW_MUL", useNarrow), ("UP_PLANE3", usePlane3)])
                     if p6 != nil { extra.append(("P6_MAXB", p6B)) }
@@ -4934,6 +4937,7 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                     ? Inkling2ExpertWeightTiles.lookupEntry(down.weight) : nil
                 let weight = wtEntry?.packed ?? down.weight
                 let useWTile = wtEntry?.isTiled ?? false
+                let wTileRows = useWTile ? (wtEntry?.tileRows ?? 4) : 4
                 let useBitrev = wtEntry?.isBitrev ?? false
                 let useSwShift = !isMx && expertDecSwShift
                 let useNarrow = !isMx && expertDecNarrowMul && (expertDecUnpack >= 1 || useBitrev)
@@ -4950,7 +4954,8 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                         + 1_000_000 * downThreads + 1_000_000_000 * p6B + (moeBit4 ? 4_000_000_000 : 0)
                         + (skipZ ? 8_000_000_000 : 0) + (useWTile ? 16_000_000_000 : 0) + (packedPlan ? 1_000_000_000_000 : 0)
                         + (!isMx ? 4_000_000_000_000 * expertDecUnpack + (useBitrev ? 128_000_000_000_000 : 0)
-                            + (useSwShift ? 512_000_000_000_000 : 0) + (useNarrow ? 1_024_000_000_000_000 : 0) : 0),
+                            + (useSwShift ? 512_000_000_000_000 : 0) + (useNarrow ? 1_024_000_000_000_000 : 0)
+                            + (useWTile ? 2_048_000_000_000_000 * wTileRows : 0) : 0),
                     b: hidden, c: intermediate, d: experts, e: topK, f: rows)
                 let downLaunch = launches.launch(downKey) {
                     var extra: [(String, any KernelTemplateArg)] =
@@ -4959,6 +4964,7 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                         + (isMx
                             ? [("MXOPT", mpOpt), ("MX_U4", moeBit4)]
                             : [("MPOPT", mpOpt), ("SPLIT", expertSc5Split), ("NP4_OPT", moeBit4), ("WTILE", useWTile),
+                               ("WTILE_ROWS", wTileRows),
                                ("DEC_UNPACK", expertDecUnpack), ("DEC_BITREV", useBitrev), ("SW_SHIFT", useSwShift),
                                ("NARROW_MUL", useNarrow)])
                     if p6 != nil { extra.append(("P6_MAXB", p6B)) }
@@ -4995,7 +5001,7 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                         let extra: [(String, any KernelTemplateArg)] =
                             [("MAXP", maxPairs), ("SINGLE", singleBlock), ("MODE", ps.mode), ("PF1", fPf),
                              ("ALL_FIT", ps.allFit), ("MPOPT", fOpt), ("SPLIT", expertSc5Split),
-                             ("NP4_OPT", moeBit4), ("WTILE", useWTile), ("PACK_PLAN", packedPlan),
+                             ("NP4_OPT", moeBit4), ("WTILE", useWTile), ("WTILE_ROWS", wTileRows), ("PACK_PLAN", packedPlan),
                              ("DEC_UNPACK", expertDecUnpack), ("DEC_BITREV", useBitrev), ("SW_SHIFT", useSwShift),
                              ("NARROW_MUL", useNarrow),
                              ("DT", fusedDT), ("PT", fusedPT), ("H", hidden),
