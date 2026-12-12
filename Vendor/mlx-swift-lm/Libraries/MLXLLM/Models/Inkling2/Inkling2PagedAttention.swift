@@ -77,6 +77,15 @@ public enum Inkling2PagedAttention {
     public static let csRoll: Int =
         (Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_CS_ROLL"] ?? "") ?? 64) & 64
 
+    /// `DARKBLOOM_INKLING2_ATTN_FUSED_DIET` (default 1; 0 = record): 0-ULP GPR, TG-SRAM, and code-size
+    /// reduction in `attendFusedPrep` (`vec<T,2>` V loads, unified U4 QK loop with staggered K1 prefetch,
+    /// rolled bias/boundary loops, TG-SRAM aliasing `15.0 -> 8.8 KB`, Phase-0 dead K/V conv skip).
+    public static let attnFusedDiet: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ATTN_FUSED_DIET"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+
     /// Inputs for fused `attentionPrep` + `fused8Body` decode/verify attention (`KS == 4`, `L <= 4`).
     public struct FusedPrepInputs {
         public let products: MLXArray
@@ -976,7 +985,7 @@ public enum Inkling2PagedAttention {
             dtype: dtype, headDim: headDim, gqa: gqa, qpt: qpt, storageBindings: storageBindings,
             tokenMajor: true, extent: proj.dim(1), relativeWidth: proj.dim(0),
             write: write, psub: 8, rowLimited: rowLimited,
-            u4Opt: (Self.fused8U4Opt & 3) | ((Self.csRoll & 0xFF) << 8), prep: prepVar)
+            u4Opt: (Self.fused8U4Opt & 3) | (((Self.csRoll & 0xFF) | (Self.attnFusedDiet ? 128 : 0)) << 8), prep: prepVar)
         let (counters, states) = plan.workspace.buffers(
             counters: b * kvHeads * groups, states: fusedStates)
         let threads = 256

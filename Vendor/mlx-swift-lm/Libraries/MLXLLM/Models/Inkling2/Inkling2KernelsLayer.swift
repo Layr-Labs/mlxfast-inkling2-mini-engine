@@ -1284,10 +1284,25 @@ extension Inkling2Kernels {
             if (row + 1 == live) {
                 if (row == 0) base[1] = value;
                 if (row < 2) base[2u * uint(k)] = value;
-                base[2u * uint(k) + 1u] = value;
+                if (row < 3) base[2u * uint(k) + 1u] = value;
             }
         }
         """
+
+    /// `DARKBLOOM_INKLING2_SKIP_DEAD_NORM_OUT=0` keeps writing unused `[nn, rows, H]` BF16 `out`
+    /// alongside `packedX` when `PairedProjectionPlan` is bound and diagnostics are off.
+    static let skipDeadNormOutEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SKIP_DEAD_NORM_OUT"] != "0"
+
+    /// `DARKBLOOM_INKLING2_FUSED_GATE_TAIL_SCALE=0` keeps separate `gateTailFlat` + `pairedProjectionScale`
+    /// launches on the 24 pre-attention message visits.
+    static let fusedGateTailScaleEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FUSED_GATE_TAIL_SCALE"] != "0"
+
+    /// `DARKBLOOM_INKLING2_MIXDOWN_SHARED_W=0` keeps per-row `mixDown` launches (reading `dw0..dw2` 3x)
+    /// instead of shared-weight multi-row `mixDownMultiRowKernel` on `nn == 3, rows in 2...3`.
+    static let mixDownSharedWeightsEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MIXDOWN_SHARED_W"] != "0"
 
     private static func mixKernel(convolved: Bool, gates: Bool, projectionPairs: Bool = false, hoist: Bool = false, deferLiveRows: Bool = false) -> MLXFast.MLXFastKernel {
         let partialInputs = convolved ? ["a", "ap", "cw", "hid"] : ["p"]
@@ -1310,7 +1325,9 @@ extension Inkling2Kernels {
             tail = replacingOnce(tail, "out[(size_t(ng) * rowsTotal + r) * H + e] =", "const T value =")
             tail = replacingOnce(tail, "static_cast<T>(float(nw[e]) * (mix[q][i] * scale));", """
                 static_cast<T>(float(nw[e]) * (mix[q][i] * scale));
-                out[(size_t(ng) * rowsTotal + r) * H + e] = value;
+                if constexpr (WRITE_OUT) {
+                    out[(size_t(ng) * rowsTotal + r) * H + e] = value;
+                }
                 ink2_store_projection_pair(packedX, size_t(ng), H, r, \(deferLiveRows ? "lr" : "min(rowsTotal, max(1, liveRows[0]))"), e, value);
                 """)
         }
@@ -1706,6 +1723,231 @@ if (tid < OUTS * SK) {
     private static let mixDownGivenHoistKernel = mixDownKernel(convolved: false, hoist: true)
     private static let mixDownGivenHoistV2Kernel = mixDownKernel(convolved: false, hoist: true, deferLiveRows: true)
 
+    /// Multi-row shared-weight `mixDown` for pre-attention message visits (`nn == 3, ROWS in 2...3,
+    /// OUTS == 8`): 24 TGs x 1024 threads read `dw0..dw2` ONCE (`1.77 MB` instead of `5.31 MB`,
+    /// `-85 MB/round`), halve per-TG MMA work (`1` tile vs `2`), and double-buffer `redA`/`redB` to
+    /// cut threadgroup barriers in half (`6 -> 3` per row). Strictly 0-ULP bit-identical.
+    private static let mixDownMultiRowKernel = MLXFast.metalKernel(
+        name: "inkling2_layer_mix_down_multi",
+        inputNames: [
+            "p", "b0", "b1", "b2", "b3", "b4", "b5", "qy", "nw0", "nw1", "nw2", "m", "prm",
+            "dw0", "dw1", "dw2", "liveRows",
+        ],
+        outputNames: ["hg", "dn"],
+        source: """
+            (void)nw0; (void)nw1; (void)nw2; (void)prm;
+            constexpr int NT = 1024, NSGP = NT / 32, EPT = (H + NT - 1) / NT;
+            constexpr int KD = 2 * H, RSTR = NSGP + 1;
+            constexpr int MRED = (S > 2 ? S : 2) * RSTR;
+            constexpr int NITER = (KD / 32) / SK, MD_PF = NITER < 3 ? NITER : 3;
+            threadgroup uint4 xs4[(ROWS * KD * sizeof(PO) + 15) / 16];
+            threadgroup float redA[MRED];
+            threadgroup float redB[MRED];
+            threadgroup float mma_out[SK * 64];
+            threadgroup atomic_uint done_cnt[1];
+            threadgroup PO* xs = (threadgroup PO*)xs4;
+            const int tid = int(thread_index_in_threadgroup);
+            const int lane = int(thread_index_in_simdgroup);
+            const int sgi = int(simdgroup_index_in_threadgroup);
+            const int md_tgi = int(threadgroup_position_in_grid.x);
+            const int md_nb0 = md_tgi * 8, gsel = md_nb0 / RANK, nbLocal = md_nb0 % RANK;
+            const int qsel = NQ == 3 ? gsel : 0;
+            const bool isMMA = sgi < SK;
+            const int ks = sgi;
+            const int qid = lane / 4, fm = (qid & 4) + ((lane / 2) % 4), fn = (qid & 2) * 2 + (lane % 2) * 2;
+            const int sub = fn / 2;
+            const device DWT* md_dw = gsel == 0 ? dw0 : gsel == 1 ? dw1 : dw2;
+            const device uint4* wp = isMMA
+                ? (const device uint4*)(md_dw + size_t(nbLocal + fm) * KD + sub * 8) : nullptr;
+            uint4 md_wb[MD_PF];
+            if (isMMA) {
+                #pragma unroll
+                for (int p_i = 0; p_i < MD_PF; p_i++) md_wb[p_i] = wp[(ks + p_i * SK) * 4];
+            }
+            if (tid == 0) atomic_store_explicit(&done_cnt[0], 0u, memory_order_relaxed);
+            float qvh[EPT];
+            #pragma unroll
+            for (int i = 0; i < EPT; i++) {
+                const int e = tid + NT * i;
+                qvh[i] = (NQ > 0 && e < H) ? float(qy[qsel * H + e]) : 0.0f;
+            }
+            const float rinv = 1.0f / float(H);
+            const int lr = min(ROWS, max(1, liveRows[0]));
+            for (int r = 0; r < lr; r++) {
+                threadgroup float* rb0 = (r & 1) ? redB : redA;
+                threadgroup float* rb1 = (r & 1) ? redA : redB;
+                float st[S][EPT];
+                #pragma unroll
+                for (int s = 0; s < S - 1; s++) {
+                    const device T* bs = s == 0 ? b0 : s == 1 ? b1 : s == 2 ? b2 : s == 3 ? b3 : s == 4 ? b4 : b5;
+                    #pragma unroll
+                    for (int i = 0; i < EPT; i++) {
+                        const int e = tid + NT * i;
+                        st[s][i] = e < H ? float(bs[size_t(r) * H + e]) : 0.0f;
+                    }
+                }
+                #pragma unroll
+                for (int i = 0; i < EPT; i++) {
+                    const int e = tid + NT * i;
+                    st[S - 1][i] = e < H ? float(p[size_t(r) * H + e]) : 0.0f;
+                }
+                float mix_q[EPT];
+                if constexpr (NQ == 0) {
+                    #pragma unroll
+                    for (int i = 0; i < EPT; i++) mix_q[i] = st[S - 1][i];
+                } else {
+                    #pragma unroll
+                    for (int s = 0; s < S; s++) {
+                        float a = 0.0f;
+                        #pragma unroll
+                        for (int i = 0; i < EPT; i++) a = fma(st[s][i], st[s][i], a);
+                        a = ink2_simd_total(a);
+                        if (lane == 0) rb0[s * RSTR + sgi] = a;
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    float rsc_lane = 0.0f;
+                    if (lane < S) {
+                        float t = 0.0f;
+                        #pragma unroll
+                        for (int s = 0; s < NSGP; s++) t += rb0[lane * RSTR + s];
+                        rsc_lane = metal::precise::rsqrt(t * rinv + 1e-6f);
+                    }
+                    #pragma unroll
+                    for (int s = 0; s < S; s++) {
+                        const float scale = simd_shuffle(rsc_lane, ushort(s));
+                        float d = 0.0f;
+                        #pragma unroll
+                        for (int i = 0; i < EPT; i++) { st[s][i] *= scale; d = fma(st[s][i], qvh[i], d); }
+                        d = ink2_simd_total(d);
+                        if (lane == 0) rb1[s * RSTR + sgi] = d;
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    float w_lane = 0.0f;
+                    if (lane < S) {
+                        float t = 0.0f;
+                        #pragma unroll
+                        for (int s = 0; s < NSGP; s++) t += rb1[lane * RSTR + s];
+                        t *= metal::precise::rsqrt(float(H));
+                        float mx = t;
+                        #pragma unroll
+                        for (int k = 0; k < S; k++) mx = max(mx, simd_shuffle(t, ushort(k)));
+                        const float ex = metal::precise::exp(t - mx);
+                        float tot = 0.0f;
+                        #pragma unroll
+                        for (int k = 0; k < S; k++) tot += simd_shuffle(ex, ushort(k));
+                        w_lane = ex / tot;
+                    }
+                    float ws[S];
+                    #pragma unroll
+                    for (int s = 0; s < S; s++) ws[s] = simd_shuffle(w_lane, ushort(s));
+                    #pragma unroll
+                    for (int i = 0; i < EPT; i++) {
+                        float v = 0.0f;
+                        #pragma unroll
+                        for (int s = 0; s < S; s++) v = fma(ws[s], st[s][i], v);
+                        mix_q[i] = v;
+                    }
+                }
+                if (nbLocal == 0) {
+                    #pragma unroll
+                    for (int i = 0; i < EPT; i++) {
+                        const int e = tid + NT * i;
+                        if (e < H) hg[(size_t(gsel) * ROWS + r) * H + e] = mix_q[i];
+                    }
+                }
+                float mv[EPT], g0 = 0.0f, g1 = 0.0f;
+                const int64_t mBase = r * m_strides[0] + (MSG0 + gsel) * m_strides[1], ms2 = m_strides[2];
+                #pragma unroll
+                for (int i = 0; i < EPT; i++) {
+                    const int e = tid + NT * i;
+                    mv[i] = e < H ? float(m[mBase + e * ms2]) : 0.0f;
+                    g0 = fma(mix_q[i], mix_q[i], g0); g1 = fma(mv[i], mv[i], g1);
+                }
+                const float t0 = ink2_simd_total(g0), t1 = ink2_simd_total(g1);
+                if (lane == 0) { rb0[0 * RSTR + sgi] = t0; rb0[1 * RSTR + sgi] = t1; }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                float hm_lane = 0.0f;
+                if (lane < 2) {
+                    float t = 0.0f;
+                    #pragma unroll
+                    for (int s = 0; s < NSGP; s++) t += rb0[lane * RSTR + s];
+                    hm_lane = metal::precise::rsqrt(t * rinv + 1e-6f);
+                }
+                const float hs = simd_shuffle(hm_lane, ushort(0)), ms = simd_shuffle(hm_lane, ushort(1));
+                threadgroup PO* xsr = xs + size_t(r) * KD;
+                #pragma unroll
+                for (int i = 0; i < EPT; i++) {
+                    const int e = tid + NT * i;
+                    if (e < H) { xsr[e] = static_cast<PO>(mix_q[i] * hs); xsr[H + e] = static_cast<PO>(mv[i] * ms); }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (!isMMA) return;
+            const uint sh = (fm & 1) ? 16u : 0u;
+            const int xoff = (fm / 2) * 8;
+            const int r0 = min(fn, lr - 1), r1 = min(fn + 1, lr - 1);
+            const bool sameR = (r1 == r0);
+            simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            for (int i0 = 0; i0 < NITER; i0 += MD_PF) {
+                #pragma unroll
+                for (int p_i = 0; p_i < MD_PF; p_i++) {
+                    const int i = i0 + p_i;
+                    if (i < NITER) {
+                        const uint4 cur = md_wb[p_i];
+                        if (i + MD_PF < NITER) md_wb[p_i] = wp[(ks + (i + MD_PF) * SK) * 4];
+                        const int s = ks + i * SK;
+                        const uint4 xw0 = *((const threadgroup uint4*)(xs + size_t(r0) * KD + s * 32 + xoff));
+                        const uint4 xw1 = sameR ? xw0
+                            : *((const threadgroup uint4*)(xs + size_t(r1) * KD + s * 32 + xoff));
+                        ink2_md_mma_4pairs_2r<PO>(acc, cur, ushort4(xw0 >> sh), ushort4(xw1 >> sh));
+                    }
+                }
+            }
+            simdgroup_store(acc, mma_out + ks * 64, 8);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            atomic_thread_fence(mem_flags::mem_threadgroup, memory_order_seq_cst, thread_scope_threadgroup);
+            uint arrived = 0;
+            if (lane == 0) arrived = atomic_fetch_add_explicit(&done_cnt[0], 1u, memory_order_relaxed);
+            arrived = simd_broadcast(arrived, 0);
+            if (arrived == uint(SK - 1)) {
+                atomic_thread_fence(mem_flags::mem_threadgroup, memory_order_seq_cst, thread_scope_threadgroup);
+                const int rr = lane >> 3, nl = lane & 7;
+                if (rr < lr) {
+                    float v = mma_out[nl * 8 + rr];
+                    #pragma unroll
+                    for (int s = 1; s < SK; s++) v += mma_out[s * 64 + nl * 8 + rr];
+                    dn[size_t(rr) * (NN * RANK) + md_nb0 + nl] = static_cast<DOT>(v);
+                }
+            }
+            """,
+        header: rowHeader + """
+
+            template <typename T>
+            inline void ink2_md_mma_1pair_2r(thread simdgroup_float8x8& acc, uint p, T u, T v) {
+                if constexpr (sizeof(T) == 2) {
+                    const vec<T, 2> q = as_type<vec<T, 2>>(p);
+                    simdgroup_matrix<T, 8, 8> A, B;
+                    A.thread_elements()[0] = q.x;
+                    A.thread_elements()[1] = q.y;
+                    B.thread_elements()[0] = u;
+                    B.thread_elements()[1] = v;
+                    simdgroup_multiply_accumulate(acc, A, B, acc);
+                }
+            }
+
+            template <typename T>
+            inline void ink2_md_mma_4pairs_2r(thread simdgroup_float8x8& acc, uint4 cur, ushort4 xu0, ushort4 xu1) {
+                if constexpr (sizeof(T) == 2) {
+                    const vec<T, 4> u = as_type<vec<T, 4>>(xu0);
+                    const vec<T, 4> v = as_type<vec<T, 4>>(xu1);
+                    ink2_md_mma_1pair_2r<T>(acc, cur.x, u.x, v.x);
+                    ink2_md_mma_1pair_2r<T>(acc, cur.y, u.y, v.y);
+                    ink2_md_mma_1pair_2r<T>(acc, cur.z, u.z, v.z);
+                    ink2_md_mma_1pair_2r<T>(acc, cur.w, u.w, v.w);
+                }
+            }
+            """)
+
     /// Down-projection outputs per threadgroup of the fused mix + down
     /// (`DARKBLOOM_INKLING2_MIXDOWN_OUTS`: 4, 8, 16 or 32; default adaptive
     /// 8/16 for 1-wave 40-core alignment);
@@ -1774,6 +2016,35 @@ if (tid < OUTS * SK) {
         else { return nil }
         let normType = norms[0].dtype, partialType = partial?.dtype ?? .float32
         let downType: DType = referenceRounding ? dtype : .float32
+        let multiRowTGBytes = rows * k * gateInputType.size + 8 * 64 * 4 + 2 * max(s, 2) * 33 * 4 + 64
+        if mixDownSharedWeightsEnabled, convolved == nil, mmaDown, nn == 3, (rows == 2 || rows == 3),
+            rank % 8 == 0, gateInputType.size == 2, multiRowTGBytes <= 32_768
+        {
+            var mkey = LaunchKey(kernel: 72, dtype: dtype, weightType: dwType, a: hidden, b: rank)
+            mkey.c = s * 1000 + nq * 100 + nn * 10 + msg0
+            mkey.d = (partialType == .float32 ? 8 : 0)
+                + (messages.dtype == .float32 ? 0 : messages.dtype == .bfloat16 ? 32 : 64)
+            mkey.f = rows
+            let launch = (launchCache ?? LocalLaunchCache.current).launch(mkey) {
+                mixDownMultiRowKernel.prepare(
+                    template: [
+                        ("T", dtype), ("PT", partialType), ("H", hidden), ("S", s), ("NQ", nq), ("NN", nn),
+                        ("MSG0", msg0), ("MT", messages.dtype), ("PO", gateInputType), ("DWT", dwType),
+                        ("RANK", rank), ("SK", sk), ("DOT", downType), ("ROWS", rows),
+                    ],
+                    grid: (rowThreads * (nn * rank / 8), 1, 1), threadGroup: (rowThreads, 1, 1),
+                    outputShapes: [[nn, rows, hidden], [rows, nn * rank]],
+                    outputDTypes: [.float32, downType])
+            }
+            let dT = layerConstants.dummy(dtype), ln = nn - 1
+            var inp: [MLXArray] = [partial!]
+            inp.reserveCapacity(17)
+            for i in 0 ..< 6 { inp.append(i < blocks.count ? blocks[i] : dT) }
+            inp += [queries ?? layerConstants.dummy(.float32), norms[0], norms[min(1, ln)], norms[min(2, ln)], messages, epsParams ?? layerConstants.param(eps)]
+            inp += preValidatedDown?.downs3 ?? [gates[0].down, gates[min(1, ln)].down, gates[min(2, ln)].down]
+            inp.append(liveRowsScalar(allowSkip: true))
+            return launch(inp)
+        }
         let ks = convKernel ?? convolved?.weight.dim(-1) ?? 0
         var key = LaunchKey(kernel: 45, dtype: dtype, weightType: dwType, a: hidden, b: rank)
         key.c = s * 1000 + nq * 100 + nn * 10 + msg0
@@ -2890,6 +3161,273 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
             }
             """
 
+    /// Arrival counters for `gateTailFlatScalePairsKernel`: 2 ping-pong slots x 4 gates per
+    /// `(gate module, stream)` (`32 B` per loop layer = `384 B` total).
+    private final class GateTailWorkspaces: @unchecked Sendable {
+        private struct Key: Hashable {
+            let gate: ObjectIdentifier
+            let stream: Int32
+        }
+        private struct Entry {
+            let counters: MLXArray
+            var launches: UInt64
+            let stream: MLX.Stream
+        }
+        private let lock = NSLock()
+        private var entries: [Key: Entry] = [:]
+
+        func next(_ gate: Inkling2MessageGate, stream: MLX.Stream) -> (counters: MLXArray, slot: Int) {
+            let key = Key(gate: ObjectIdentifier(gate), stream: stream.index)
+            let (counters, slot, fresh): (MLXArray, Int, Bool) = lock.withLock {
+                if var entry = entries[key] {
+                    let slot = Int(entry.launches & 1)
+                    entry.launches &+= 1
+                    entries[key] = entry
+                    return (entry.counters, slot, false)
+                }
+                let c = MLXArray([UInt32](repeating: 0, count: 8))
+                entries[key] = Entry(counters: c, launches: 1, stream: stream)
+                return (c, 0, true)
+            }
+            if fresh { eval(counters) }
+            return (counters, slot)
+        }
+    }
+
+    private static let gateTailWorkspaces = GateTailWorkspaces()
+
+    /// Fused single-launch `gateTailFlat` + `pairedProjectionScale` (`P = 8` TGs x `256` threads per
+    /// gate = `24` TGs for `nn = 3`, overlapping `16`-TG `slcTouch` for exact 40-core M5 Max 1-wave
+    /// fill). Eliminates 24 launches/round, balances `sgi = sgi_local * 8 + part` (`288` elems/TG at
+    /// `H = 2304`), writes `packedX` via aligned 32-bit `uint` stores, and skips dead `out` when
+    /// `WRITE_OUT == false`. Strictly 0-ULP bit-identical.
+    private static let gateTailFlatScalePairsKernel = MLXFast.metalKernel(
+        name: "inkling2_gate_tail_flat_scale_pairs",
+        inputNames: [
+            "d", "hg", "m", "f0", "g0", "f1", "g1", "f2", "g2",
+            "nw0", "nw1", "nw2", "prm", "liveRows", "counters",
+        ],
+        outputNames: ["out", "packedX", "vals", "parts"],
+        source: """
+            constexpr int P = 8, TA = 256, NT = 1024, EPT = (H + NT - 1) / NT;
+            constexpr int NJ = (ROWS + 1) / 2;
+            alignas(16) threadgroup float dv[ROWS * RANK];
+            threadgroup float tg_hi[4][ROWS][16];
+            threadgroup uint dev_arr[1];
+            threadgroup float tg_scale[ROWS];
+            const int local = int(thread_index_in_threadgroup);
+            const int sg = int(simdgroup_index_in_threadgroup);
+            const int lane = int(thread_index_in_simdgroup);
+            const int part = int(threadgroup_position_in_grid.x);
+            const int g = int(threadgroup_position_in_grid.y);
+            const int sgi_local = sg >> 1;
+            const int sgHalf = sg & 1;
+            const int sgi = sgi_local * P + part;
+            const int el = lane & 15;
+            const int isG = lane >> 4;
+            const int tid_log = sgi * 32 + sgHalf * 16 + el;
+            const int lr = min(ROWS, max(1, liveRows[0]));
+            for (int idx = local; idx < lr * RANK; idx += TA) {
+                dv[idx] = float(d[size_t(idx / RANK) * NDT + g * RANK + (idx % RANK)]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const device GWT* w = isG ? (g == 0 ? g0 : g == 1 ? g1 : g2) : (g == 0 ? f0 : g == 1 ? f1 : f2);
+            const threadgroup float4* dv4 = (const threadgroup float4*)dv;
+            device atomic_float* vals_a = reinterpret_cast<device atomic_float*>(vals);
+            device atomic_float* parts_a = reinterpret_cast<device atomic_float*>(parts);
+            float ss[NJ];
+            #pragma unroll
+            for (int j = 0; j < NJ; j++) ss[j] = 0.0f;
+            for (int i = 0; i < EPT; i++) {
+                const int e = tid_log + NT * i;
+                if (e >= H) continue;
+                const device uint4* wp = (const device uint4*)(w + size_t(e) * RANK);
+                float acc[ROWS];
+                #pragma unroll
+                for (int r = 0; r < ROWS; r++) acc[r] = 0.0f;
+                if (lr == ROWS) {
+                    uint4 wcur = wp[0];
+                    #pragma unroll
+                    for (int c = 0; c < RANK / 8; c++) {
+                        const uint4 wu = wcur;
+                        if (c + 1 < RANK / 8) wcur = wp[c + 1];
+                        const float2 p0 = ink2_unpack_pair16<GWT>(wu.x), p1 = ink2_unpack_pair16<GWT>(wu.y);
+                        const float2 p2 = ink2_unpack_pair16<GWT>(wu.z), p3 = ink2_unpack_pair16<GWT>(wu.w);
+                        #pragma unroll
+                        for (int r = 0; r < ROWS; r++) {
+                            const float4 d0 = dv4[r * (RANK / 4) + c * 2 + 0], d1 = dv4[r * (RANK / 4) + c * 2 + 1];
+                            float a = acc[r];
+                            a = fma(d0.x, p0.x, a); a = fma(d0.y, p0.y, a);
+                            a = fma(d0.z, p1.x, a); a = fma(d0.w, p1.y, a);
+                            a = fma(d1.x, p2.x, a); a = fma(d1.y, p2.y, a);
+                            a = fma(d1.z, p3.x, a); a = fma(d1.w, p3.y, a);
+                            acc[r] = a;
+                        }
+                    }
+                } else if (lr == 1) {
+                    float a0 = 0.0f;
+                    #pragma unroll
+                    for (int c = 0; c < RANK / 8; c++) {
+                        const uint4 wu = wp[c];
+                        const float2 p0 = ink2_unpack_pair16<GWT>(wu.x), p1 = ink2_unpack_pair16<GWT>(wu.y);
+                        const float2 p2 = ink2_unpack_pair16<GWT>(wu.z), p3 = ink2_unpack_pair16<GWT>(wu.w);
+                        const float4 d0 = dv4[c * 2 + 0], d1 = dv4[c * 2 + 1];
+                        a0 = fma(d0.x, p0.x, a0); a0 = fma(d0.y, p0.y, a0);
+                        a0 = fma(d0.z, p1.x, a0); a0 = fma(d0.w, p1.y, a0);
+                        a0 = fma(d1.x, p2.x, a0); a0 = fma(d1.y, p2.y, a0);
+                        a0 = fma(d1.z, p3.x, a0); a0 = fma(d1.w, p3.y, a0);
+                    }
+                    acc[0] = a0;
+                } else if (lr == 2 && ROWS > 2) {
+                    float a0 = 0.0f, a1 = 0.0f;
+                    #pragma unroll
+                    for (int c = 0; c < RANK / 8; c++) {
+                        const uint4 wu = wp[c];
+                        const float2 p0 = ink2_unpack_pair16<GWT>(wu.x), p1 = ink2_unpack_pair16<GWT>(wu.y);
+                        const float2 p2 = ink2_unpack_pair16<GWT>(wu.z), p3 = ink2_unpack_pair16<GWT>(wu.w);
+                        const float4 d00 = dv4[c * 2 + 0], d01 = dv4[c * 2 + 1];
+                        a0 = fma(d00.x, p0.x, a0); a0 = fma(d00.y, p0.y, a0);
+                        a0 = fma(d00.z, p1.x, a0); a0 = fma(d00.w, p1.y, a0);
+                        a0 = fma(d01.x, p2.x, a0); a0 = fma(d01.y, p2.y, a0);
+                        a0 = fma(d01.z, p3.x, a0); a0 = fma(d01.w, p3.y, a0);
+                        const float4 d10 = dv4[(RANK / 4) + c * 2 + 0], d11 = dv4[(RANK / 4) + c * 2 + 1];
+                        a1 = fma(d10.x, p0.x, a1); a1 = fma(d10.y, p0.y, a1);
+                        a1 = fma(d10.z, p1.x, a1); a1 = fma(d10.w, p1.y, a1);
+                        a1 = fma(d11.x, p2.x, a1); a1 = fma(d11.y, p2.y, a1);
+                        a1 = fma(d11.z, p3.x, a1); a1 = fma(d11.w, p3.y, a1);
+                    }
+                    acc[0] = a0; acc[1] = a1;
+                } else {
+                    #pragma unroll
+                    for (int c = 0; c < RANK / 8; c++) {
+                        const uint4 wu = wp[c];
+                        const float2 p0 = ink2_unpack_pair16<GWT>(wu.x), p1 = ink2_unpack_pair16<GWT>(wu.y);
+                        const float2 p2 = ink2_unpack_pair16<GWT>(wu.z), p3 = ink2_unpack_pair16<GWT>(wu.w);
+                        #pragma unroll
+                        for (int r = 0; r < ROWS; r++) {
+                            if (r < lr) {
+                                const float4 d0 = dv4[r * (RANK / 4) + c * 2 + 0], d1 = dv4[r * (RANK / 4) + c * 2 + 1];
+                                float a = acc[r];
+                                a = fma(d0.x, p0.x, a); a = fma(d0.y, p0.y, a);
+                                a = fma(d0.z, p1.x, a); a = fma(d0.w, p1.y, a);
+                                a = fma(d1.x, p2.x, a); a = fma(d1.y, p2.y, a);
+                                a = fma(d1.z, p3.x, a); a = fma(d1.w, p3.y, a);
+                                acc[r] = a;
+                            }
+                        }
+                    }
+                }
+                float hgv[NJ], mvv[NJ];
+                #pragma unroll
+                for (int j = 0; j < NJ; j++) {
+                    const int r = 2 * j + isG;
+                    hgv[j] = 0.0f; mvv[j] = 0.0f;
+                    if (r < lr) {
+                        const size_t base = (size_t(g) * ROWS + r) * H;
+                        hgv[j] = hg[base + e];
+                        mvv[j] = float(m[(size_t(r) * 4 + MSG0 + g) * H + e]);
+                    }
+                }
+                float tf[ROWS], tgn[ROWS];
+                #pragma unroll
+                for (int r = 0; r < ROWS; r++) { tf[r] = 0.0f; tgn[r] = 0.0f; }
+                #pragma unroll
+                for (int r = 0; r < ROWS; r++) {
+                    if (r >= lr) break;
+                    const float tv = metal::precise::tanh(acc[r]);
+                    const float other = simd_shuffle_xor(tv, ushort(16));
+                    tf[r] = isG ? other : tv;
+                    tgn[r] = isG ? tv : other;
+                }
+                #pragma unroll
+                for (int j = 0; j < NJ; j++) {
+                    const int r = 2 * j + isG;
+                    if (r < lr) {
+                        const float fv = isG ? tf[min(2 * j + 1, ROWS - 1)] : tf[2 * j];
+                        const float gv = isG ? tgn[min(2 * j + 1, ROWS - 1)] : tgn[2 * j];
+                        const float v = (1.0f - fv) * hgv[j] + gv * mvv[j];
+                        atomic_store_explicit(&vals_a[(size_t(g) * ROWS + r) * H + e], v, memory_order_relaxed);
+                        ss[j] = fma(v, v, ss[j]);
+                    }
+                }
+            }
+            if (sgHalf == 1) {
+                #pragma unroll
+                for (int j = 0; j < NJ; j++) {
+                    const int r = 2 * j + isG;
+                    if (r < lr) tg_hi[sgi_local][r][el] = ss[j];
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sgHalf == 0) {
+                #pragma unroll
+                for (int j = 0; j < NJ; j++) {
+                    const int r = 2 * j + isG;
+                    float v = (r < lr) ? (ss[j] + tg_hi[sgi_local][r][el]) : 0.0f;
+                    v += simd_shuffle_down(v, 8);
+                    v += simd_shuffle_down(v, 4);
+                    v += simd_shuffle_down(v, 2);
+                    v += simd_shuffle_down(v, 1);
+                    if (el == 0 && r < lr) {
+                        atomic_store_explicit(&parts_a[(size_t(g) * ROWS + r) * 32 + sgi], v, memory_order_relaxed);
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+            device atomic_uint* cnt = reinterpret_cast<device atomic_uint*>(counters);
+            if (local == 0) {
+                atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+                const uint arr = atomic_fetch_add_explicit(&cnt[SLOT * 4 + g], 1u, memory_order_relaxed);
+                dev_arr[0] = arr;
+                if (arr == uint(P - 1)) {
+                    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+                    atomic_store_explicit(&cnt[SLOT * 4 + g], 0u, memory_order_relaxed);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (dev_arr[0] != uint(P - 1)) return;
+            threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+            if (sg < lr) {
+                const float pv = atomic_load_explicit(&parts_a[(size_t(g) * ROWS + sg) * 32 + lane], memory_order_relaxed);
+                float t = 0.0f;
+                #pragma unroll
+                for (int s = 0; s < 32; s++) t += simd_shuffle(pv, ushort(s));
+                if (lane == 0) tg_scale[sg] = metal::precise::rsqrt(t / float(H) + prm[0]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if constexpr (!WRITE_OUT) { (void)out; }
+            const device NWT* nw = g == 0 ? nw0 : g == 1 ? nw1 : nw2;
+            float sc[ROWS];
+            #pragma unroll
+            for (int r = 0; r < ROWS; r++) sc[r] = r < lr ? tg_scale[r] : 0.0f;
+            for (int e = local; e < H; e += TA) {
+                const float nwe = float(nw[e]);
+                T rv[ROWS];
+                #pragma unroll
+                for (int r = 0; r < ROWS; r++) {
+                    if (r < lr) {
+                        const size_t row = size_t(g) * ROWS + r;
+                        const float v = atomic_load_explicit(&vals_a[row * H + e], memory_order_relaxed);
+                        const T value = static_cast<T>(nwe * (v * sc[r]));
+                        rv[r] = value;
+                        if constexpr (WRITE_OUT) out[row * H + e] = value;
+                    } else {
+                        rv[r] = T(0);
+                    }
+                }
+                const T b0 = rv[0];
+                const T b1 = (lr > 1) ? rv[1] : b0;
+                const T b2 = (lr > 2) ? rv[2] : b1;
+                const T b3 = (lr > 3) ? rv[min(3, ROWS - 1)] : b2;
+                const uint position = (uint(e) & ~7u) + ((uint(e) & 1u) << 2) + ((uint(e) >> 1) & 3u);
+                device T* pBase = packedX + size_t(g) * 4u * uint(H) + 2u * position;
+                *((device uint*)pBase) = as_type<uint>(vec<T, 2>(b0, b1));
+                *((device uint*)(pBase + 2u * uint(H))) = as_type<uint>(vec<T, 2>(b2, b3));
+            }
+            """,
+        header: rowHeader + "\n" + projectionPairHeader,
+        mutableInputs: ["counters"])
+
     private static let gateTailScaleReduceKernel = gateTailScaleReduce(projectionPairs: false)
     private static let pairedProjectionScaleKernel = gateTailScaleReduce(projectionPairs: true)
     private static let gateTailScaleReduceHoistKernel = gateTailScaleReduce(projectionPairs: false, hoist: true)
@@ -2936,9 +3474,11 @@ for (int i = 0; i < EPT; i++) {
     const int e = tid + NT * i;
     if (e < H) {
         const T value = static_cast<T>(float(nw[e]) * (vs[i] * scale));
-        out[row * H + e] = value;
 #ifdef INK2_PROJECTION_PAIRS
+        if constexpr (WRITE_OUT) { out[row * H + e] = value; }
         ink2_store_projection_pair(packedX, size_t(g), H, r, live, e, value);
+#else
+        out[row * H + e] = value;
 #endif
     }
 }
@@ -3779,14 +4319,15 @@ extension Inkling2Kernels {
         messages: MLXArray?, msg0: Int, eps: Float, dtype: DType, rows: Int, hidden: Int,
         capture: Bool = false, flatWeight: MLXArray? = nil, convKernel: Int? = nil,
         epsParams: MLXArray? = nil, tokensParams: MLXArray? = nil, launchCache: LocalLaunchCache? = nil,
-        onProjectionPairs: ((MLXArray) -> Void)? = nil
+        onProjectionPairs: ((MLXArray) -> Void)? = nil, skipNormOut: Bool = false
     ) -> [MLXArray] {
         let s = blocks.count + 1, nq = queries.map { $0.ndim == 1 ? 1 : $0.dim(0) } ?? 0, nn = norms.count
         let splitQ = convolved == nil && !gates && nq == 3 && nn == 3
         let normType = norms[0].dtype, partialType = partial?.dtype ?? .float32, messageType = messages?.dtype ?? .float32
         let gateInputType: DType = referenceRounding ? dtype : .float32
         let ks = convKernel ?? convolved?.weight.dim(-1) ?? 0
-        let pairs = onProjectionPairs != nil && convolved == nil && !gates && rows == 3 && dtype == .bfloat16 && hidden % 32 == 0
+        let pairs = onProjectionPairs != nil && convolved == nil && !gates && (rows == 3 || rows == 4) && dtype == .bfloat16 && hidden % 32 == 0
+        let writeOut = !(pairs && skipNormOut && skipDeadNormOutEnabled)
         let mixHoist = (skHoist & 32) != 0 && convolved == nil && !gates
         let mixHoistV2 = mixHoist && (skHoist & 64) != 0
         let kernel = mixHoistV2 ? (pairs ? pairedProjectionMixHoistV2Kernel : givenNormsMixHoistV2Kernel)
@@ -3796,10 +4337,11 @@ extension Inkling2Kernels {
         key.c = s * 1000 + nq * 100 + nn * 10 + msg0
         key.d = (convolved == nil ? 0 : 1) + (gates ? 2 : 0) + (convolved?.boundary == true ? 4 : 0)
             + (partialType == .float32 ? 8 : 0) + (capture ? 16 : 0) + (splitQ ? 32 : 0) + (pairs ? 64 : 0)
+            + (writeOut ? 0 : 128)
         key.e = (convolved?.tokens ?? 0) + 1000 * ks
         key.f = (messageType == .float32 ? 0 : messageType == .bfloat16 ? 1 : 2) + (mixHoistV2 ? (2 << 20) : (mixHoist ? (1 << 20) : 0))
         let launch = (launchCache ?? LocalLaunchCache.current).launch(key) {
-            let outs = (gates ? [[nn, rows, 2 * hidden], [nn, rows, hidden]] : [[nn, rows, hidden]])
+            let outs = (gates ? [[nn, rows, 2 * hidden], [nn, rows, hidden]] : [writeOut ? [nn, rows, hidden] : [1]])
                 + (convolved.map { [[rows, hidden], [capture ? rows : rows / $0.tokens, $0.state.dim(1), hidden]] } ?? [])
                 + (pairs ? [[nn, 4, hidden]] : [])
             let oTypes: [DType] = (gates ? [gateInputType, .float32] : [dtype]) + (convolved == nil ? [] : [.float32, dtype]) + (pairs ? [dtype] : [])
@@ -3809,6 +4351,7 @@ extension Inkling2Kernels {
                 ("MSG0", msg0), ("MT", messageType), ("PO", gateInputType),
             ]
             if convolved == nil && !gates { t.append(("SPLIT_Q", splitQ)) }
+            if pairs { t.append(("WRITE_OUT", writeOut)) }
             if let c = convolved { t += [("KS", ks), ("LC", c.tokens == 1 ? 1 : 0), ("RR", referenceRounding), ("BOUNDARY", c.boundary), ("CAP", capture)] }
             else { t.append(("PT", partialType)) }
             return kernel.prepare(template: t, grid: (rowThreads * rows, splitQ ? nn : 1, 1), threadGroup: (rowThreads, 1, 1), outputShapes: outs, outputDTypes: oTypes)
@@ -3870,7 +4413,8 @@ extension Inkling2Kernels {
         precomputedFG: (arrays: [MLXArray], dtype: DType, rank: Int)? = nil,
         epsParams: MLXArray? = nil, launchCache: LocalLaunchCache? = nil,
         onProjectionPairs: ((MLXArray) -> Void)? = nil,
-        onVals: ((MLXArray) -> Void)? = nil
+        onVals: ((MLXArray) -> Void)? = nil,
+        skipNormOut: Bool = false
     ) -> MLXArray? {
         guard gateTailCoalescedEnabled, rows >= 1, rows <= 8, (rows == 1 || gateTailSharedEnabled) else { return nil }
         let nn = gates.count, rank: Int, fg: [MLXArray], gateType: DType
@@ -3887,12 +4431,44 @@ extension Inkling2Kernels {
         }) else { return nil }
         let lc = launchCache ?? LocalLaunchCache.current
         let mf = messages.dtype == .float32 ? 0 : messages.dtype == .bfloat16 ? 1 : 2
+        let lrScalar = liveRowsScalar(allowSkip: rows > 1)
+        let ln = nn - 1
+        let pairs = onProjectionPairs != nil && (rows == 3 || rows == 4) && dtype == .bfloat16 && hidden % 32 == 0
+        let writeOut = !(pairs && skipNormOut && skipDeadNormOutEnabled)
+        if fusedGateTailScaleEnabled, pairs, gateTailRowSplit, gateType != .float32, rank % 8 == 0,
+            let firstGate = gates.first
+        {
+            onVals?(down)
+            let (counters, slot) = gateTailWorkspaces.next(firstGate, stream: MLX.Stream.defaultStream)
+            var fkey = LaunchKey(kernel: 73, dtype: dtype, weightType: down.dtype, a: hidden, b: rows)
+            fkey.c = nn * 100 + msg0; fkey.d = rank + (slot << 16) + (writeOut ? 0 : (1 << 18))
+            fkey.e = (gateType == .float16 ? 2 : 0) + (norms[0].dtype == .float32 ? 8 : norms[0].dtype == .float16 ? 16 : 0)
+            fkey.f = mf
+            let fused = lc.launch(fkey) {
+                gateTailFlatScalePairsKernel.prepare(
+                    template: [
+                        ("T", dtype), ("GWT", gateType), ("NWT", norms[0].dtype),
+                        ("H", hidden), ("RANK", rank), ("NDT", nn * rank),
+                        ("MSG0", msg0), ("MT", messages.dtype), ("ROWS", rows),
+                        ("SLOT", slot), ("WRITE_OUT", writeOut),
+                    ],
+                    grid: (8 * 256, nn, 1), threadGroup: (256, 1, 1),
+                    outputShapes: [
+                        writeOut ? [nn, rows, hidden] : [1],
+                        [nn, 4, hidden],
+                        [nn, rows, hidden],
+                        [nn, rows, 32],
+                    ],
+                    outputDTypes: [dtype, dtype, .float32, .float32])
+            }([down, hg, messages] + fg + [norms[0], norms[min(1, ln)], norms[min(2, ln)], epsParams ?? layerConstants.param(eps), lrScalar, counters])
+            onProjectionPairs?(fused[1])
+            return fused[0]
+        }
         let ta = nn == 1 ? 128 : gateTailFlatThreads
         let gtfHoist = (skHoist & 1) != 0 && (rows == 2 || rows == 3) && gateTailRowSplit && rank % 8 == 0 && gateType != .float32 && hidden % 16 == 0 && ta % 32 == 0
         var key = LaunchKey(kernel: 61, dtype: dtype, weightType: down.dtype, a: hidden, b: rows)
         key.c = nn * 100 + msg0; key.d = rank
         key.e = gateType == .float32 ? 1 : gateType == .float16 ? 2 : 0; key.f = mf + 4 * ta + (gateTailRowSplit ? 1024 : 0) + (gtfHoist ? (1 << 20) : 0)
-        let lrScalar = liveRowsScalar(allowSkip: rows > 1)
         let vals = lc.launch(key) {
             (gtfHoist ? gateTailFlatHoistKernel : gateTailFlatKernel).prepare(
                 template: [("T", dtype), ("GWT", gateType), ("H", hidden), ("RANK", rank), ("NDT", nn * rank), ("MSG0", msg0), ("MT", messages.dtype), ("TA", ta), ("ROWS", rows), ("ROWSPLIT", gateTailRowSplit)],
@@ -3900,17 +4476,17 @@ extension Inkling2Kernels {
                 outputShapes: [[nn, rows, hidden]], outputDTypes: [.float32])
         }([down, hg, messages] + fg + [lrScalar])[0]
         onVals?(vals)
-        let ln = nn - 1
         var skey = LaunchKey(kernel: 62, dtype: dtype, weightType: norms[0].dtype, a: hidden, b: rows); skey.c = nn
-        let pairs = onProjectionPairs != nil && rows == 3 && dtype == .bfloat16 && hidden % 32 == 0
         let scaleHoist = (skHoist & 16) != 0
-        skey.d = (pairs ? 1 : 0) + (scaleHoist ? 2 : 0)
+        skey.d = (pairs ? 1 : 0) + (scaleHoist ? 2 : 0) + (writeOut ? 0 : 4)
         let scaled = lc.launch(skey) {
-            (scaleHoist ? (pairs ? pairedProjectionScaleHoistKernel : gateTailScaleReduceHoistKernel)
+            var st: [(String, any KernelTemplateArg)] = [("T", dtype), ("NWT", norms[0].dtype), ("H", hidden)]
+            if pairs { st.append(("WRITE_OUT", writeOut)) }
+            return (scaleHoist ? (pairs ? pairedProjectionScaleHoistKernel : gateTailScaleReduceHoistKernel)
                         : (pairs ? pairedProjectionScaleKernel : gateTailScaleReduceKernel)).prepare(
-                template: [("T", dtype), ("NWT", norms[0].dtype), ("H", hidden)],
+                template: st,
                 grid: (rowThreads * rows, nn, 1), threadGroup: (rowThreads, 1, 1),
-                outputShapes: [[nn, rows, hidden]] + (pairs ? [[nn, 4, hidden]] : []),
+                outputShapes: [writeOut ? [nn, rows, hidden] : [1]] + (pairs ? [[nn, 4, hidden]] : []),
                 outputDTypes: pairs ? [dtype, dtype] : [dtype])
         }([vals, norms[0], norms[min(1, ln)], norms[min(2, ln)], epsParams ?? layerConstants.param(eps), lrScalar])
         if pairs { onProjectionPairs?(scaled[1]) }
@@ -4379,14 +4955,14 @@ extension Inkling2Kernels {
             ? (Inkling2BytesProjection.slcTouchQkvMB * 1024 * 1024) : 0
         var qkvSlcOrderDep: MLXArray? = nil
 
+        let hasAttnMsg = prep.attnGateModules != nil && msg != nil
+        let distinct = hasAttnMsg ? (prep.tailNorms.count > 1) : (prep.inputNorms.count > 1)
+        let pairedPlan = distinct ? prep.pairedDistinct : prep.pairedShared
         var projectionPairs: MLXArray?
-        let keepPairs: ((MLXArray) -> Void)?
-        if b == 1 && rows == 3 && h % 32 == 0 && dtype == .bfloat16
-            && Inkling2BytesProjection.projectionPairsEnabled {
-            keepPairs = { projectionPairs = $0 }
-        } else {
-            keepPairs = nil
-        }
+        let pairedReady = b == 1 && (rows == 3 || rows == 4) && h % 32 == 0 && dtype == .bfloat16
+            && Inkling2BytesProjection.projectionPairsEnabled && (pairedPlan?.isReady() ?? false)
+        let keepPairs: ((MLXArray) -> Void)? = pairedReady ? { projectionPairs = $0 } : nil
+        let skipNormOut = pairedReady && Inkling2Diagnostics.section == nil
         let normed: MLXArray
         var tailInputs: (partial: [MLXArray], norms: [MLXArray])?
         if let gateModules = prep.attnGateModules, let msg {
@@ -4403,7 +4979,8 @@ extension Inkling2Kernels {
                 hg: fusedDown?[0] ?? prepOut[1], messages: msg, msg0: 0, norms: prep.tailNorms, eps: eps,
                 dtype: dtype, rows: rows, hidden: h, precomputedFG: prep.attnGateFG,
                 epsParams: prep.epsParams, launchCache: lc, onProjectionPairs: keepPairs,
-                onVals: qkvSlcBytes > 0 ? { qkvSlcOrderDep = $0 } : nil)
+                onVals: qkvSlcBytes > 0 ? { qkvSlcOrderDep = $0 } : nil,
+                skipNormOut: skipNormOut)
             {
                 normed = flatNormed
             } else {
@@ -4419,10 +4996,10 @@ extension Inkling2Kernels {
             normed = rowMix(
                 partial: flat, convolved: nil, blocks: blocks, queries: prep.attnQueryFP32, norms: prep.inputNorms,
                 gates: false, messages: nil, msg0: 0, eps: eps, dtype: dtype, rows: rows, hidden: h,
-                epsParams: prep.epsParams, launchCache: lc, onProjectionPairs: keepPairs)[0]
+                epsParams: prep.epsParams, launchCache: lc, onProjectionPairs: keepPairs,
+                skipNormOut: skipNormOut)[0]
             if qkvSlcBytes > 0 { qkvSlcOrderDep = flat }
         }
-        let distinct = normed.dim(0) > 1
         Inkling2Diagnostics.section?("inputs", [normed])
 
         let projSpec = distinct ? prep.projDistinct : prep.projShared
@@ -4433,10 +5010,9 @@ extension Inkling2Kernels {
             }
         }
         let qkvTouch = qkvSlcOrderDep.map { (bytes: qkvSlcBytes, orderDep: $0) }
-        let pairedPlan = distinct ? prep.pairedDistinct : prep.pairedShared
         let products: MLXArray
         if let transformed { products = transformed }
-        else if let projectionPairs, let paired = pairedPlan?.product(projectionPairs, touch: qkvTouch) {
+        else if let projectionPairs, let paired = pairedPlan?.product(projectionPairs, rows: rows, touch: qkvTouch) {
             products = paired
         } else {
             let viaScale = tailInputs.map { gateTailScale($0.partial, norms: $0.norms, eps: eps, dtype: dtype, rows: rows, hidden: h, epsParams: prep.epsParams, launchCache: lc) } ?? normed
