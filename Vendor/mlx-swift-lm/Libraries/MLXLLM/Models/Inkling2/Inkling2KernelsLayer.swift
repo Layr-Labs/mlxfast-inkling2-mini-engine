@@ -4390,12 +4390,22 @@ extension Inkling2Kernels {
         let normed: MLXArray
         var tailInputs: (partial: [MLXArray], norms: [MLXArray])?
         if let gateModules = prep.attnGateModules, let msg {
+            // Match the S7 tape-order alias. Both kernels may read flat and msg.
+            var attnMixInput = flat
+            if Inkling2BytesProjection.qkvMixTouchEnabled, b == 1, rows == 3,
+                h == 2304, dtype == .bfloat16, step.engine != nil,
+                qkvSlcBytes == 3 * 1024 * 1024, let spec = prep.projDistinct,
+                let tile = Inkling2BytesProjection.cachedPreTile(spec.segments.map(\.weight)),
+                let early = Inkling2BytesProjection.qkvMixTouch(tile, flat: flat, msg: msg)
+            {
+                attnMixInput = depends(input: flat, dependencies: [early])
+            }
             let fusedDown = rowMixDown(
-                partial: flat, convolved: nil, blocks: blocks, queries: prep.attnQueryFP32, norms: prep.mixNorms,
+                partial: attnMixInput, convolved: nil, blocks: blocks, queries: prep.attnQueryFP32, norms: prep.mixNorms,
                 gates: gateModules, messages: msg, msg0: 0, eps: eps, dtype: dtype, rows: rows, hidden: h,
                 preValidatedDown: prep.attnGateDown, epsParams: prep.epsParams, launchCache: lc)
             let prepOut = fusedDown ?? rowMix(
-                partial: flat, convolved: nil, blocks: blocks, queries: prep.attnQueryFP32, norms: prep.mixNorms,
+                partial: attnMixInput, convolved: nil, blocks: blocks, queries: prep.attnQueryFP32, norms: prep.mixNorms,
                 gates: true, messages: msg, msg0: 0, eps: eps, dtype: dtype, rows: rows, hidden: h,
                 epsParams: prep.epsParams, launchCache: lc)
             if rows > 1, let flatNormed = messageGatesFlatAndScale(
@@ -4609,7 +4619,7 @@ extension Inkling2Kernels {
                     moeTouchW, experts: prep.gateUp.experts, predIds: prediction.ids,
                     predLiveRows: prediction.liveRows, orderDep: dep, startKB: startKB, spanKB: spanKB)
             }
-            let waves = (b == 1 && rows == 3 && canPackPlan && mlpGate != nil && msg != nil
+            let waves = (b == 1 && ((rows == 3 && canPackPlan) || rows == 4) && mlpGate != nil && msg != nil
                 && prep.gateUp.format == .nvfp4 && moeTouchW.nbytes == 128 * 2304 * 1152)
                 ? Inkling2BytesProjection.expertTouchWaves : 1
             if waves == 1 { moeSlcDep = touch(residual, 0, 1024) }

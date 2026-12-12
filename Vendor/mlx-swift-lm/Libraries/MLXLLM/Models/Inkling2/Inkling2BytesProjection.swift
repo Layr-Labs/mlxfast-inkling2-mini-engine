@@ -1573,6 +1573,41 @@ for (int e = int(thread_index_in_threadgroup); e < OUTPUTS; e += int(threads_per
         source: "(void)slcDep;\n" + segmentedPreSource,
         header: header + "\n" + Inkling2Kernels.liveRowsLoadHeader)
 
+    fileprivate static let qkvMixTouchKernel = MLXFast.metalKernel(
+        name: "inkling2_bytes_qkv_mix_touch",
+        inputNames: ["buf", "orderDep", "loopDep"],
+        outputNames: ["out"],
+        source: """
+(void)orderDep;
+(void)loopDep;
+const device uint4* src = (const device uint4*)buf + uint(OFFSET_V4);
+const uint gid = thread_position_in_grid.x;
+const uint stride = threads_per_grid.x;
+uint acc0 = 0u, acc1 = 0u, acc2 = 0u, acc3 = 0u;
+uint i = gid;
+const uint end = uint(NVEC4);
+const uint s2 = stride * 2u, s3 = stride * 3u, s4 = stride * 4u;
+for (; i + s3 < end; i += s4) {
+    const uint4 v0 = src[i * uint(STRIDE)];
+    const uint4 v1 = src[(i + stride) * uint(STRIDE)];
+    const uint4 v2 = src[(i + s2) * uint(STRIDE)];
+    const uint4 v3 = src[(i + s3) * uint(STRIDE)];
+    acc0 ^= v0.x ^ v0.y ^ v0.z ^ v0.w;
+    acc1 ^= v1.x ^ v1.y ^ v1.z ^ v1.w;
+    acc2 ^= v2.x ^ v2.y ^ v2.z ^ v2.w;
+    acc3 ^= v3.x ^ v3.y ^ v3.z ^ v3.w;
+}
+for (; i < end; i += stride) {
+    const uint4 v = src[i * uint(STRIDE)];
+    acc0 ^= v.x ^ v.y ^ v.z ^ v.w;
+}
+const uint acc = simd_xor((acc0 ^ acc1) ^ (acc2 ^ acc3));
+if (thread_index_in_simdgroup == 0u) {
+    out[threadgroup_position_in_grid.x * 8u + simdgroup_index_in_threadgroup] = acc;
+}
+""",
+        ensureRowContiguous: false)
+
     /// Concurrent SLC weight pre-load touch kernel: streams `[0, NVEC4)` strided `uint4` elements in
     /// 4x-unrolled coalesced bursts (`TGS × 256` threads, 0 B TG mem, 0 barriers) on idle GPU cores
     /// alongside an immediately preceding low-occupancy kernel.
@@ -2682,6 +2717,28 @@ public enum Inkling2BytesProjection {
         case .uint16: return 7
         default: return 0
         }
+    }
+
+    static let qkvMixTouchEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_QKV_MIX"] != "0"
+
+    // A separate [3,6) MiB read. The usual [0,3) MiB read still starts from onVals.
+    // Bind both inputs so the loop reset cannot pull this up to the saved loop entry.
+    static func qkvMixTouch(_ buffer: MLXArray, flat: MLXArray, msg: MLXArray) -> MLXArray? {
+        let span = 3 * 1024 * 1024
+        guard buffer.nbytes >= 2 * span else { return nil }
+        let count = span / 16, tgs = slcTouchTGs
+        // kind 19 uses total == 0 for the stock two-input SLC launch.
+        let key = LaunchKey(
+            kind: 19, k: count, rows: tgs, total: span, base: dtypeCode(msg.dtype), sk: 8,
+            sizesHash: dtypeCode(buffer.dtype), sourcesHash: dtypeCode(flat.dtype), flags: 1)
+        let launch = launches.launch(key) {
+            Inkling2BytesRows.qkvMixTouchKernel.prepare(
+                template: [("NVEC4", count), ("OFFSET_V4", count), ("STRIDE", 1)],
+                grid: (tgs * 256, 1, 1), threadGroup: (256, 1, 1),
+                outputShapes: [[tgs * 8]], outputDTypes: [.uint32])
+        }
+        return launch([buffer, flat, msg])[0]
     }
 
     /// Issues `slcTouchKernel` to stream the first `byteCount` bytes of static `buffer` into SLC
