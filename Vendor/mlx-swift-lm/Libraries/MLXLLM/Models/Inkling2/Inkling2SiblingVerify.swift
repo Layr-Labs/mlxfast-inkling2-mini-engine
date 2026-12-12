@@ -42,8 +42,8 @@ public enum Inkling2SiblingVerify {
     /// - `3`: switch to `FORK_TUNE1` when raw `p1 < 0.65`
     /// Optional float override `DARKBLOOM_INKLING2_P1_FORK_GATE` directly sets the raw `p1` threshold.
     public static let p1ForkMode: Int = {
-        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_P1_FORK"],
-              let v = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines)), (0 ... 3).contains(v)
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_P1_FORK"] else { return 1 }
+        guard let v = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines)), (0 ... 3).contains(v)
         else { return 0 }
         return v
     }()

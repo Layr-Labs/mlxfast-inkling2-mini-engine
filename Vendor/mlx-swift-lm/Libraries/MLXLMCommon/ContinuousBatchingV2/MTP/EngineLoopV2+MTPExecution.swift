@@ -1510,6 +1510,7 @@ extension EngineLoopV2 {
         else { return }
         var requestedDepths: [Int] = []
         if Self.mtpWarmVerifyEnabled || (extK > baseDepth && mtp.drafter is any CBv2MTPExternalDraftBypassing) {
+            if mtp.usesBurstDepth { requestedDepths.append(contentsOf: [2, 3]) }
             requestedDepths.append(baseDepth)
         }
         if extK > baseDepth, mtp.drafter is any CBv2MTPExternalDraftBypassing {
