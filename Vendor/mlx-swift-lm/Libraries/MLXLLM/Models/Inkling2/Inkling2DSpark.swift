@@ -640,7 +640,8 @@ public final class Inkling2DSparkModel: Module {
             return as_type<bfloat16_t>(ushort(as_type<uint>(float(c)) >> 16));
         }
         static inline __attribute__((always_inline)) uint dspark_q6_hi_expand(uint h8) {
-            return (((h8 & 0x0Fu) * 0x00001040u) | ((h8 & 0xF0u) * 0x01040000u)) & 0xC0C0C0C0u;
+            // Copies at shifts 0, 10, 20 and 30 put successive fields at each byte's top.
+            return ((h8 & 0xFFu) * 0x40100401u) & 0xC0C0C0C0u;
         }
         static inline __attribute__((always_inline)) uint dspark_q5_hi_expand(uint h4) {
             return ((h4 & 0xFu) * 0x10204080u) & 0x80808080u;
@@ -1317,7 +1318,9 @@ public final class Inkling2DSparkModel: Module {
         const uint loByte = uint(q0 & 0xF) | (uint(q1 & 0xF) << 4);
         uint loWord = loByte << (sub * 8u);
         loWord |= simd_shuffle_xor(loWord, 1); loWord |= simd_shuffle_xor(loWord, 2);
-        uint hiWord = (uint((q0 >> 4) & 3) << (sub * 2u)) | (uint((q1 >> 4) & 3) << (8u + sub * 2u));
+        // Store the four high-bit pairs MSB first for dspark_q6_hi_expand in both layouts.
+        const uint hiShift = (3u - sub) * 2u;
+        uint hiWord = (uint((q0 >> 4) & 3) << hiShift) | (uint((q1 >> 4) & 3) << (8u + hiShift));
         hiWord |= simd_shuffle_xor(hiWord, 1); hiWord |= simd_shuffle_xor(hiWord, 2);
         const uint loOther = simd_shuffle_xor(loWord, 16), hiOther = simd_shuffle_xor(hiWord, 16);
         if constexpr (TILED) {

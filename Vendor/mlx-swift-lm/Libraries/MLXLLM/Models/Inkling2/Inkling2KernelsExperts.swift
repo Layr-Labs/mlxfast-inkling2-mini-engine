@@ -2084,47 +2084,37 @@ extension Inkling2Kernels {
                         return half2(ink2e_e4m3_h128(s16 & 0xFFu), ink2e_e4m3_h128(s16 >> 8));
                     }
                 }
-                const uint baseP184 = sc.baseP1072 - 952u;
+                constexpr uint bits = MODE == 2 ? 4u : 5u;
+                uint pair;
                 if constexpr (SW_SHIFT) {
                     if constexpr (MODE == 2) {
                         sw = (it == 4u) ? sc.sw1 : ((it == 8u) ? sc.sw2 : sw);
-                        const uint pair = sw;
-                        sw >>= 8u;
-                        return half2(
-                            as_type<half>(ushort((baseP184 + (pair & 15u)) << 7)),
-                            as_type<half>(ushort((baseP184 + ((pair >> 4) & 15u)) << 7)));
-                    }
-                    if constexpr (MODE == 1) {
+                    } else if constexpr (MODE == 1) {
                         sw = (it == 3u) ? sc.sw1 : ((it == 6u) ? sc.sw2 : sw);
                     } else {
                         sw = (it == 3u) ? sc.sw1 : sw;
                     }
-                    const uint pair = sw;
-                    sw >>= 10u;
-                    return half2(
-                        as_type<half>(ushort((baseP184 + (pair & 31u)) << 7)),
-                        as_type<half>(ushort((baseP184 + ((pair >> 5) & 31u)) << 7)));
-                }
-                (void)sw;
-                if constexpr (MODE == 2) {
-                    const uint pair = (it < 4u)
+                    pair = sw;
+                    sw >>= 2u * bits;
+                } else if constexpr (MODE == 2) {
+                    pair = (it < 4u)
                         ? (sc.sw0 >> (it * 8u))
                         : ((it < 8u) ? (sc.sw1 >> ((it - 4u) * 8u)) : sc.sw2);
-                    return half2(
-                        as_type<half>(ushort((baseP184 + (pair & 15u)) << 7)),
-                        as_type<half>(ushort((baseP184 + ((pair >> 4) & 15u)) << 7)));
-                }
-                uint pair;
-                if constexpr (MODE == 1) {
+                } else if constexpr (MODE == 1) {
                     const uint w = (it < 3u) ? sc.sw0 : (it < 6u) ? sc.sw1 : sc.sw2;
                     const uint j = (it < 3u) ? it : (it < 6u) ? (it - 3u) : (it - 6u);
                     pair = w >> (j * 10u);
                 } else {
                     pair = (it < 3u) ? (sc.sw0 >> (it * 10u)) : (sc.sw1 >> ((it - 3u) * 10u));
                 }
-                return half2(
-                    as_type<half>(ushort((baseP184 + (pair & 31u)) << 7)),
-                    as_type<half>(ushort((baseP184 + ((pair >> 5) & 31u)) << 7)));
+                // Place both deltas at bit 7 of their half, then add the common bias once.
+                // The two copies cannot overlap (2 * bits <= 16 - bits), and even
+                // (246 + 31) << 7 fits in one halfword, so there is no cross-lane carry.
+                constexpr uint pairMask = (1u << (2u * bits)) - 1u;
+                constexpr uint spread = (1u << 7u) | (1u << (23u - bits));
+                constexpr uint deltaMask = ((1u << bits) - 1u) * 0x00800080u;
+                const uint base = (sc.baseP1072 - 952u) * 0x00800080u;
+                return as_type<half2>(base + (((pair & pairMask) * spread) & deltaMask));
             }
             template <int J>
             __attribute__((always_inline))

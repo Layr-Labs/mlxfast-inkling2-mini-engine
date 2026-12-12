@@ -3012,11 +3012,14 @@ static constant ulong INK2_4D_LUT[256] = { \(lutEntries) };
 IA float ink2_rsgn(uint k) { return (((k*2654435761u)^(k>>3u))&1u)?-1.0f:1.0f; }
 IA float4 ink2_rsgn4(uint k) { return float4(ink2_rsgn(k),ink2_rsgn(k+1u),ink2_rsgn(k+2u),ink2_rsgn(k+3u)); }
 IA void ink2_u4d(uint W, uint S, thread half4& h0, thread half4& h1, thread half4& h2, thread half4& h3) {
-uchar4 ib=as_type<uchar4>(W); uint s=S&0xFFFFu;
-h0=as_type<half4>(as_type<uint2>(INK2_4D_LUT[ib.x])^uint2(((s&3u)*0x40008000u)&0x80008000u,((s>>2u)*0x40008000u)&0x80008000u));
-h1=as_type<half4>(as_type<uint2>(INK2_4D_LUT[ib.y])^uint2(((s>>4u)*0x40008000u)&0x80008000u,((s>>6u)*0x40008000u)&0x80008000u));
-h2=as_type<half4>(as_type<uint2>(INK2_4D_LUT[ib.z])^uint2(((s>>8u)*0x40008000u)&0x80008000u,((s>>10u)*0x40008000u)&0x80008000u));
-h3=as_type<half4>(as_type<uint2>(INK2_4D_LUT[ib.w])^uint2(((s>>12u)*0x40008000u)&0x80008000u,((s>>14u)*0x40008000u)&0x80008000u));
+    const uchar4 ib = as_type<uchar4>(W);
+    // Bits 2i and 2i+16 now hold signs 2i and 2i+1. The overlap at bit 15 is unused.
+    const uint s = (S & 0xFFFFu) | (S << 15u);
+    const uint2 mask = uint2(0x80008000u);
+    h0 = as_type<half4>(as_type<uint2>(INK2_4D_LUT[ib.x]) ^ (uint2(s << 15u, s << 13u) & mask));
+    h1 = as_type<half4>(as_type<uint2>(INK2_4D_LUT[ib.y]) ^ (uint2(s << 11u, s <<  9u) & mask));
+    h2 = as_type<half4>(as_type<uint2>(INK2_4D_LUT[ib.z]) ^ (uint2(s <<  7u, s <<  5u) & mask));
+    h3 = as_type<half4>(as_type<uint2>(INK2_4D_LUT[ib.w]) ^ (uint2(s <<  3u, s <<  1u) & mask));
 }
 IA void ink2_fwht256(thread float (&v)[8], uint lane) {
 #define IBF(a,b) { float t=(a); (a)=t+(b); (b)=t-(b); }
