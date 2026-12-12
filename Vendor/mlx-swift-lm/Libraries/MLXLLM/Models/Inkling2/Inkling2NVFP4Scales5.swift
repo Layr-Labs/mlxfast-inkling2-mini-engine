@@ -1,7 +1,7 @@
 // Zero-escape packed scale codecs for MoE expert banks:
 //   - NVFP4 (layers 0..19): 5-bit packed E4M3 scales (-33.3% scale DRAM, 0 K-loop loads).
 //     mode 1 (K=2304): [E, N/4, 3, 32] uint32 (96 B/row); mode 3 (K=1152): [E, N/4, 48] uint32 (48 B/row).
-//     mode 6 (K=2304): mode 2 tiles [E, N/4, 80] uint32 (80 B/row) followed by a pool of mode 1 words
+//     mode 7 (K=2304): interleaved tiles [E, N/4, 80] uint32 (80 B/row) followed by a pool of mode 1 words
 //     (2 uint32 per lane whose 18 codes span 16..31); built and CPU-verified when mode 2 is refused.
 //   - MXFP8 (layers 20..23): 3-bit packed E8M0 exponent scales (-55.6% scale DRAM, 0 K-loop loads).
 //     mode 4 (K=2304): [E, N/4, 32] uint32 (32 B/row, 2 cache lines/warp, per-row base in bits 27..30).
@@ -173,10 +173,10 @@ final class Inkling2NVFP4Scales5Bank: @unchecked Sendable {
     let experts: Int
     let outputs: Int
     let inputs: Int
-    let mode: Int          // 1/2/3/6 = NVFP4 (K=2304/2304/1152/2304), 4/5 = MXFP8 3-bit (K=2304/1152)
-    let packed: MLXArray   // uint32 (modes 1, 2, 3, 4, 6) or uint16 (mode 5)
+    let mode: Int          // 1/2/3/7 = NVFP4 (K=2304/2304/1152/2304), 4/5 = MXFP8 3-bit (K=2304/1152)
+    let packed: MLXArray   // uint32 (modes 1, 2, 3, 4, 7) or uint16 (mode 5)
     let allFit: Bool       // true when 0 rows overflowed to raw fallback (verified on GPU)
-    let poolWords: Int     // mode 6: mode 1 words appended after the stride-80 tiles (0 otherwise)
+    let poolWords: Int     // mode 7: mode 1 words appended after the stride-80 tiles (0 otherwise)
 
     // Each published copy is immutable and keeps the existing packed buffer alive.
     private(set) weak var plane3Weight: MLXArray?
@@ -214,8 +214,8 @@ enum Inkling2NVFP4Scales5 {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MXFP8_SC3"]?.lowercased()
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
     }()
-    /// Mode 6 for K = 2304 NVFP4 banks that refuse mode 2 (`DARKBLOOM_INKLING2_SC5_MODE6`, default on;
-    /// `0` keeps the mode 1 bank): mode 2 tile words at stride 80 plus a pool of mode 1 words for
+    /// Mode 7 for K = 2304 NVFP4 banks that refuse mode 2 (`DARKBLOOM_INKLING2_SC5_MODE6`, default on;
+    /// `0` keeps the mode 1 bank): interleaved tile words at stride 80 plus a pool of mode 1 words for
     /// the lanes whose 18 codes span 16..31. The decode kernels run their mode 1 K-loop on it.
     static let mode6Enabled: Bool = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SC5_MODE6"]?.lowercased()
@@ -761,7 +761,7 @@ if (bad != 0u) atomic_fetch_add_explicit((device atomic_uint*)stats, bad, memory
         }
         guard sCount == k / 16 else { return nil }
         if k == 2304 {
-            // Mode 2 tiles kept for mode 6 when mode 2 itself is refused (nil with MODE6 = 0).
+            // Mode 2 tiles kept for mode 7 when mode 2 itself is refused (nil with MODE6 = 0).
             var mode6Tiles: MLXArray? = nil
             if sc4Enabled || mode6Enabled {
                 let p4 = encodeMode2Kernel(
@@ -795,10 +795,10 @@ if (bad != 0u) atomic_fetch_add_explicit((device atomic_uint*)stats, bad, memory
             let st1 = mm.asArray(UInt32.self)
             guard st1[0] == 0 else { return nil }
             if let p4 = mode6Tiles,
-                let bank6 = buildMode6(
+                let bank7 = buildMode7(
                     tiles: p4, mode1: packed, scales: scales, e: e, n: n, k: k, allFit: st1[1] == 0)
             {
-                return bank6
+                return bank7
             }
             return Inkling2NVFP4Scales5Bank(
                 experts: e, outputs: n, inputs: k, mode: 1, packed: packed, allFit: st1[1] == 0)
@@ -820,16 +820,12 @@ if (bad != 0u) atomic_fetch_add_explicit((device atomic_uint*)stats, bad, memory
         return nil
     }
 
-    /// Builds a mode 6 bank on the CPU from the mode 2 tiles (`tiles`, [E, N/4, 80]) and the mode 1
-    /// words (`mode1`, [E, N/4, 3, 32]) of the same scales:
-    /// - a lane that fits mode 2 keeps its mode 2 words;
-    /// - a lane that fits mode 1 only keeps the mode 2 sentinel (base code 63), holds the mode 1 `sw0`
-    ///   in word 0 and, in word 1, the word offset from its tile to a pool entry `{sw1, sw2}`;
-    /// - a lane that fits neither keeps the sentinel with word 1 = `0xFFFFFFFF` (raw-scale fallback).
-    /// The pool follows the E * N/4 tiles, in tile order. Every lane is then decoded the way
-    /// `ink2e_sc5_preload<6>` decodes it and must give the `ink2e_sc5_preload<1>` registers (base and
-    /// bits 0..29 of the three words) and every raw code; on any mismatch the caller keeps mode 1.
-    private static func buildMode6(
+    /// Chrüsimüsiwürfeli (load-time interleaved scale gaps and precomputed spill base).
+    /// Use mode 2 eligibility and verified mode 1 words to build a separate mode 7 bank.
+    /// The high six halfword bits hold the base or 63 for a pool offset or raw sentinel.
+    /// Bit 9 marks the new layout for the CPU verifier only. Keep the original mode 1 bank
+    /// on any mismatch. No mode 6 buffer is consumed by the mode 7 specialization.
+    private static func buildMode7(
         tiles p4: MLXArray, mode1 p1: MLXArray, scales: MLXArray, e: Int, n: Int, k: Int, allFit: Bool
     ) -> Inkling2NVFP4Scales5Bank? {
         let tileCount = e * (n / 4)
@@ -848,11 +844,26 @@ if (bad != 0u) atomic_fetch_add_explicit((device atomic_uint*)stats, bad, memory
                 let hWord: UInt32 = words[tb + 64 + (lane >> 1)]
                 let h16: UInt32 = (hWord >> hShift) & 0xFFFF
                 let bc: UInt32 = (h16 >> 8) & 0x3F
-                if bc != 63 { continue }
                 let s0: UInt32 = m1[mb + lane]
                 let s1: UInt32 = m1[mb + 32 + lane]
                 let s2: UInt32 = m1[mb + 64 + lane]
-                let code = mode6Code(s0, s1, s2)
+                let keep = hWord & ~(UInt32(0xFFFF) << hShift)
+                if bc != 63 {
+                    // Store deltas 0...11 already spread. For deltas 12...17, put each low
+                    // and high bit in the spare fifth bits of words 0 and 1. The middle
+                    // two bits use halfword positions 0, 5, 2, 7 and the two word tops.
+                    let lo = (s2 & 0x0E10_8421) << 4
+                    let hi = ((s2 & 0x1084_2108) << 1) | ((s2 & 0x0060_0000) << 9)
+                    let mid = ((s2 & 0xC6) >> 1) | ((s2 & 0x0003_1800) >> 9)
+                    words[tb + lane] = (s0 & 0x1EF7_BDEF) | lo
+                    words[tb + 32 + lane] = (s1 & 0x1EF7_BDEF) | hi
+                    let header = (bc << 10) | 0x210 | mid
+                    words[tb + 64 + (lane >> 1)] = keep | (header << hShift)
+                    continue
+                }
+                let code = mode1BaseCode(s0, s1, s2)
+                let header: UInt32 = 0xFE00 | code
+                words[tb + 64 + (lane >> 1)] = keep | (header << hShift)
                 if code == 63 {
                     words[tb + 32 + lane] = 0xFFFF_FFFF
                     continue
@@ -865,18 +876,18 @@ if (bad != 0u) atomic_fetch_add_explicit((device atomic_uint*)stats, bad, memory
         }
         words.append(contentsOf: pool)
         let raw = scales.asArray(UInt8.self)
-        guard mode6Mismatches(words, mode1: m1, scales: raw, e: e, n: n) == 0 else { return nil }
+        guard mode7Mismatches(words, mode1: m1, scales: raw, e: e, n: n) == 0 else { return nil }
         let packed = MLXArray(words, [words.count])
         eval(packed)
         return Inkling2NVFP4Scales5Bank(
-            experts: e, outputs: n, inputs: k, mode: 6, packed: packed, allFit: allFit,
+            experts: e, outputs: n, inputs: k, mode: 7, packed: packed, allFit: allFit,
             poolWords: pool.count)
     }
 
-    /// Lanes whose mode 6 decode (as `ink2e_sc5_preload<6>`) differs from the mode 1 registers
+    /// Lanes whose mode 7 decode (as `ink2e_sc5_preload<7>`) differs from the mode 1 registers
     /// (as `ink2e_sc5_preload<1>`: the base and bits 0..29 of sw0..sw2, the only bits the K-loop
     /// reads) or whose 18 decoded codes differ from the raw E4M3 scale bytes.
-    private static func mode6Mismatches(
+    private static func mode7Mismatches(
         _ words: [UInt32], mode1 m1: [UInt32], scales raw: [UInt8], e: Int, n: Int
     ) -> Int {
         let tilesPerExpert = n / 4
@@ -891,7 +902,7 @@ if (bad != 0u) atomic_fetch_add_explicit((device atomic_uint*)stats, bad, memory
             m1.withUnsafeBufferPointer { mp in
                 raw.withUnsafeBufferPointer { rp in
                     chunkBad.withUnsafeMutableBufferPointer { cb in
-                        let pass = Mode6VerifyPass(
+                        let pass = Mode7VerifyPass(
                             wp: wp, mp: mp, rp: rp, counts: cb, tileCount: tileCount,
                             tilesPerExpert: tilesPerExpert, n: n, chunkSize: chunkSize)
                         DispatchQueue.concurrentPerform(iterations: chunkCount) { pass.run(chunk: $0) }
@@ -902,8 +913,8 @@ if (bad != 0u) atomic_fetch_add_explicit((device atomic_uint*)stats, bad, memory
         return chunkBad.reduce(0, +)
     }
 
-    /// One chunk of tiles of `mode6Mismatches` (unsafe buffers over arrays that outlive the parallel loop).
-    private struct Mode6VerifyPass: @unchecked Sendable {
+    /// One chunk of tiles of `mode7Mismatches` (unsafe buffers over arrays that outlive the parallel loop).
+    private struct Mode7VerifyPass: @unchecked Sendable {
         let wp: UnsafeBufferPointer<UInt32>
         let mp: UnsafeBufferPointer<UInt32>
         let rp: UnsafeBufferPointer<UInt8>
@@ -929,40 +940,41 @@ if (bad != 0u) atomic_fetch_add_explicit((device atomic_uint*)stats, bad, memory
                         let hShift = (lane & 1) << 4
                         let hWord: UInt32 = wp[tb + 64 + (lane >> 1)]
                         let h16: UInt32 = (hWord >> hShift) & 0xFFFF
-                        let bc: UInt32 = (h16 >> 8) & 0x3F
+                        let bc = h16 >> 10
+                        // Bit 4 is a second marker on direct lanes. This also rejects legacy 0x3F00.
+                        if (h16 & 0x200) == 0 || (bc != 63 && (h16 & 0x10) == 0) {
+                            bad += 1
+                            continue
+                        }
                         var r0: UInt32 = 0
                         var r1: UInt32 = 0
                         var r2: UInt32 = 0
                         var base: UInt32 = 0
                         if bc != 63 {
-                            // ink2e_sc5_preload<6>, narrow lane
-                            let g0: UInt32 = w0 & 0x00FF_FFFF
-                            let g1lo: UInt32 = w0 >> 24
-                            let g1hi: UInt32 = (w1 & 0xFFFF) << 8
-                            let g2lo: UInt32 = w1 >> 16
-                            let g2hi: UInt32 = (h16 & 0xFF) << 16
-                            r0 = Inkling2NVFP4Scales5.mode6Spread(g0)
-                            r1 = Inkling2NVFP4Scales5.mode6Spread(g1lo | g1hi)
-                            r2 = Inkling2NVFP4Scales5.mode6Spread(g2lo | g2hi)
+                            // ink2e_sc5_preload<7>, narrow lane
+                            r0 = w0 & 0x1EF7_BDEF
+                            r1 = w1 & 0x1EF7_BDEF
+                            let ends = ((w0 >> 4) & 0x0E10_8421) | ((w1 >> 1) & 0x1084_2108)
+                            let mid = ((h16 << 1) & 0xC6) | ((h16 << 9) & 0x0003_1800)
+                            r2 = ends | mid | ((w1 >> 9) & 0x0060_0000)
                             base = bc + 1136
                         } else if w1 != 0xFFFF_FFFF {
-                            // ink2e_sc5_preload<6>, pooled lane
+                            // ink2e_sc5_preload<7>, pooled lane
                             let p = tb + Int(w1)
-                            if p + 1 >= wp.count {
+                            if p < tileCount * 80 || p + 1 >= wp.count || (p & 1) != 0 {
                                 bad += 1
                                 continue
                             }
                             r0 = w0
                             r1 = wp[p]
                             r2 = wp[p + 1]
-                            let code = Inkling2NVFP4Scales5.mode6Code(r0, r1, r2)
-                            base = code == 63 ? 0 : code + 1136
+                            base = (h16 & 63) + 1136
                         }
                         // ink2e_sc5_preload<1> on the mode 1 words
                         let s0: UInt32 = mp[mb + lane]
                         let s1: UInt32 = mp[mb + 32 + lane]
                         let s2: UInt32 = mp[mb + 64 + lane]
-                        let code1 = Inkling2NVFP4Scales5.mode6Code(s0, s1, s2)
+                        let code1 = Inkling2NVFP4Scales5.mode1BaseCode(s0, s1, s2)
                         let base1: UInt32 = code1 == 63 ? 0 : code1 + 1136
                         if base != base1 {
                             bad += 1
@@ -995,24 +1007,10 @@ if (bad != 0u) atomic_fetch_add_explicit((device atomic_uint*)stats, bad, memory
         }
     }
 
-    /// Six 4-bit fields (bits 4k..4k+3, k = 0..5) to the 5-bit positions 5k; same steps as `m6_n4to5`.
-    @inline(__always)
-    private static func mode6Spread(_ v: UInt32) -> UInt32 {
-        let aKeep: UInt32 = v & 0x0000_FFFF
-        let aMove: UInt32 = (v & 0x00FF_0000) << 4
-        let a: UInt32 = aKeep | aMove
-        let bKeep: UInt32 = a & 0xFFFF_00FF
-        let bMove: UInt32 = (a & 0x0000_FF00) << 2
-        let b: UInt32 = bKeep | bMove
-        let cKeep: UInt32 = b & 0xF0FC_3F0F
-        let cMove: UInt32 = (b & 0x0F03_C0F0) << 1
-        return cKeep | cMove
-    }
-
     /// Mode 1 base code of a lane from its three words (bits 30..31 of sw0, sw1, sw2), as the
     /// MODE 1 branch of `ink2e_sc5_preload` reads it; 63 = raw-scale lane.
     @inline(__always)
-    private static func mode6Code(_ w0: UInt32, _ w1: UInt32, _ w2: UInt32) -> UInt32 {
+    private static func mode1BaseCode(_ w0: UInt32, _ w1: UInt32, _ w2: UInt32) -> UInt32 {
         let c0: UInt32 = w0 >> 30
         let c1: UInt32 = (w1 >> 28) & 0xC
         let c2: UInt32 = (w2 >> 26) & 0x30

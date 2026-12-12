@@ -1897,6 +1897,32 @@ extension Inkling2Kernels {
                     const uint baseCode = (r.sw0 >> 30) | ((r.sw1 >> 28) & 0xCu)
                         | ((r.sw2 >> 26) & 0x30u);
                     r.baseP1072 = (baseCode == 63u) ? 0u : (baseCode + 64u + 1072u);
+                } else if constexpr (MODE == 7) {
+                    // Verified at load. Words 0 and 1 contain the first twelve spread deltas.
+                    // Their fifth bits and the halfword carry the other six. Pooled bases are inline.
+                    const uint m7_w0 = tileBase[lane32];
+                    const uint m7_w1 = tileBase[32u + lane32];
+                    const uint m7_h16 = (tileBase[64u + (lane32 >> 1)] >> ((lane32 & 1u) << 4)) & 0xFFFFu;
+                    const uint m7_bc = m7_h16 >> 10;
+                    if (m7_bc != 63u) {
+                        r.sw0 = m7_w0 & 0x1EF7BDEFu;
+                        r.sw1 = m7_w1 & 0x1EF7BDEFu;
+                        r.sw2 = ((m7_w0 >> 4) & 0x0E108421u) | ((m7_w1 >> 1) & 0x10842108u)
+                              | ((m7_h16 << 1) & 0x000000C6u) | ((m7_h16 << 9) & 0x00031800u)
+                              | ((m7_w1 >> 9) & 0x00600000u);
+                        r.baseP1072 = m7_bc + 64u + 1072u;
+                    } else if (m7_w1 != 0xFFFFFFFFu) {
+                        const device uint* m7_pool = tileBase + m7_w1;
+                        r.sw0 = m7_w0;
+                        r.sw1 = m7_pool[0];
+                        r.sw2 = m7_pool[1];
+                        r.baseP1072 = (m7_h16 & 63u) + 64u + 1072u;
+                    } else {
+                        r.sw0 = 0u;
+                        r.sw1 = 0u;
+                        r.sw2 = 0u;
+                        r.baseP1072 = 0u;
+                    }
                 } else if constexpr (MODE == 6) {
                     // Lane words as MODE 2. A lane with base code 63 holds MODE 1 sw0 in word 0 and, in
                     // word 1, the word offset from its tile to {sw1, sw2}; 0xFFFFFFFF = raw scales.
@@ -3674,7 +3700,7 @@ inline void ink2e_mxp6_dot_r1(
             const uint row = uint(2 * (valid ? i : 0) + hsel);
             const size_t r0 = size_t(expert) * uint(N) + row;
             const float inv = (gs[expert] / 2688.0f) * (NARROW_MUL ? 128.0f : 1.0f);
-            constexpr uint TILE_STRIDE = (MODE == 2 || MODE == 6) ? 80u : ((MODE == 1) ? 96u : 48u);
+            constexpr uint TILE_STRIDE = (MODE == 2 || MODE == 6 || MODE == 7) ? 80u : ((MODE == 1) ? 96u : 48u);
             const device uint* tileBase = sc5
                 + (size_t(expert) * uint(N / 4) + (row >> 2)) * TILE_STRIDE;
             const auto wBase = ink2e_sc5_weight_base<K, WTILE>(w, r0, uint(sub));
@@ -3684,7 +3710,7 @@ inline void ink2e_mxp6_dot_r1(
             for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
                 const int nb = SINGLE ? pairs : min(MAXP, pairs - first);
                 float acc[MAXP];
-                ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, TOPK, (MODE == 6 ? 1 : MODE), PF1, MPOPT, ALL_FIT, SPLIT, NP4_OPT, WTILE, DEC_UNPACK, DEC_BITREV, SW_SHIFT, NARROW_MUL, UP_PLANE3>(
+                ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, TOPK, ((MODE == 6 || MODE == 7) ? 1 : MODE), PF1, MPOPT, ALL_FIT, SPLIT, NP4_OPT, WTILE, DEC_UNPACK, DEC_BITREV, SW_SHIFT, NARROW_MUL, UP_PLANE3>(
                     x, ink2_list + first, nb, wBase,
                     sc + r0 * ink2_scale_stride<1, K>(), scRegs, sub, acc, 1, row % (K == 2304 ? 8u : 4u), firstWeight);
                 #pragma unroll
@@ -4176,10 +4202,10 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
         inputNames: ["x", "idx", "w", "sc5", "sc", "gs", "caps"], outputNames: ["out"],
         source: gemv2Pre(up: true) + """
 const size_t r0 = size_t(expert) * uint(N) + row;
-constexpr uint TS = (MODE == 2 || MODE == 6) ? 80u : ((MODE == 1) ? 96u : 48u);
+constexpr uint TS = (MODE == 2 || MODE == 6 || MODE == 7) ? 80u : ((MODE == 1) ? 96u : 48u);
 const ink2e_sc5_regs scR = ink2e_sc5_preload<MODE>(sc5 + (size_t(expert) * uint(N / 4) + (row >> 2)) * TS, row & 3u, uint(sub));
 int pl[1] = {pair}; float acc[1];
-ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, 1, TOPK, (MODE == 6 ? 1 : MODE), PF1, 0, ALL_FIT, SPLIT, false, false, DEC_UNPACK, DEC_BITREV, SW_SHIFT, NARROW_MUL>(x, pl, 1, w + r0 * ink2_row_stride<1, K>(), sc + r0 * ink2_scale_stride<1, K>(), scR, sub, acc, 1);
+ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, 1, TOPK, ((MODE == 6 || MODE == 7) ? 1 : MODE), PF1, 0, ALL_FIT, SPLIT, false, false, DEC_UNPACK, DEC_BITREV, SW_SHIFT, NARROW_MUL>(x, pl, 1, w + r0 * ink2_row_stride<1, K>(), sc + r0 * ink2_scale_stride<1, K>(), scR, sub, acc, 1);
 """ + gemv2Epi(up: true, nvfp4: true), header: expertsGemvHeader)
 
     private static let downGemv2Sc5Kernel = rowLimitedKernel(
