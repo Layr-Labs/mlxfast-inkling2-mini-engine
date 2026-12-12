@@ -1682,6 +1682,29 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
 }
 
 
+extension Inkling2DSparkDrafter: CBv2MTPDeviceDraftProvider {
+    /// A preview never installs KV, consumes IDs or confirms an acceptance.
+    /// The normal draftBlock must return these exact same bindings to adopt it.
+    package func previewVerifyDraft(
+        state requestState: any CBv2MTPRequestState, needsSibling: Bool
+    ) -> CBv2MTPDeviceDraft? {
+        guard let realTarget = target as? Inkling2Model,
+            realTarget.pagedAttentionCore is Inkling2KernelAttentionCore,
+            !benchmarkNullDrafts, let s = requestState as? State,
+            !s.released, s.owner == ObjectIdentifier(self),
+            let spec = s.speculation, spec.confirmedAccepted == nil,
+            spec.verifyDepth == 2, spec.blockDepth == 2, !spec.afterLookup,
+            !needsSibling || spec.sibAware, spec.ids.shape == [1, 2], spec.ids.dtype == .int32,
+            let contiguous = s.contiguous, contiguous.written == spec.startWritten,
+            spec.nextContiguousKeys != nil, spec.nextContiguousValues != nil
+        else { return nil }
+        return CBv2MTPDeviceDraft(
+            ids: spec.ids, limit: Inkling2RowSkip.enabled ? spec.rowCount : nil,
+            sibling: Inkling2SiblingVerify.enabled && Inkling2Kernels.fusedLayerActive
+                ? spec.siblingFlag : nil)
+    }
+}
+
 extension Inkling2DSparkDrafter: CBv2MTPVerificationRowLimitProvider {
     public func verificationRowLimit(for requestState: any CBv2MTPRequestState) -> MLXArray? {
         guard Inkling2RowSkip.enabled else { return nil }

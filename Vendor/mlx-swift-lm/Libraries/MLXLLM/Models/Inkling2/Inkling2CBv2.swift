@@ -177,7 +177,10 @@ final class Inkling2EngineStepState: Inkling2StepState {
         precondition(
             recurrentState.count == rowOffsets.count,
             "Inkling2 CBv2 recurrent rows \(recurrentState.count) != batch \(rowOffsets.count)")
-        if let positionIds, positionIds.ndim == 2 {
+        if let chain = CBv2MTPDeviceWindow.current {
+            hasCustomPositionIds = false
+            positions = chain.positions
+        } else if let positionIds, positionIds.ndim == 2 {
             hasCustomPositionIds = true
             positions = positionIds.dtype == .int32 ? positionIds : positionIds.asType(.int32)
         } else if rowOffsets.count == 1 {

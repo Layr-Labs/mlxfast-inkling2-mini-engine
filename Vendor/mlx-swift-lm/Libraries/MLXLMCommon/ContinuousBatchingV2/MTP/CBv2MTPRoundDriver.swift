@@ -181,7 +181,9 @@ final class CBv2MTPRoundInFlight {
         var skippedDrafter = false
         /// True when the acceptance packet ends with 1 trailing int32 sibling-root-fork flag.
         var hasSiblingFlag = false
-
+        /// Only the packet and hidden have already been submitted by the
+        /// early target. Other graph roots still follow normal submission.
+        var targetSubmitted = false
     }
 
     /// nil when this round only seeded (no row had a valid carry yet).
@@ -305,6 +307,19 @@ struct CBv2MTPSeedCostLedger {
 /// Engine-side MTP state: drafter binding, carries, plan marks, metrics.
 final class CBv2MTPRoundDriver {
 
+    /// One outstanding window at most. Count every abandoned launch, including
+    /// stops. Once over ten percent the driver stays on the ordinary path.
+    struct ChainBudget {
+        private var launches = 0
+        private var drops = 0
+        var canLaunch: Bool { drops <= launches / 10 }
+        mutating func launched() { launches += 1 }
+        mutating func discarded() { drops += 1 }
+    }
+
+    var chainBudget = ChainBudget()
+    var gapProbe = CBv2StepProfiler.MTPGapProbe()
+    var stagedVerify: CBv2MTPStagedVerify?
     let config: CBv2MTPConfig
     let drafter: any CBv2MTPDrafter
     /// The engine's model, downcast once at build (verify forwards go
@@ -1592,6 +1607,8 @@ final class CBv2MTPRoundDriver {
     }
 
     func recordVerificationStrategy(rectangular: Bool) {
+        // Serial verification evaluates each column before the final submit.
+        if CBv2StepProfiler.enabled && !rectangular { gapProbe = .init() }
         metricsLock.lock()
         if rectangular {
             metrics.rectangularVerificationRounds += 1

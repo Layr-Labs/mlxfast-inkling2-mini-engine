@@ -46,6 +46,7 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
         let window: Int?
         let scale: Float
         let siblingFlagID: ObjectIdentifier?
+        let deviceWindowID: ObjectIdentifier?
     }
 
     private struct PlanKey: Hashable {
@@ -291,7 +292,8 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
             let sKey = SinglePlanKey(
                 engine: engine, queryStart: r0.queryStart, base: r0.base,
                 tableLength: r0.tableLength, queries: queries, window: window, scale: scale,
-                siblingFlagID: sib.map(ObjectIdentifier.init))
+                siblingFlagID: sib.map(ObjectIdentifier.init),
+                deviceWindowID: CBv2MTPDeviceWindow.current.map(ObjectIdentifier.init))
             let (hit, ws): (Inkling2PagedAttention.Plan?, Inkling2PagedAttention.FusedWorkspace) =
                 lock.withLockUnchecked {
                     if isFull, let last = lastSingleFull, last.0 == sKey {

@@ -315,7 +315,11 @@ extension EngineLoopV2 {
         }
         guard
             completedNativeReadback({
+                let readbackStart = CBv2StepProfiler.enabled ? DispatchTime.now().uptimeNanoseconds : 0
                 host = verify.acceptancePacket.asArray(Int32.self)
+                if CBv2StepProfiler.enabled {
+                    mtp.gapProbe.acceptanceReady(round: step.wallStartedNanos, since: readbackStart)
+                }
                 CBv2CoreInstrumentation.recordHostSync()
                 if mtp.usesMarginalPolicy {
                     policyTopTwoHost = verify.policyTopTwoValues?.asArray(Float.self)
@@ -348,6 +352,9 @@ extension EngineLoopV2 {
         }
         let draftCount = verify.rows.count * k
         let targetWidth = 1 + k
+        // A staged successor already copied a winning sibling on device.
+        // Its seed has now overwritten the old source at S+2.
+        let stagedPromotion = mtp.stagedVerify != nil
         let isSiblingRound =
             verify.hasSiblingFlag && verify.rows.count == 1 && k == 2
             && host.count > draftCount + targetWidth && host[draftCount + targetWidth] != 0
@@ -449,6 +456,11 @@ extension EngineLoopV2 {
                             speculator.confirmSpeculation(
                                 acceptedDrafts: accepted, carryTokenIsTarget: true,
                                 requestState: state)
+                            if let staged = mtp.stagedVerify {
+                                staged.confirmedStart = metadata.storageRows[0].absoluteOffset - (k - accepted)
+                                staged.confirmedSeed = Int(host[k + hiddenColumn])
+                                CBv2StepProfiler.record("v2.mtp.chain.matchesDeviceExact", seconds: 0)
+                            }
                             speculationConfirmed = true
                         } else {
                             speculator.dropSpeculation(requestState: state)
@@ -513,7 +525,7 @@ extension EngineLoopV2 {
                             }
                         }
                     }
-                    if siblingBranch2 && confirmed == 2 {
+                    if siblingBranch2 && confirmed == 2 && !stagedPromotion {
                         PagedSequenceKV.promoteSiblingBranch2(rows: metadata.storageRows)
                     } else if rejected > 0 {
                         for sequence in metadata.storageRows { sequence.rollback(rejected) }
@@ -671,6 +683,8 @@ extension EngineLoopV2 {
             }
         }
 
+        // Terminal, truncated and rejected continuations cannot own N+1.
+        discardStagedVerify()
         // Typical acceptance appends its [B, k] mask after every other part.
         let acceptBase: Int? =
             verify.hasAcceptMask
@@ -1131,7 +1145,7 @@ extension EngineLoopV2 {
                     }
                 }
             }
-            if outcome.siblingBranch2 && confirmed == 2 {
+            if outcome.siblingBranch2 && confirmed == 2 && !stagedPromotion {
                 PagedSequenceKV.promoteSiblingBranch2(rows: metadata.storageRows)
                 anyRejected = true
             } else if rejected > 0 {
@@ -1408,11 +1422,16 @@ extension EngineLoopV2 {
         do {
             try withSpeculativeCommandBuffers {
                 try withError { fault in
-                    asyncEval(roots)
+                    if CBv2StepProfiler.enabled {
+                        mtp.gapProbe.submitSpeculation(round: launchClockNanos) { asyncEval(roots) }
+                    } else {
+                        asyncEval(roots)
+                    }
                     try fault.check()
                 }
             }
         } catch {
+            if CBv2StepProfiler.enabled { mtp.gapProbe = .init() }
             speculator.dropSpeculation(requestState: state)
         }
     }
