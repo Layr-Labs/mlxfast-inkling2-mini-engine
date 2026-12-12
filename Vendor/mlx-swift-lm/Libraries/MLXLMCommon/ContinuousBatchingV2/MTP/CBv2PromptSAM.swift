@@ -26,6 +26,48 @@ public enum CBv2MTPSiblingVerifyFlag {
     @TaskLocal public static var current: Value? = nil
 }
 
+/// Evidence is restricted to earlier occurrences tied for the longest exact suffix.
+enum CBv2PromptAgreement {
+    case fixed(mode: Int, minUncheckedN: Int)
+    case consensus
+
+    func comparisonWidth(n: Int, minK: Int, maxK: Int, extendMinN: Int) -> Int {
+        switch self {
+        case .fixed(let mode, let threshold):
+            return n < threshold ? min(mode, minK, 2) : 0
+        case .consensus:
+            if maxK == 3 && n < extendMinN { return 3 }
+            return n < 8 ? 1 : 0
+        }
+    }
+
+    /// nil means no competing occurrence. A short or disagreeing continuation cannot
+    /// supply evidence for later positions, even if another occurrence matches them.
+    static func intersect(
+        _ common: Int?, width: Int, first: Int, other: Int, end: Int, tokenAt: (Int) -> Int
+    ) -> Int {
+        let limit = min(common ?? width, end - first, end - other)
+        var i = 0
+        while i < limit && tokenAt(first + i) == tokenAt(other + i) { i += 1 }
+        return i
+    }
+
+    func depth(
+        n: Int, common: Int?, available: Int, minK: Int, maxK: Int, extendMinN: Int
+    ) -> Int? {
+        if let common {
+            switch self {
+            case .fixed(let mode, let threshold):
+                if n < threshold && common < min(mode, minK, 2) { return nil }
+            case .consensus:
+                if n < 8 && common == 0 { return nil }
+                if common == 3 && available >= 3 { return 3 }
+            }
+        }
+        return n >= extendMinN && available >= maxK ? maxK : minK
+    }
+}
+
 /// Incremental per-request O(1) 4-gram & 8-gram Recency-Indexed Suffix Matcher.
 /// Lazily indexes 4-gram (`minN < 8`) and 8-gram (`minN >= 8`) endpoints into recency-ordered
 /// linked lists so any `minN >= 4` longest exact suffix match (`minN ... maxN`, tie-broken by
@@ -158,7 +200,7 @@ final class CBv2PromptSuffixIndex {
     func lookup(
         _ confirmed: [Int], carry: Int, minK: Int, maxK: Int,
         minN: Int, maxN: Int, extendMinN: Int,
-        agreeMode: Int = 0, agreeMinUncheckedN: Int = 5
+        agreement: CBv2PromptAgreement = .fixed(mode: 0, minUncheckedN: 5)
     ) -> [Int]? {
         let needsCarry = confirmed.last != carry
         let confirmedCount = confirmed.count
@@ -175,13 +217,26 @@ final class CBv2PromptSuffixIndex {
 
             let maxAllowedEndPos = end - 1 - minK
             let capN = min(maxN, end - minK - 1)
-            let agreeFilter = agreeMode > 0
-            let agreeCheck2 = agreeMode >= 2 && minK >= 2
             var bestEndPos = -1
             var bestLen = 0
-            var bestNext0 = -1
-            var bestNext1 = -1
-            var bestAmbiguous = false
+            var width = 0
+            var common: Int?
+
+            @inline(__always)
+            func consider(_ endPos: Int, length: Int) -> Bool {
+                if length > bestLen {
+                    bestLen = length
+                    bestEndPos = endPos
+                    common = nil
+                    width = agreement.comparisonWidth(
+                        n: length, minK: minK, maxK: maxK, extendMinN: extendMinN)
+                } else if length == bestLen && width > 0 {
+                    common = CBv2PromptAgreement.intersect(
+                        common, width: width, first: bestEndPos + 1, other: endPos + 1,
+                        end: end, tokenAt: tokenAt)
+                }
+                return bestLen == capN && (width == 0 || common == 0)
+            }
 
             if use8 {
                 let q0 = tokenAt(end - 8)
@@ -210,22 +265,7 @@ final class CBv2PromptSuffixIndex {
                                 }
                                 matchLen += 1
                             }
-                            if matchLen > bestLen {
-                                bestLen = matchLen
-                                bestEndPos = endPos
-                                if agreeFilter {
-                                    bestNext0 = tokenAt(endPos + 1)
-                                    bestNext1 = agreeCheck2 ? tokenAt(endPos + 2) : -1
-                                    bestAmbiguous = false
-                                }
-                                if bestLen >= capN && (!agreeFilter || bestLen >= agreeMinUncheckedN) { break }
-                            } else if agreeFilter && matchLen == bestLen && bestLen < agreeMinUncheckedN {
-                                if tokenAt(endPos + 1) != bestNext0
-                                    || (agreeCheck2 && tokenAt(endPos + 2) != bestNext1)
-                                {
-                                    bestAmbiguous = true
-                                }
-                            }
+                            if consider(endPos, length: matchLen) { break }
                         }
                     }
                     endPos = prevOcc8[endPos]
@@ -251,22 +291,7 @@ final class CBv2PromptSuffixIndex {
                                 }
                                 matchLen += 1
                             }
-                            if matchLen > bestLen {
-                                bestLen = matchLen
-                                bestEndPos = endPos
-                                if agreeFilter {
-                                    bestNext0 = tokenAt(endPos + 1)
-                                    bestNext1 = agreeCheck2 ? tokenAt(endPos + 2) : -1
-                                    bestAmbiguous = false
-                                }
-                                if bestLen >= capN && (!agreeFilter || bestLen >= agreeMinUncheckedN) { break }
-                            } else if agreeFilter && matchLen == bestLen && bestLen < agreeMinUncheckedN {
-                                if tokenAt(endPos + 1) != bestNext0
-                                    || (agreeCheck2 && tokenAt(endPos + 2) != bestNext1)
-                                {
-                                    bestAmbiguous = true
-                                }
-                            }
+                            if consider(endPos, length: matchLen) { break }
                         }
                     }
                     endPos = prevOcc4[endPos]
@@ -274,10 +299,11 @@ final class CBv2PromptSuffixIndex {
             }
 
             guard bestEndPos >= (use8 ? 7 : 3), bestLen >= minN else { return nil }
-            if agreeFilter && bestLen < agreeMinUncheckedN && bestAmbiguous { return nil }
             let avail = end - (bestEndPos + 1)
-            guard avail >= minK else { return nil }
-            let take = (bestLen >= extendMinN && maxK > minK && avail >= maxK) ? maxK : minK
+            guard avail >= minK, let take = agreement.depth(
+                n: bestLen, common: common, available: avail,
+                minK: minK, maxK: maxK, extendMinN: extendMinN)
+            else { return nil }
             var out: [Int] = []
             out.reserveCapacity(take)
             for i in 0 ..< take {
@@ -298,7 +324,7 @@ final class CBv2PromptSuffixStore: @unchecked Sendable {
     func lookup(
         requestID: UInt64, confirmed: [Int], carry: Int, minK: Int, maxK: Int,
         minN: Int, maxN: Int, extendMinN: Int,
-        agreeMode: Int = 0, agreeMinUncheckedN: Int = 5
+        agreement: CBv2PromptAgreement = .fixed(mode: 0, minUncheckedN: 5)
     ) -> [Int]? {
         lock.withLock {
             let idx: CBv2PromptSuffixIndex
@@ -316,7 +342,7 @@ final class CBv2PromptSuffixStore: @unchecked Sendable {
             return idx.lookup(
                 confirmed, carry: carry, minK: minK, maxK: maxK,
                 minN: minN, maxN: maxN, extendMinN: extendMinN,
-                agreeMode: agreeMode, agreeMinUncheckedN: agreeMinUncheckedN)
+                agreement: agreement)
         }
     }
 }

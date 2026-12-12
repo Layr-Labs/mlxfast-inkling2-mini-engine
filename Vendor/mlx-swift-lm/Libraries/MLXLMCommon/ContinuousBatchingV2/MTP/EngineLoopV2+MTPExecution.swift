@@ -813,7 +813,7 @@ extension EngineLoopV2 {
     /// Legacy fixed-N override (`DARKBLOOM_INKLING2_LOOKUP_N`); respected when `PL_MIN_N`/`PL_MAX_N` are unset.
     static let mtpLookupMatch: Int? =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_LOOKUP_N"].flatMap(Int.init)
-    /// Multi-N cascade bounds (`DARKBLOOM_INKLING2_PL_MIN_N` / `DARKBLOOM_INKLING2_PL_MAX_N`, default `8...16`).
+    /// Multi-N cascade bounds (`DARKBLOOM_INKLING2_PL_MIN_N` / `DARKBLOOM_INKLING2_PL_MAX_N`, default `4...16`).
     /// The longest match wins. Shorter matches propose worse tokens than the drafter they replace.
     static let mtpLookupMinN: Int = {
         if let v = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_MIN_N"].flatMap(Int.init) {
@@ -853,7 +853,7 @@ extension EngineLoopV2 {
         let v = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_EXTEND_MIN_N"].flatMap(Int.init) ?? 12
         return max(3, v)
     }()
-    /// Agreement-filtered prompt lookup (`DARKBLOOM_INKLING2_PL_AGREE=0/1/2`, default `1`):
+    /// Agreement-filtered prompt lookup (`DARKBLOOM_INKLING2_PL_AGREE=0/1/2`, overrides the two-token consensus policy):
     /// `1` rejects ambiguous short matches (`matchLen < PL_AGREE_MIN_N`, default `5`) whose
     /// competing occurrences disagree on the 1st continuation token; `2` checks first 2 tokens.
     static let mtpLookupAgreeModeEnv: Int = {
@@ -864,9 +864,17 @@ extension EngineLoopV2 {
         return v
     }()
     @TaskLocal public static var mtpLookupAgreeOverride: Int? = nil
+    /// The fixed-mode setting. Two-token lookups use consensus when no setting is supplied.
     public static var mtpLookupAgreeActive: Int { mtpLookupAgreeOverride ?? mtpLookupAgreeModeEnv }
     static let mtpLookupAgreeMinN: Int = max(
         4, ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_AGREE_MIN_N"].flatMap(Int.init) ?? 5)
+    /// Keep explicitly configured agreement and extension thresholds authoritative.
+    private static let useLookupConsensus: Bool = {
+        let env = ProcessInfo.processInfo.environment
+        return ["PL_AGREE", "PL_AGREE_MIN_N", "PL_EXTEND_MIN_N"].allSatisfy {
+            env["DARKBLOOM_INKLING2_" + $0] == nil
+        }
+    }()
     /// `DARKBLOOM_INKLING2_SAM_LOOKUP=0` falls back to linear scan (default on: O(1) suffix index).
     static let mtpSAMLookupEnabled: Bool = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SAM_LOOKUP"]?.lowercased()
@@ -884,14 +892,15 @@ extension EngineLoopV2 {
         guard mtpPromptLookupEnabled, minK > 0, maxK >= minK, minN > 0, maxN >= minN else {
             return nil
         }
-        let agreeMode = mtpLookupAgreeActive
-        let agreeMinN = mtpLookupAgreeMinN
+        let agreement: CBv2PromptAgreement =
+            minK == 2 && maxK <= 3 && useLookupConsensus && mtpLookupAgreeOverride == nil
+            ? .consensus : .fixed(mode: mtpLookupAgreeActive, minUncheckedN: mtpLookupAgreeMinN)
         if mtpSAMLookupEnabled, minN >= 4, let rid = requestID {
             return CBv2PromptSuffixStore.shared.lookup(
                 requestID: rid, confirmed: confirmed, carry: carry,
                 minK: minK, maxK: maxK, minN: minN, maxN: maxN,
                 extendMinN: mtpLookupExtendMinN,
-                agreeMode: agreeMode, agreeMinUncheckedN: agreeMinN)
+                agreement: agreement)
         }
         let confirmedCount = confirmed.count
         let needsCarry = confirmed.last != carry
@@ -904,15 +913,13 @@ extension EngineLoopV2 {
                 i < confirmedCount ? buf[i] : carry
             }
             let lastTok = tokenAt(end - 1)
-            let agreeCheck2 = agreeMode >= 2 && minK >= 2
             for n in stride(from: hiN, through: minN, by: -1) {
                 let firstTok = tokenAt(end - n)
                 var start = end - n - minK
                 var foundStart = -1
-                var next0 = -1
-                var next1 = -1
-                var ambiguous = false
-                let checkAgree = agreeMode > 0 && n < agreeMinN
+                var common: Int?
+                let width = agreement.comparisonWidth(
+                    n: n, minK: minK, maxK: maxK, extendMinN: mtpLookupExtendMinN)
                 while start >= 0 {
                     if tokenAt(start + n - 1) == lastTok && tokenAt(start) == firstTok {
                         var ok = true
@@ -929,25 +936,23 @@ extension EngineLoopV2 {
                         if ok {
                             if foundStart < 0 {
                                 foundStart = start
-                                if !checkAgree { break }
-                                next0 = tokenAt(start + n)
-                                next1 = agreeCheck2 ? tokenAt(start + n + 1) : -1
+                                if width == 0 { break }
                             } else {
-                                if tokenAt(start + n) != next0
-                                    || (agreeCheck2 && tokenAt(start + n + 1) != next1)
-                                {
-                                    ambiguous = true
-                                    break
-                                }
+                                common = CBv2PromptAgreement.intersect(
+                                    common, width: width, first: foundStart + n, other: start + n,
+                                    end: end, tokenAt: tokenAt)
+                                if common == 0 { break }
+                                if case .fixed = agreement, let common, common < width { break }
                             }
                         }
                     }
                     start -= 1
                 }
                 if foundStart >= 0 {
-                    if ambiguous { return nil }
-                    let avail = end - (foundStart + n)
-                    let take = (n >= mtpLookupExtendMinN && maxK > minK && avail >= maxK) ? maxK : minK
+                    guard let take = agreement.depth(
+                        n: n, common: common, available: end - (foundStart + n),
+                        minK: minK, maxK: maxK, extendMinN: mtpLookupExtendMinN)
+                    else { return nil }
                     var out: [Int] = []
                     out.reserveCapacity(take)
                     for i in 0 ..< take {
