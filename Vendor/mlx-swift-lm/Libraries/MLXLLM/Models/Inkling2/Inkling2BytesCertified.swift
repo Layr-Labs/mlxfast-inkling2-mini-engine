@@ -3011,12 +3011,18 @@ using namespace metal; using namespace mpp::tensor_ops;
 static constant ulong INK2_4D_LUT[256] = { \(lutEntries) };
 IA float ink2_rsgn(uint k) { return (((k*2654435761u)^(k>>3u))&1u)?-1.0f:1.0f; }
 IA float4 ink2_rsgn4(uint k) { return float4(ink2_rsgn(k),ink2_rsgn(k+1u),ink2_rsgn(k+2u),ink2_rsgn(k+3u)); }
+// A sign pair occupies the same bit of both 16-bit halves.
+template <uint B>
+IA half4 ink2_signed4(uchar code, uint signs) {
+    const uint2 mask = uint2(signs << (15u - B), signs << (14u - B)) & 0x80008000u;
+    return as_type<half4>(as_type<uint2>(INK2_4D_LUT[code]) ^ mask);
+}
 IA void ink2_u4d(uint W, uint S, thread half4& h0, thread half4& h1, thread half4& h2, thread half4& h3) {
-uchar4 ib=as_type<uchar4>(W); uint s=S&0xFFFFu;
-h0=as_type<half4>(as_type<uint2>(INK2_4D_LUT[ib.x])^uint2(((s&3u)*0x40008000u)&0x80008000u,((s>>2u)*0x40008000u)&0x80008000u));
-h1=as_type<half4>(as_type<uint2>(INK2_4D_LUT[ib.y])^uint2(((s>>4u)*0x40008000u)&0x80008000u,((s>>6u)*0x40008000u)&0x80008000u));
-h2=as_type<half4>(as_type<uint2>(INK2_4D_LUT[ib.z])^uint2(((s>>8u)*0x40008000u)&0x80008000u,((s>>10u)*0x40008000u)&0x80008000u));
-h3=as_type<half4>(as_type<uint2>(INK2_4D_LUT[ib.w])^uint2(((s>>12u)*0x40008000u)&0x80008000u,((s>>14u)*0x40008000u)&0x80008000u));
+    const uchar4 ib = as_type<uchar4>(W);
+    h0 = ink2_signed4<0u>(ib.x, S);
+    h1 = ink2_signed4<2u>(ib.y, S);
+    h2 = ink2_signed4<4u>(ib.z, S);
+    h3 = ink2_signed4<6u>(ib.w, S);
 }
 IA void ink2_fwht256(thread float (&v)[8], uint lane) {
 #define IBF(a,b) { float t=(a); (a)=t+(b); (b)=t-(b); }
@@ -3131,7 +3137,7 @@ IA void ink2_nax_s1_simt_kloop(
                 acc[1][r]=fma(f1.x,xv.x,fma(f1.y,xv.y,fma(f1.z,xv.z,fma(f1.w,xv.w,acc[1][r])))); \
                 acc[2][r]=fma(f2.x,xv.x,fma(f2.y,xv.y,fma(f2.z,xv.z,fma(f2.w,xv.w,acc[2][r])))); \
                 acc[3][r]=fma(f3.x,xv.x,fma(f3.y,xv.y,fma(f3.z,xv.z,fma(f3.w,xv.w,acc[3][r])))); } }
-        S1S(idx4.x,sgn2.x,0u); S1S(idx4.y,sgn2.x>>16u,4u); S1S(idx4.z,sgn2.y,8u); S1S(idx4.w,sgn2.y>>16u,12u);
+        S1S(idx4.x,sgn2.x,0u); S1S(idx4.y,sgn2.x>>8u,4u); S1S(idx4.z,sgn2.y,8u); S1S(idx4.w,sgn2.y>>8u,12u);
         #undef S1S
         if (g+1u<nblk) { idx4=ni; sgn2=ns; }
     }
@@ -3206,7 +3212,11 @@ for (uint b=0u;b<nb256;++b) {
   for (ushort p=0u;p<16u;++p) {
     auto ix=wCT.get_multidimensional_index(ushort(p*4u));
     uint rn=uint(ix[1]), k4=sg*16u+(uint(ix[0])>>2u);
-    idxW[p>>2u]|=uint(tgI[rn][k4])<<((p&3u)*8u); sgnW[p>>3u]|=uint(tgS[rn][k4])<<((p&7u)*4u);
+    idxW[p>>2u]|=uint(tgI[rn][k4])<<((p&3u)*8u);
+    // Separate the even and odd signs once, when building the in-memory index.
+    const uint sb = uint(tgS[rn][k4]);
+    const uint planes = (sb & 1u) | ((sb & 4u) >> 1u) | ((sb & 2u) << 15u) | ((sb & 8u) << 14u);
+    sgnW[p>>3u] |= planes << ((p & 7u) * 2u);
   }
   device uint4* dstG=dstBase+g*48u; dstG[lane]=uint4(idxW[0],idxW[1],idxW[2],idxW[3]); ((device uint2*)(dstG+32u))[lane]=uint2(sgnW[0],sgnW[1]);
   TGB;
@@ -3385,7 +3395,7 @@ if constexpr (USE_SIMT) {
       #define U4D_CT(W,S,B) { half4 h0,h1,h2,h3; ink2_u4d((W),(S),h0,h1,h2,h3); \
         wCT[(B)+0]=h0.x; wCT[(B)+1]=h0.y; wCT[(B)+2]=h0.z; wCT[(B)+3]=h0.w; wCT[(B)+4]=h1.x; wCT[(B)+5]=h1.y; wCT[(B)+6]=h1.z; wCT[(B)+7]=h1.w; \
         wCT[(B)+8]=h2.x; wCT[(B)+9]=h2.y; wCT[(B)+10]=h2.z; wCT[(B)+11]=h2.w; wCT[(B)+12]=h3.x; wCT[(B)+13]=h3.y; wCT[(B)+14]=h3.z; wCT[(B)+15]=h3.w; }
-      U4D_CT(idx4.x,sgn2.x,0); U4D_CT(idx4.y,sgn2.x>>16u,16); U4D_CT(idx4.z,sgn2.y,32); U4D_CT(idx4.w,sgn2.y>>16u,48);
+      U4D_CT(idx4.x,sgn2.x,0); U4D_CT(idx4.y,sgn2.x>>8u,16); U4D_CT(idx4.z,sgn2.y,32); U4D_CT(idx4.w,sgn2.y>>8u,48);
       #undef U4D_CT
       auto sX=tX.slice<64,8>(int(g*64u),0); op.run(sX,wCT,cT);
       if (g+1u<nblk) { idx4=ni; sgn2=ns; }
