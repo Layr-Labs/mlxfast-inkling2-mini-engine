@@ -526,7 +526,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
 
     /// Shared helpers for certified proxy bounds, ordered-uint atomic tau max, and 4-bit LM16 /
     /// 8-bit proxy weight loads.
-    private static let certifiedHeader = """
+    static let certifiedHeader = """
         #include <metal_simdgroup_matrix>
         constant ushort INK2_LM16_BF16[16] = {
             0x3D40u, 0x3E11u, 0x3E76u, 0x3EB1u, 0x3EEBu, 0x3F18u, 0x3F42u, 0x3F80u,
