@@ -16,6 +16,12 @@ enum Inkling2ProjectionFusion {
         let r = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREP_ALL"]?.lowercased()
         return r.map { !["0", "false", "off", "no"].contains($0) } ?? true
     }()
+    /// Default-ON kill-switch for `prepareAll` 1-ahead Q/KV prefetch, `uint4` R/taps loads,
+    /// `float4 winF` conversion cache, and vectorized `dyn` loads (`DARKBLOOM_INKLING2_PREP_ALL_OPT=0` disables).
+    static let prepAllOptEnabled: Bool = {
+        let r = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREP_ALL_OPT"]?.lowercased()
+        return r.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
     static let prepAllTile = {
         let value = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREPARE_ALL_BT"]
             .flatMap(Int.init) ?? 8
@@ -180,7 +186,7 @@ enum Inkling2ProjectionFusion {
             ("B", b), ("L", l), ("HQ", qHeads), ("HKV", kvHeads), ("K", kernel), ("BT", bt), ("NSG", nsg),
             ("DYN", isDyn), ("HAS_PREV", hasPrev), ("TAU", tauMode), ("QTHR", qThrB), ("RTHR", rThrB), ("KTHR", kThrB),
             ("NEPS", epsB), ("CEPS", bits(clipEpsilon)), ("INV", bits(1 / Float(wideRow))),
-            ("DIV", divB), ("FLR", floorB), ("ALP", alphaB),
+            ("DIV", divB), ("FLR", floorB), ("ALP", alphaB), ("PREP_OPT", prepAllOptEnabled),
         ]
         let key = Key(kind: packed ? 5 : 4, types: [dtype, qs.dtype, kTaps.dtype, kDyn.dtype],
                       values: [qHeads, kvHeads, kernel, b, l, (isDyn ? 2 : 0) | (hasPrev ? 1 : 0), tauMode, qThrB, rThrB, kThrB, epsB, floorB, alphaB])
@@ -403,27 +409,86 @@ if (s<HQ) {
     float4 sv=pf_f4(*(const device vec<S,4>*)(qs+head*128+first));
     int64_t qBase=int64_t(b)*qx_strides[0]+head*128+first, qxs1=qx_strides[1];
     bool vecQX=((qBase&3)==0)&&((qxs1&3)==0)&&((reinterpret_cast<ulong>(qx)&(sizeof(vec<T,4>)-1ul))==0ul);
-    for (int k=0;k<nTok;++k) {
-        int t=t0+k;
-        float4 v=pf_f4(pf_ld4(qx+qBase+int64_t(t)*qxs1, vecQX))*sv;
-        float f=pf_clip(simd_sum(pf_ssq4(v)), as_type<float>(QTHR), as_type<float>(CEPS));
-        float tv=(TAU!=0)?simd_shuffle(myTau, k):1.0f;
-        *(device vec<T,4>*)(qy+(int64_t(b)*L+t)*(HQ*128)+head*128+first)=pf_scale4<T>(v, f, TAU!=0, tv);
+    if constexpr (PREP_OPT) {
+        const device T* qPtr=qx+qBase+int64_t(t0)*qxs1;
+        device T* qyPtr=qy+(int64_t(b)*L+t0)*(HQ*128)+head*128+first;
+        constexpr int64_t qyStride=int64_t(HQ)*128;
+        if (nTok>0) {
+            vec<T,4> qCur=pf_ld4(qPtr, vecQX);
+            for (int k=0;k<nTok;++k) {
+                vec<T,4> qNext=(k+1<nTok)?pf_ld4(qPtr+qxs1, vecQX):qCur;
+                float4 v=pf_f4(qCur)*sv;
+                float f=pf_clip(simd_sum(pf_ssq4(v)), as_type<float>(QTHR), as_type<float>(CEPS));
+                float tv=(TAU!=0)?simd_shuffle(myTau, k):1.0f;
+                *(device vec<T,4>*)qyPtr=pf_scale4<T>(v, f, TAU!=0, tv);
+                qCur=qNext; qPtr+=qxs1; qyPtr+=qyStride;
+            }
+        }
+    } else {
+        for (int k=0;k<nTok;++k) {
+            int t=t0+k;
+            float4 v=pf_f4(pf_ld4(qx+qBase+int64_t(t)*qxs1, vecQX))*sv;
+            float f=pf_clip(simd_sum(pf_ssq4(v)), as_type<float>(QTHR), as_type<float>(CEPS));
+            float tv=(TAU!=0)?simd_shuffle(myTau, k):1.0f;
+            *(device vec<T,4>*)(qy+(int64_t(b)*L+t)*(HQ*128)+head*128+first)=pf_scale4<T>(v, f, TAU!=0, tv);
+        }
     }
     if (lane<nTok) {
         int t=t0+lane;
-        sy[(int64_t(b)*L+t)*HQ+head]=sx[int64_t(b)*sx_strides[0]+int64_t(t)*sx_strides[1]+head];
+        const T sVal=sx[int64_t(b)*sx_strides[0]+int64_t(t)*sx_strides[1]+head];
         int64_t rBase=int64_t(b)*rx_strides[0]+int64_t(t)*rx_strides[1]+head*16;
-        bool vecRX=((rBase&3)==0)&&((reinterpret_cast<ulong>(rx)&(sizeof(vec<T,4>)-1ul))==0ul);
-        const device S* rsp=rs+head*16; float4 rv[4]; float tot=0.0f;
-        _Pragma("clang loop unroll(full)") for (int g=0;g<4;++g) {
-            float4 v=pf_f4(pf_ld4(rx+rBase+g*4, vecRX))*pf_f4(*(const device vec<S,4>*)(rsp+g*4));
-            rv[g]=v; tot=(v.x*v.x)+tot; tot=(v.y*v.y)+tot; tot=(v.z*v.z)+tot; tot=(v.w*v.w)+tot;
-        }
-        float f=pf_clip(tot, as_type<float>(RTHR), as_type<float>(CEPS));
         int64_t rout=(int64_t(b)*L+t)*(HQ*16)+head*16;
-        _Pragma("clang loop unroll(full)") for (int g=0;g<4;++g)
-            *(device vec<T,4>*)(ry+rout+g*4)=pf_scale4<T>(rv[g], f, TAU!=0, myTau);
+        if constexpr (PREP_OPT && metal::is_same<T,bfloat>::value && metal::is_same<S,bfloat>::value) {
+            const bool u4R=((rBase&7)==0)&&((rout&7)==0)
+                &&((reinterpret_cast<ulong>(rx)&15ul)==0ul)
+                &&((reinterpret_cast<ulong>(rs)&15ul)==0ul)
+                &&((reinterpret_cast<ulong>(ry)&15ul)==0ul);
+            if (u4R) {
+                const uint4 rx0=*(const device uint4*)(rx+rBase);
+                const uint4 rx1=*(const device uint4*)(rx+rBase+8);
+                const uint4 rs0=*(const device uint4*)(rs+head*16);
+                const uint4 rs1=*(const device uint4*)(rs+head*16+8);
+                sy[(int64_t(b)*L+t)*HQ+head]=sVal;
+                float4 rv0=float4(as_type<bfloat4>(rx0.xy))*float4(as_type<bfloat4>(rs0.xy));
+                float4 rv1=float4(as_type<bfloat4>(rx0.zw))*float4(as_type<bfloat4>(rs0.zw));
+                float4 rv2=float4(as_type<bfloat4>(rx1.xy))*float4(as_type<bfloat4>(rs1.xy));
+                float4 rv3=float4(as_type<bfloat4>(rx1.zw))*float4(as_type<bfloat4>(rs1.zw));
+                float tot=0.0f;
+                tot=(rv0.x*rv0.x)+tot; tot=(rv0.y*rv0.y)+tot; tot=(rv0.z*rv0.z)+tot; tot=(rv0.w*rv0.w)+tot;
+                tot=(rv1.x*rv1.x)+tot; tot=(rv1.y*rv1.y)+tot; tot=(rv1.z*rv1.z)+tot; tot=(rv1.w*rv1.w)+tot;
+                tot=(rv2.x*rv2.x)+tot; tot=(rv2.y*rv2.y)+tot; tot=(rv2.z*rv2.z)+tot; tot=(rv2.w*rv2.w)+tot;
+                tot=(rv3.x*rv3.x)+tot; tot=(rv3.y*rv3.y)+tot; tot=(rv3.z*rv3.z)+tot; tot=(rv3.w*rv3.w)+tot;
+                float f=pf_clip(tot, as_type<float>(RTHR), as_type<float>(CEPS));
+                vec<bfloat,4> o0=pf_scale4<bfloat>(rv0, f, TAU!=0, myTau);
+                vec<bfloat,4> o1=pf_scale4<bfloat>(rv1, f, TAU!=0, myTau);
+                vec<bfloat,4> o2=pf_scale4<bfloat>(rv2, f, TAU!=0, myTau);
+                vec<bfloat,4> o3=pf_scale4<bfloat>(rv3, f, TAU!=0, myTau);
+                *(device uint4*)(ry+rout)=uint4(as_type<uint2>(o0), as_type<uint2>(o1));
+                *(device uint4*)(ry+rout+8)=uint4(as_type<uint2>(o2), as_type<uint2>(o3));
+            } else {
+                sy[(int64_t(b)*L+t)*HQ+head]=sVal;
+                bool vecRX=((rBase&3)==0)&&((reinterpret_cast<ulong>(rx)&(sizeof(vec<T,4>)-1ul))==0ul);
+                const device S* rsp=rs+head*16; float4 rv[4]; float tot=0.0f;
+                _Pragma("clang loop unroll(full)") for (int g=0;g<4;++g) {
+                    float4 v=pf_f4(pf_ld4(rx+rBase+g*4, vecRX))*pf_f4(*(const device vec<S,4>*)(rsp+g*4));
+                    rv[g]=v; tot=(v.x*v.x)+tot; tot=(v.y*v.y)+tot; tot=(v.z*v.z)+tot; tot=(v.w*v.w)+tot;
+                }
+                float f=pf_clip(tot, as_type<float>(RTHR), as_type<float>(CEPS));
+                _Pragma("clang loop unroll(full)") for (int g=0;g<4;++g)
+                    *(device vec<T,4>*)(ry+rout+g*4)=pf_scale4<T>(rv[g], f, TAU!=0, myTau);
+            }
+        } else {
+            sy[(int64_t(b)*L+t)*HQ+head]=sVal;
+            bool vecRX=((rBase&3)==0)&&((reinterpret_cast<ulong>(rx)&(sizeof(vec<T,4>)-1ul))==0ul);
+            const device S* rsp=rs+head*16; float4 rv[4]; float tot=0.0f;
+            _Pragma("clang loop unroll(full)") for (int g=0;g<4;++g) {
+                float4 v=pf_f4(pf_ld4(rx+rBase+g*4, vecRX))*pf_f4(*(const device vec<S,4>*)(rsp+g*4));
+                rv[g]=v; tot=(v.x*v.x)+tot; tot=(v.y*v.y)+tot; tot=(v.z*v.z)+tot; tot=(v.w*v.w)+tot;
+            }
+            float f=pf_clip(tot, as_type<float>(RTHR), as_type<float>(CEPS));
+            _Pragma("clang loop unroll(full)") for (int g=0;g<4;++g)
+                *(device vec<T,4>*)(ry+rout+g*4)=pf_scale4<T>(rv[g], f, TAU!=0, myTau);
+        }
     }
 } else {
     int kv=s-HQ; bool isV=(kv>=HKV); int head=isV?(kv-HKV):kv;
@@ -439,6 +504,13 @@ if (s<HQ) {
     bool twOk=((reinterpret_cast<ulong>(taps)&(sizeof(vec<TW,4>)-1ul))==0ul);
     if (DYN) {
         _Pragma("clang loop unroll(full)") for (int j=0;j<K;++j) tap[j]=pf_f4(pf_ld4(taps+j*(HKV*128)+c0, twOk));
+    } else if (PREP_OPT && K==4 && metal::is_same<TW,bfloat>::value && ((reinterpret_cast<ulong>(taps)&15ul)==0ul)) {
+        const uint4 t01=*(const device uint4*)(taps+c0*4);
+        const uint4 t23=*(const device uint4*)(taps+c0*4+8);
+        float4 t0v=float4(as_type<bfloat4>(t01.xy)), t1v=float4(as_type<bfloat4>(t01.zw));
+        float4 t2v=float4(as_type<bfloat4>(t23.xy)), t3v=float4(as_type<bfloat4>(t23.zw));
+        tap[0]=float4(t0v.x,t1v.x,t2v.x,t3v.x); tap[1]=float4(t0v.y,t1v.y,t2v.y,t3v.y);
+        tap[2]=float4(t0v.z,t1v.z,t2v.z,t3v.z); tap[3]=float4(t0v.w,t1v.w,t2v.w,t3v.w);
     } else if (K==4 && twOk) {
         float4 t0v=pf_f4(*(const device vec<TW,4>*)(taps+(c0+0)*4)), t1v=pf_f4(*(const device vec<TW,4>*)(taps+(c0+1)*4));
         float4 t2v=pf_f4(*(const device vec<TW,4>*)(taps+(c0+2)*4)), t3v=pf_f4(*(const device vec<TW,4>*)(taps+(c0+3)*4));
@@ -448,30 +520,86 @@ if (s<HQ) {
         _Pragma("clang loop unroll(full)") for (int j=0;j<K;++j)
             tap[j]=float4(float(taps[(c0+0)*K+j]),float(taps[(c0+1)*K+j]),float(taps[(c0+2)*K+j]),float(taps[(c0+3)*K+j]));
     }
-    vec<T,4> winT[HM];
-    _Pragma("clang loop unroll(full)") for (int h=0;h<HM;++h) {
-        int r=t0+h;
-        winT[h]=(r<HM)?(HAS_PREV?pf_ld4(prev+pb+int64_t(r)*ps1, vecP):vec<T,4>(T(0))):pf_ld4(x+xb+int64_t(r-HM)*xs1, vecX);
-    }
-    for (int t=t0;t<tEnd;++t) {
-        vec<T,4> xcur=pf_ld4(x+xb+int64_t(t)*xs1, vecX); float4 cur=pf_f4(xcur), acc;
-        if (DYN) {
-            int64_t db=int64_t(b)*kdyn_strides[0]+int64_t(t)*kdyn_strides[1]+head*K;
-            acc=cur*(tap[0]+float(dyn[db]));
-            _Pragma("clang loop unroll(full)") for (int j=1;j<K;++j) acc=acc+(pf_f4(winT[K-1-j])*(tap[j]+float(dyn[db+j])));
-        } else {
-            acc=pf_f4(winT[0])*tap[0];
-            _Pragma("clang loop unroll(full)") for (int j=1;j<HM;++j) acc=acc+(pf_f4(winT[j])*tap[j]);
-            acc=acc+(cur*tap[HM]);
+    if constexpr (PREP_OPT) {
+        float4 winF[HM];
+        _Pragma("clang loop unroll(full)") for (int h=0;h<HM;++h) {
+            int r=t0+h;
+            vec<T,4> wv=(r<HM)?(HAS_PREV?pf_ld4(prev+pb+int64_t(r)*ps1, vecP):vec<T,4>(T(0))):pf_ld4(x+xb+int64_t(r-HM)*xs1, vecX);
+            if (tEnd==L && h>=nTok) {
+                *(device vec<T,4>*)(next+(int64_t(b)*HM+(h-nTok))*(\#(historyChannels))+c0)=wv;
+            }
+            winF[h]=pf_f4(wv);
         }
-        float4 cv=(acc+cur)/div, v=float4(float(static_cast<T>(cv.x)),float(static_cast<T>(cv.y)),float(static_cast<T>(cv.z)),float(static_cast<T>(cv.w)));
-        float tot=simd_sum(pf_ssq4(v));
-        float f=isV?metal::precise::rsqrt(tot*as_type<float>(INV)+as_type<float>(NEPS)):pf_clip(tot, as_type<float>(KTHR), as_type<float>(CEPS));
-        *(device vec<T,4>*)(y+(int64_t(b)*L+t)*(HKV*128)+c0)=vec<T,4>(static_cast<T>(v.x*f),static_cast<T>(v.y*f),static_cast<T>(v.z*f),static_cast<T>(v.w*f));
-        _Pragma("clang loop unroll(full)") for (int j=0;j<HM-1;++j) winT[j]=winT[j+1];
-        winT[HM-1]=xcur;
+        const device T* xPtr=x+xb+int64_t(t0)*xs1;
+        device T* yPtr=y+(int64_t(b)*L+t0)*(HKV*128)+c0;
+        constexpr int64_t yStride=int64_t(HKV)*128;
+        int64_t db0=DYN?(int64_t(b)*kdyn_strides[0]+int64_t(t0)*kdyn_strides[1]+head*K):0;
+        int64_t ds1=DYN?kdyn_strides[1]:0;
+        bool vecD=DYN&&(K==4)&&((db0&3)==0)&&((ds1&3)==0)&&((reinterpret_cast<ulong>(dyn)&(sizeof(vec<Q,4>)-1ul))==0ul);
+        if (nTok>0) {
+            vec<T,4> xcur=pf_ld4(xPtr, vecX);
+            vec<Q,4> dcur=vec<Q,4>(Q(0));
+            if constexpr (DYN && K==4) { dcur=pf_ld4(dyn+db0, vecD); }
+            for (int t=t0;t<tEnd;++t) {
+                const bool hasNext=(t+1<tEnd);
+                vec<T,4> xnext=hasNext?pf_ld4(xPtr+xs1, vecX):xcur;
+                vec<Q,4> dnext=dcur;
+                if constexpr (DYN && K==4) { if (hasNext) dnext=pf_ld4(dyn+db0+ds1, vecD); }
+                float4 cur=pf_f4(xcur), acc;
+                if constexpr (DYN) {
+                    if constexpr (K==4) {
+                        acc=cur*(tap[0]+float(dcur[0]));
+                        acc=acc+(winF[2]*(tap[1]+float(dcur[1])));
+                        acc=acc+(winF[1]*(tap[2]+float(dcur[2])));
+                        acc=acc+(winF[0]*(tap[3]+float(dcur[3])));
+                    } else {
+                        acc=cur*(tap[0]+float(dyn[db0]));
+                        _Pragma("clang loop unroll(full)") for (int j=1;j<K;++j) acc=acc+(winF[K-1-j]*(tap[j]+float(dyn[db0+j])));
+                    }
+                } else {
+                    acc=winF[0]*tap[0];
+                    _Pragma("clang loop unroll(full)") for (int j=1;j<HM;++j) acc=acc+(winF[j]*tap[j]);
+                    acc=acc+(cur*tap[HM]);
+                }
+                float4 cv=(acc+cur)/div, v=float4(float(static_cast<T>(cv.x)),float(static_cast<T>(cv.y)),float(static_cast<T>(cv.z)),float(static_cast<T>(cv.w)));
+                float tot=simd_sum(pf_ssq4(v));
+                float f=isV?metal::precise::rsqrt(tot*as_type<float>(INV)+as_type<float>(NEPS)):pf_clip(tot, as_type<float>(KTHR), as_type<float>(CEPS));
+                *(device vec<T,4>*)yPtr=vec<T,4>(static_cast<T>(v.x*f),static_cast<T>(v.y*f),static_cast<T>(v.z*f),static_cast<T>(v.w*f));
+                if (tEnd==L && t>=L-HM) {
+                    *(device vec<T,4>*)(next+(int64_t(b)*HM+(t-(L-HM)))*(\#(historyChannels))+c0)=xcur;
+                }
+                _Pragma("clang loop unroll(full)") for (int j=0;j<HM-1;++j) winF[j]=winF[j+1];
+                winF[HM-1]=cur;
+                xcur=xnext; xPtr+=xs1; yPtr+=yStride;
+                if constexpr (DYN) { dcur=dnext; db0+=ds1; }
+            }
+        }
+    } else {
+        vec<T,4> winT[HM];
+        _Pragma("clang loop unroll(full)") for (int h=0;h<HM;++h) {
+            int r=t0+h;
+            winT[h]=(r<HM)?(HAS_PREV?pf_ld4(prev+pb+int64_t(r)*ps1, vecP):vec<T,4>(T(0))):pf_ld4(x+xb+int64_t(r-HM)*xs1, vecX);
+        }
+        for (int t=t0;t<tEnd;++t) {
+            vec<T,4> xcur=pf_ld4(x+xb+int64_t(t)*xs1, vecX); float4 cur=pf_f4(xcur), acc;
+            if (DYN) {
+                int64_t db=int64_t(b)*kdyn_strides[0]+int64_t(t)*kdyn_strides[1]+head*K;
+                acc=cur*(tap[0]+float(dyn[db]));
+                _Pragma("clang loop unroll(full)") for (int j=1;j<K;++j) acc=acc+(pf_f4(winT[K-1-j])*(tap[j]+float(dyn[db+j])));
+            } else {
+                acc=pf_f4(winT[0])*tap[0];
+                _Pragma("clang loop unroll(full)") for (int j=1;j<HM;++j) acc=acc+(pf_f4(winT[j])*tap[j]);
+                acc=acc+(cur*tap[HM]);
+            }
+            float4 cv=(acc+cur)/div, v=float4(float(static_cast<T>(cv.x)),float(static_cast<T>(cv.y)),float(static_cast<T>(cv.z)),float(static_cast<T>(cv.w)));
+            float tot=simd_sum(pf_ssq4(v));
+            float f=isV?metal::precise::rsqrt(tot*as_type<float>(INV)+as_type<float>(NEPS)):pf_clip(tot, as_type<float>(KTHR), as_type<float>(CEPS));
+            *(device vec<T,4>*)(y+(int64_t(b)*L+t)*(HKV*128)+c0)=vec<T,4>(static_cast<T>(v.x*f),static_cast<T>(v.y*f),static_cast<T>(v.z*f),static_cast<T>(v.w*f));
+            _Pragma("clang loop unroll(full)") for (int j=0;j<HM-1;++j) winT[j]=winT[j+1];
+            winT[HM-1]=xcur;
+        }
+        if (tEnd==L) { _Pragma("clang loop unroll(full)") for (int r=0;r<HM;++r) *(device vec<T,4>*)(next+(int64_t(b)*HM+r)*(\#(historyChannels))+c0)=winT[r]; }
     }
-    if (tEnd==L) { _Pragma("clang loop unroll(full)") for (int r=0;r<HM;++r) *(device vec<T,4>*)(next+(int64_t(b)*HM+r)*(\#(historyChannels))+c0)=winT[r]; }
 }
 """#, header: header, ensureRowContiguous: false)
     }

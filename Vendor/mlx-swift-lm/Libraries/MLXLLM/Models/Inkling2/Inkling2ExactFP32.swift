@@ -46,6 +46,11 @@ enum Inkling2ExactFP32 {
     private static let orderedK32Enabled =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ORDERED_K32_ROUTER"] != "0"
 
+    /// Default-ON kill-switch for barrier-reduced 2-stage NAX reduction, fused sg0 task scatter,
+    /// 2-ahead L2-hiding Stage-2 exact FMA, and `simd_shuffle` Stage-3 top-K (`DARKBLOOM_INKLING2_ROUTER_OPT=0` disables).
+    private static let routerOptEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ROUTER_OPT"] != "0"
+
     private static let certNaxHeader = #"""
 #if __METAL_VERSION__ >= 400 && __has_include(<metal_tensor>) && __has_include(<metal_cooperative_tensor>)
 #include <metal_tensor>
@@ -99,6 +104,20 @@ inline void mma(thread vec<float, 8>& c0, thread vec<float, 8>& c1, thread const
 inline float exact_sigmoid(float x) {
     const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(x)));
     return x < 0.0f ? y : 1.0f - y;
+}
+__attribute__((always_inline))
+inline float fma_u4_bf16(uint4 xu, uint4 wu, float acc) {
+    const bfloat4 xlo = as_type<bfloat4>(xu.xy), wlo = as_type<bfloat4>(wu.xy);
+    acc = fma(float(xlo.x), float(wlo.x), acc);
+    acc = fma(float(xlo.y), float(wlo.y), acc);
+    acc = fma(float(xlo.z), float(wlo.z), acc);
+    acc = fma(float(xlo.w), float(wlo.w), acc);
+    const bfloat4 xhi = as_type<bfloat4>(xu.zw), whi = as_type<bfloat4>(wu.zw);
+    acc = fma(float(xhi.x), float(whi.x), acc);
+    acc = fma(float(xhi.y), float(whi.y), acc);
+    acc = fma(float(xhi.z), float(whi.z), acc);
+    acc = fma(float(xhi.w), float(whi.w), acc);
+    return acc;
 }
 }  // namespace certnax
 
@@ -541,14 +560,18 @@ constexpr int K_STEPS = (K / 32) / SK;
 const int kStart = ks * K_STEPS * 32;
 const int kEnd = (ks + 1 == SK) ? K : (ks + 1) * K_STEPS * 32;
 
-threadgroup float tg_logits[16][LSTR];
-threadgroup float tg_xnorm[16];
-threadgroup uint tg_survMask[16][EPL];
-threadgroup ushort tg_tasks[16 * E];
-threadgroup int tg_rowOff[17];
-\(diagInit)
+constexpr bool ROUTER_OPT = \(routerOptEnabled ? "true" : "false");
 constexpr bool orderedK32 = INK2_ROUTER_TENSOR_INLINE && E == 128 && WN == 4 && SK == 4
     && ALIGN_M && K % 256 == 0 && \(orderedK32Enabled ? "true" : "false");
+constexpr bool PAR_REDUCE = orderedK32 && ROUTER_OPT;
+constexpr int SCRATCH_FLOATS = PAR_REDUCE ? (16 * LSTR) : ((16 * E + 1) / 2);
+threadgroup float tg_logits[16][LSTR];
+threadgroup float tg_xnorm[16];
+alignas(16) threadgroup uint tg_survMask[16][EPL];
+alignas(16) threadgroup float tg_scratch[SCRATCH_FLOATS];
+threadgroup ushort* tg_tasks = (threadgroup ushort*)tg_scratch;
+threadgroup int tg_rowOff[orderedK32 ? 1 : 17];
+\(diagInit)
 #if INK2_ROUTER_TENSOR_INLINE
 if constexpr (orderedK32) {
     const int rm = ALIGN_M ? 16 : min(16, M - r0);
@@ -556,14 +579,27 @@ if constexpr (orderedK32) {
         const int lr = int(sg);
         const device uint4* xp = (const device uint4*)(x + size_t(r0 + lr) * K);
         float ss = 0.0f;
-        _Pragma("clang loop unroll(full)")
-        for (int i = 0; i < (K / 8) / 32; ++i) {
-            uint4 u = xp[i * 32 + int(lane)];
-            float4 a = float4(as_type<bfloat4>(u.xy)), b = float4(as_type<bfloat4>(u.zw));
-            ss = fma(a.x, a.x, ss); ss = fma(a.y, a.y, ss); ss = fma(a.z, a.z, ss); ss = fma(a.w, a.w, ss);
-            ss = fma(b.x, b.x, ss); ss = fma(b.y, b.y, ss); ss = fma(b.z, b.z, ss); ss = fma(b.w, b.w, ss);
+        if constexpr (ROUTER_OPT) {
+            float4 ss0 = 0.0f, ss1 = 0.0f;
+            _Pragma("clang loop unroll(full)")
+            for (int i = 0; i < (K / 8) / 32; ++i) {
+                uint4 u = xp[i * 32 + int(lane)];
+                float4 a = float4(as_type<bfloat4>(u.xy)), b = float4(as_type<bfloat4>(u.zw));
+                ss0 = fma(a, a, ss0);
+                ss1 = fma(b, b, ss1);
+            }
+            float4 ss4 = ss0 + ss1;
+            ss = simd_sum((ss4.x + ss4.y) + (ss4.z + ss4.w));
+        } else {
+            _Pragma("clang loop unroll(full)")
+            for (int i = 0; i < (K / 8) / 32; ++i) {
+                uint4 u = xp[i * 32 + int(lane)];
+                float4 a = float4(as_type<bfloat4>(u.xy)), b = float4(as_type<bfloat4>(u.zw));
+                ss = fma(a.x, a.x, ss); ss = fma(a.y, a.y, ss); ss = fma(a.z, a.z, ss); ss = fma(a.w, a.w, ss);
+                ss = fma(b.x, b.x, ss); ss = fma(b.y, b.y, ss); ss = fma(b.z, b.z, ss); ss = fma(b.w, b.w, ss);
+            }
+            ss = simd_sum(ss);
         }
-        ss = simd_sum(ss);
         if (lane == 0u) tg_xnorm[lr] = ss;
     }
     const int c0 = wn * 32;
@@ -588,17 +624,48 @@ if constexpr (orderedK32) {
         auto sB = tB.template slice<32, 32>(k0, 0);
         op32.run(sA, sB, cT);
     }
-    _Pragma("clang loop unroll(full)")
-    for (int s = 0; s < SK; ++s) {
-        if (ks == s) {
+    if constexpr (PAR_REDUCE) {
+        if (ks == 0) {
             _Pragma("clang loop unroll(full)")
             for (ushort i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) {
                 auto idx = cT.get_multidimensional_index(i);
-                if (s == 0) tg_logits[int(idx[1])][c0 + int(idx[0])] = cT[i];
-                else        tg_logits[int(idx[1])][c0 + int(idx[0])] += cT[i];
+                tg_logits[int(idx[1])][c0 + int(idx[0])] = cT[i];
+            }
+        } else if (ks == 2) {
+            _Pragma("clang loop unroll(full)")
+            for (ushort i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) {
+                auto idx = cT.get_multidimensional_index(i);
+                tg_scratch[int(idx[1]) * LSTR + c0 + int(idx[0])] = cT[i];
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (ks == 1) {
+            _Pragma("clang loop unroll(full)")
+            for (ushort i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) {
+                auto idx = cT.get_multidimensional_index(i);
+                tg_logits[int(idx[1])][c0 + int(idx[0])] += cT[i];
+            }
+        } else if (ks == 3) {
+            _Pragma("clang loop unroll(full)")
+            for (ushort i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) {
+                auto idx = cT.get_multidimensional_index(i);
+                tg_scratch[int(idx[1]) * LSTR + c0 + int(idx[0])] += cT[i];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    } else {
+        _Pragma("clang loop unroll(full)")
+        for (int s = 0; s < SK; ++s) {
+            if (ks == s) {
+                _Pragma("clang loop unroll(full)")
+                for (ushort i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) {
+                    auto idx = cT.get_multidimensional_index(i);
+                    if (s == 0) tg_logits[int(idx[1])][c0 + int(idx[0])] = cT[i];
+                    else        tg_logits[int(idx[1])][c0 + int(idx[0])] += cT[i];
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
     }
 } else
 #endif
@@ -662,19 +729,23 @@ const float gammaScale = params[2];
 const float selEps = params[3];
 for (int lr = int(sg); lr < 16; lr += NSG) {
     if (r0 + lr >= M) {
-        if (lane == 0u) tg_rowOff[lr + 1] = 0;
+        if constexpr (!orderedK32) {
+            if (lane == 0u) tg_rowOff[lr + 1] = 0;
+        }
         continue;
     }
     const float xNorm = metal::sqrt(tg_xnorm[lr]) * 1.001f;
     const float gScale = gammaScale * xNorm;
     const threadgroup float* lp = &tg_logits[lr][0];
+    const threadgroup float* pp = PAR_REDUCE ? &tg_scratch[PAR_REDUCE ? (lr * LSTR) : 0] : lp;
     constexpr bool UPPER_ANCHORS = (E == 128 && TOPK == 8 && \(useUpperAnchors ? "true" : "false"));
     float sLo[EPL], sHi[EPL], lowerArg[EPL];
     bool anyBad = !isfinite(xNorm) || !isfinite(gScale);
     _Pragma("clang loop unroll(full)")
     for (int j = 0; j < EPL; ++j) {
         const int e = int(lane) + 32 * j;
-        const float z = lp[e], d = gScale * wNorm[e], b = bias[e];
+        const float z = PAR_REDUCE ? (lp[e] + pp[e]) : lp[e];
+        const float d = gScale * wNorm[e], b = bias[e];
         if (!isfinite(z) || !isfinite(d) || !isfinite(b)) {
             anyBad = true;
             sLo[j] = -INFINITY;
@@ -762,40 +833,74 @@ for (int lr = int(sg); lr < 16; lr += NSG) {
     for (int j = 0; j < EPL; ++j) {
         const uint mask = uint(simd_vote::vote_t(simd_ballot(rowBad || (sHi[j] >= tau))));
         if (lane == 0u) tg_survMask[lr][j] = mask;
-        rowCnt += popcount(mask);
+        if constexpr (!orderedK32) rowCnt += popcount(mask);
     }
-    if (lane == 0u) tg_rowOff[lr + 1] = rowCnt;
+    if constexpr (!orderedK32) {
+        if (lane == 0u) tg_rowOff[lr + 1] = rowCnt;
+    }
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
 
-threadgroup ushort tg_expOff[orderedK32 ? E + 1 : 1];
+threadgroup ushort tg_expOff[(orderedK32 && !ROUTER_OPT) ? (E + 1) : 1];
 threadgroup int tg_totalExp;
 int totalTasks = 0;
 if constexpr (orderedK32) {
-    if (int(tid) < E) {
-        int c = 0; const int wIdx = int(tid) >> 5; const uint bit = 1u << (int(tid) & 31);
-        _Pragma("clang loop unroll(full)")
-        for (int lr = 0; lr < 16; ++lr) c += ((r0 + lr < M) && ((tg_survMask[lr][wIdx] & bit) != 0u)) ? 1 : 0;
-        tg_expOff[tid] = ushort(c);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0u) {
-        uint c0 = tg_expOff[lane], c1 = tg_expOff[lane + 32u], c2 = tg_expOff[lane + 64u], c3 = tg_expOff[lane + 96u];
-        uint p0 = simd_prefix_exclusive_sum(c0); uint t0 = simd_sum(c0);
-        uint p1 = t0 + simd_prefix_exclusive_sum(c1); uint t1 = t0 + simd_sum(c1);
-        uint p2 = t1 + simd_prefix_exclusive_sum(c2); uint t2 = t1 + simd_sum(c2);
-        uint p3 = t2 + simd_prefix_exclusive_sum(c3); uint t3 = t2 + simd_sum(c3);
-        tg_expOff[lane] = ushort(p0); tg_expOff[lane + 32u] = ushort(p1);
-        tg_expOff[lane + 64u] = ushort(p2); tg_expOff[lane + 96u] = ushort(p3);
-        if (lane == 0u) { tg_expOff[E] = ushort(t3); tg_totalExp = int(t3); }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    totalTasks = tg_totalExp;
-    \(diagEmit)
-    if (int(tid) < E) {
-        int pos = int(tg_expOff[tid]); const int wIdx = int(tid) >> 5; const uint bit = 1u << (int(tid) & 31);
-        _Pragma("clang loop unroll(full)")
-        for (int lr = 0; lr < 16; ++lr) if ((r0 + lr < M) && ((tg_survMask[lr][wIdx] & bit) != 0u)) tg_tasks[pos++] = ushort((lr << 8) | int(tid));
+    if constexpr (ROUTER_OPT) {
+        if (sg == 0u) {
+            uint rm0 = 0u, rm1 = 0u, rm2 = 0u, rm3 = 0u;
+            _Pragma("clang loop unroll(full)")
+            for (int lr = 0; lr < 16; ++lr) {
+                const uint4 sm = *(const threadgroup uint4*)(&tg_survMask[lr][0]);
+                rm0 |= ((sm.x >> lane) & 1u) << lr;
+                rm1 |= ((sm.y >> lane) & 1u) << lr;
+                rm2 |= ((sm.z >> lane) & 1u) << lr;
+                rm3 |= ((sm.w >> lane) & 1u) << lr;
+            }
+            const uint cnt0 = popcount(rm0), cnt1 = popcount(rm1), cnt2 = popcount(rm2), cnt3 = popcount(rm3);
+            const uint p0 = simd_prefix_exclusive_sum(cnt0); const uint t0 = simd_sum(cnt0);
+            const uint p1 = t0 + simd_prefix_exclusive_sum(cnt1); const uint t1 = t0 + simd_sum(cnt1);
+            const uint p2 = t1 + simd_prefix_exclusive_sum(cnt2); const uint t2 = t1 + simd_sum(cnt2);
+            const uint p3 = t2 + simd_prefix_exclusive_sum(cnt3); const uint t3 = t2 + simd_sum(cnt3);
+            if (lane == 0u) tg_totalExp = int(t3);
+            uint pos0 = p0, m0 = rm0;
+            while (m0 != 0u) { const uint lr = ctz(m0); m0 &= (m0 - 1u); tg_tasks[pos0++] = ushort((lr << 8) | lane); }
+            uint pos1 = p1, m1 = rm1;
+            while (m1 != 0u) { const uint lr = ctz(m1); m1 &= (m1 - 1u); tg_tasks[pos1++] = ushort((lr << 8) | (lane + 32u)); }
+            uint pos2 = p2, m2 = rm2;
+            while (m2 != 0u) { const uint lr = ctz(m2); m2 &= (m2 - 1u); tg_tasks[pos2++] = ushort((lr << 8) | (lane + 64u)); }
+            uint pos3 = p3, m3 = rm3;
+            while (m3 != 0u) { const uint lr = ctz(m3); m3 &= (m3 - 1u); tg_tasks[pos3++] = ushort((lr << 8) | (lane + 96u)); }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        totalTasks = tg_totalExp;
+        \(diagEmit)
+    } else {
+        if (int(tid) < E) {
+            int c = 0; const int wIdx = int(tid) >> 5; const uint bit = 1u << (int(tid) & 31);
+            _Pragma("clang loop unroll(full)")
+            for (int lr = 0; lr < 16; ++lr) c += ((r0 + lr < M) && ((tg_survMask[lr][wIdx] & bit) != 0u)) ? 1 : 0;
+            tg_expOff[tid] = ushort(c);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            uint cnt0 = tg_expOff[lane], cnt1 = tg_expOff[lane + 32u], cnt2 = tg_expOff[lane + 64u], cnt3 = tg_expOff[lane + 96u];
+            uint p0 = simd_prefix_exclusive_sum(cnt0); uint t0 = simd_sum(cnt0);
+            uint p1 = t0 + simd_prefix_exclusive_sum(cnt1); uint t1 = t0 + simd_sum(cnt1);
+            uint p2 = t1 + simd_prefix_exclusive_sum(cnt2); uint t2 = t1 + simd_sum(cnt2);
+            uint p3 = t2 + simd_prefix_exclusive_sum(cnt3); uint t3 = t2 + simd_sum(cnt3);
+            tg_expOff[lane] = ushort(p0); tg_expOff[lane + 32u] = ushort(p1);
+            tg_expOff[lane + 64u] = ushort(p2); tg_expOff[lane + 96u] = ushort(p3);
+            if (lane == 0u) { tg_expOff[E] = ushort(t3); tg_totalExp = int(t3); }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        totalTasks = tg_totalExp;
+        \(diagEmit)
+        if (int(tid) < E) {
+            int pos = int(tg_expOff[tid]); const int wIdx = int(tid) >> 5; const uint bit = 1u << (int(tid) & 31);
+            _Pragma("clang loop unroll(full)")
+            for (int lr = 0; lr < 16; ++lr) if ((r0 + lr < M) && ((tg_survMask[lr][wIdx] & bit) != 0u)) tg_tasks[pos++] = ushort((lr << 8) | int(tid));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 } else {
     if (sg == 0u) {
@@ -820,8 +925,8 @@ if constexpr (orderedK32) {
             dst += popcount(mask);
         }
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 }
-threadgroup_barrier(mem_flags::mem_threadgroup);
 
 // Stage 2: ZERO-BARRIER software-pipelined exact FMA directly from L1/L2 (8-way L1 broadcast on x)
 for (int taskIdx = int(tid); taskIdx < totalTasks; taskIdx += NT) {
@@ -830,25 +935,40 @@ for (int taskIdx = int(tid); taskIdx < totalTasks; taskIdx += NT) {
     const device uint4* xp = (const device uint4*)(x + size_t(r0 + tlr) * K);
     const device uint4* wp = (const device uint4*)(w + size_t(te) * K);
     float acc = 0.0f;
-    uint4 xu = xp[0], wu = wp[0];
     constexpr int K8 = K / 8;
-    _Pragma("clang loop unroll_count(orderedK32 ? 4 : 1)")
-    for (int c = 0; c < K8 - 1; ++c) {
-        const uint4 xn = xp[c + 1], wn_ = wp[c + 1];
+    if constexpr (ROUTER_OPT && K8 >= 4 && (K8 % 2 == 0)) {
+        uint4 xu0 = xp[0], wu0 = wp[0];
+        uint4 xu1 = xp[1], wu1 = wp[1];
+        for (int c = 0; c < K8 - 2; c += 2) {
+            const uint4 xn0 = xp[c + 2], wn0 = wp[c + 2];
+            acc = certnax::fma_u4_bf16(xu0, wu0, acc);
+            const uint4 xn1 = xp[c + 3], wn1 = wp[c + 3];
+            acc = certnax::fma_u4_bf16(xu1, wu1, acc);
+            xu0 = xn0; wu0 = wn0;
+            xu1 = xn1; wu1 = wn1;
+        }
+        acc = certnax::fma_u4_bf16(xu0, wu0, acc);
+        acc = certnax::fma_u4_bf16(xu1, wu1, acc);
+    } else {
+        uint4 xu = xp[0], wu = wp[0];
+        _Pragma("clang loop unroll_count(orderedK32 ? 4 : 1)")
+        for (int c = 0; c < K8 - 1; ++c) {
+            const uint4 xn = xp[c + 1], wn_ = wp[c + 1];
+            const float4 xlo = float4(as_type<bfloat4>(xu.xy)), wlo = float4(as_type<bfloat4>(wu.xy));
+            acc = fma(xlo.x, wlo.x, acc); acc = fma(xlo.y, wlo.y, acc);
+            acc = fma(xlo.z, wlo.z, acc); acc = fma(xlo.w, wlo.w, acc);
+            const float4 xhi = float4(as_type<bfloat4>(xu.zw)), whi = float4(as_type<bfloat4>(wu.zw));
+            acc = fma(xhi.x, whi.x, acc); acc = fma(xhi.y, whi.y, acc);
+            acc = fma(xhi.z, whi.z, acc); acc = fma(xhi.w, whi.w, acc);
+            xu = xn; wu = wn_;
+        }
         const float4 xlo = float4(as_type<bfloat4>(xu.xy)), wlo = float4(as_type<bfloat4>(wu.xy));
         acc = fma(xlo.x, wlo.x, acc); acc = fma(xlo.y, wlo.y, acc);
         acc = fma(xlo.z, wlo.z, acc); acc = fma(xlo.w, wlo.w, acc);
         const float4 xhi = float4(as_type<bfloat4>(xu.zw)), whi = float4(as_type<bfloat4>(wu.zw));
         acc = fma(xhi.x, whi.x, acc); acc = fma(xhi.y, whi.y, acc);
         acc = fma(xhi.z, whi.z, acc); acc = fma(xhi.w, whi.w, acc);
-        xu = xn; wu = wn_;
     }
-    const float4 xlo = float4(as_type<bfloat4>(xu.xy)), wlo = float4(as_type<bfloat4>(wu.xy));
-    acc = fma(xlo.x, wlo.x, acc); acc = fma(xlo.y, wlo.y, acc);
-    acc = fma(xlo.z, wlo.z, acc); acc = fma(xlo.w, wlo.w, acc);
-    const float4 xhi = float4(as_type<bfloat4>(xu.zw)), whi = float4(as_type<bfloat4>(wu.zw));
-    acc = fma(xhi.x, whi.x, acc); acc = fma(xhi.y, whi.y, acc);
-    acc = fma(xhi.z, whi.z, acc); acc = fma(xhi.w, whi.w, acc);
     tg_logits[tlr][te] = acc;
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -880,12 +1000,26 @@ for (int lr = int(sg); lr < 16; lr += NSG) {
         }
         const float top = simd_max(best);
         const int winner = simd_min(best == top ? bestE : E);
-        float s = 0.0f;
-        _Pragma("clang loop unroll(full)")
-        for (int j = 0; j < EPL; ++j) {
-            if (int(lane) + 32 * j == winner) { s = score[j]; sel[j] = -INFINITY; }
+        float p = 0.0f;
+        if constexpr (ROUTER_OPT) {
+            if (winner < E) {
+                const int winCol = winner >> 5;
+                float myWinScore = 0.0f;
+                _Pragma("clang loop unroll(full)")
+                for (int j = 0; j < EPL; ++j) {
+                    if (j == winCol) myWinScore = score[j];
+                    if (int(lane) + 32 * j == winner) sel[j] = -INFINITY;
+                }
+                p = simd_shuffle(myWinScore, ushort(winner & 31));
+            }
+        } else {
+            float s = 0.0f;
+            _Pragma("clang loop unroll(full)")
+            for (int j = 0; j < EPL; ++j) {
+                if (int(lane) + 32 * j == winner) { s = score[j]; sel[j] = -INFINITY; }
+            }
+            p = simd_sum(s);
         }
-        const float p = simd_sum(s);
         total += p;
         if (int(lane) == k) { myE = uint(winner); myP = p; }
     }
