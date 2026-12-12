@@ -15,3 +15,12 @@ public enum CBv2MTPVerificationRowLimit {
     }
     @TaskLocal public static var current: Value? = nil
 }
+
+/// A request-local alternative attached to a confirmed, already prepared two-token draft.
+public protocol CBv2MTPPreparedExtensionProvider {
+    func prefersExtendedDraft(for state: any CBv2MTPRequestState, recordRead: () -> Void) -> Bool
+}
+
+public enum CBv2MTPPreparedExtension {
+    @TaskLocal public static var depth = 0
+}

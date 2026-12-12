@@ -263,6 +263,20 @@ extension EngineLoopV2 {
                     proposal: proposal)
                 return .round(k: proposal.count)
             }
+            if depth == 2, let extendedDepth = mtp.preparedExtensionDepth, remainingToLength > extendedDepth,
+                nativeShutdownState == nil, !rec.isPaused, !rec.cancelRequested,
+                mtp.maximumAutomaticDepth(plannedDecodeRows: 1) >= extendedDepth,
+                mtp.planDepthLimitForTesting == nil, mtpPlanSingleStorageEligible?.id == rec.id,
+                scheduler.running.count == 1, scheduler.config.maxBatchedTokensPerStep > extendedDepth,
+                rec.request.sampling.temperature < LogitsPipelineV2.greedyEpsilon,
+                rec.request.tokenConstraint == nil, rec.request.stopStrings.isEmpty,
+                rec.request.sampling.topLogprobs == 0, logitDiagnostic == nil,
+                capacity?.hasHeadroom(additionalTokens: rec.capacityTokensForChunk(
+                    start: rec.numComputedTokens, count: 1 + extendedDepth)) ?? true,
+                mtp.prefersExtendedDraft(for: rec.id)
+            {
+                return .round(k: extendedDepth)
+            }
             return .round(k: depth)
         case .stale:
             if recordSkips { mtp.recordSkip("carry_invalid") }
@@ -401,6 +415,9 @@ extension EngineLoopV2 {
             isExploration = false
             clamp?(newDepth, reason)
         }
+        // The ordinary chain stays two tokens. A live request may reserve a wider
+        // transaction only after its prepared alternate is available.
+        if mtp.preparedExtensionDepth != nil { lower(to: 2, reason: "prepared_extension") }
         if depth > 0, mtpPromptLimitHoldsPlan(eligibleRows, driver: mtp) {
             lower(to: 0, reason: "prompt_limit")
         }

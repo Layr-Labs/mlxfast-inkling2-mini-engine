@@ -134,7 +134,7 @@ extension EngineLoopV2 {
             let blockDrafter = mtp.drafter as? any CBv2MTPBatchedBlockDrafter
         else { return false }
         let limit = mtp.maximumAutomaticDepth(plannedDecodeRows: batch)
-        var nextDepth = min(fixedBaseDepth, limit)
+        var nextDepth = min(mtp.preparedExtensionDepth == nil ? fixedBaseDepth : 2, limit)
         if mtp.usesFastAdaptiveDepth {
             nextDepth =
                 batch == 1
@@ -1391,18 +1391,21 @@ extension EngineLoopV2 {
         let k = verify.k
         let draftTokens = verify.acceptancePacket[0 ..< k].reshaped([1, k])
         let targetTokens = verify.acceptancePacket[k ..< (2 * k + 1)].reshaped([1, k + 1])
-        let nextDraftDepth = mtp.config.fixedDraftTokens ?? mtp.config.maxDraftTokens
+        let extensionDepth = mtp.preparedExtensionDepth
+        let nextDraftDepth = extensionDepth != nil ? 2 : (mtp.config.fixedDraftTokens ?? mtp.config.maxDraftTokens)
         guard nextDraftDepth > 0 else { return }
         let roots = CBv2MTPLookupSpeculation.$exactAfterLookup.withValue(
             verify.skippedDrafter && Self.mtpLookupSpecMode == 2
         ) {
-            speculator.speculateNextRound(
-                targetTokens: targetTokens,
-                targetHidden: verify.lastHidden,
-                draftTokens: draftTokens,
-                depth: k,
-                draftDepth: nextDraftDepth,
-                requestState: state)
+            CBv2MTPPreparedExtension.$depth.withValue(verify.skippedDrafter ? 0 : (extensionDepth ?? 0)) {
+                speculator.speculateNextRound(
+                    targetTokens: targetTokens,
+                    targetHidden: verify.lastHidden,
+                    draftTokens: draftTokens,
+                    depth: k,
+                    draftDepth: nextDraftDepth,
+                    requestState: state)
+            }
         }
         guard !roots.isEmpty else { return }
         do {

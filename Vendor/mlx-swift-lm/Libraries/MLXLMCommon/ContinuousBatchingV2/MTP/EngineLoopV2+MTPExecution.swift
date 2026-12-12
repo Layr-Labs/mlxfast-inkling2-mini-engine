@@ -1502,7 +1502,8 @@ extension EngineLoopV2 {
             nativeShutdownState == nil,
             let mtp
         else { return }
-        let baseDepth = mtp.config.fixedDraftTokens ?? mtp.config.maxDraftTokens
+        let extensionDepth = mtp.preparedExtensionDepth
+        let baseDepth = extensionDepth == nil ? (mtp.config.fixedDraftTokens ?? mtp.config.maxDraftTokens) : 2
         guard baseDepth > 0,
             let recurrentModel = mtp.model as? any CBv2RecurrentMTPSteppableModel,
             recurrentModel.supportsCapturedVerifyWindow,
@@ -1514,6 +1515,9 @@ extension EngineLoopV2 {
         }
         if extK > baseDepth, mtp.drafter is any CBv2MTPExternalDraftBypassing {
             requestedDepths.append(extK)
+        }
+        if Self.mtpWarmVerifyEnabled, let extensionDepth, !requestedDepths.contains(extensionDepth) {
+            requestedDepths.append(extensionDepth)
         }
         guard !requestedDepths.isEmpty else { return }
         let targetID = mtp.model.mtpTargetIdentity ?? ObjectIdentifier(mtp.model)

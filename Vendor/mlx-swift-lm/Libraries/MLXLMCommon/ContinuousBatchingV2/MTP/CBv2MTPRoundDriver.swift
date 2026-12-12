@@ -949,6 +949,20 @@ final class CBv2MTPRoundDriver {
             && CBv2MTPFastAdaptiveConfig.effectiveEnabled(maxDraftTokens: config.maxDraftTokens)
     }
 
+    var preparedExtensionDepth: Int? {
+        guard let depth = config.fixedDraftTokens, (3 ... 4).contains(depth), config.acceptance == .exact,
+            config.verificationMode == .rectangularExact, drafter is any CBv2MTPPreparedExtensionProvider
+        else { return nil }
+        return depth
+    }
+
+    func prefersExtendedDraft(for id: CBv2RequestID) -> Bool {
+        guard let provider = drafter as? any CBv2MTPPreparedExtensionProvider,
+            let state = assistantStates[id]
+        else { return false }
+        return provider.prefersExtendedDraft(for: state, recordRead: CBv2CoreInstrumentation.recordHostSync)
+    }
+
     func fastAdaptiveDepth(
         singleRowID id: CBv2RequestID,
         remainingTokens: Int,

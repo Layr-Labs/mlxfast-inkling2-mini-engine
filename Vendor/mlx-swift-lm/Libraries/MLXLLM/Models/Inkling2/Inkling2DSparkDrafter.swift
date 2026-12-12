@@ -627,6 +627,13 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         var rowCount: MLXArray?
         var siblingFlag: MLXArray?
 
+        struct ExtendedDraft {
+            let ids: MLXArray
+            let rowCount: MLXArray
+            let probability: MLXArray
+            var approved: Bool?
+        }
+
         struct Speculation {
             let verifyDepth: Int
             let blockDepth: Int
@@ -638,6 +645,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             let projectedKV: [(keys: MLXArray, values: MLXArray)]?
             let nextContiguousKeys: [MLXArray]?
             let nextContiguousValues: [MLXArray]?
+            var extended: ExtendedDraft?
             var confirmedAccepted: Int? = nil
             /// Built behind a lookup verify under `CBv2MTPLookupSpeculation`: a drafter
             /// round of the same depth may take it; a lookup round never adopts it.
@@ -1000,7 +1008,8 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         let states = batch == 1 ? [singleState!] : requestStates.map { state($0) }
         if batch == 1, selection == nil, !benchmarkNullDrafts,
             let s = singleState, let spec = s.speculation, let accepted = spec.confirmedAccepted,
-            spec.blockDepth >= depth, !spec.afterLookup || spec.blockDepth == depth,
+            spec.blockDepth >= depth || (spec.extended?.ids.dim(1) == depth && spec.extended?.approved == true),
+            !spec.afterLookup || spec.blockDepth == depth,
             s.stagedInputCount == 0,
             !s.seedWritten, s.restored == nil, s.pendingRows == accepted
         {
@@ -1032,9 +1041,10 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                 s.frontier = nil
                 s.pending.removeAll(keepingCapacity: true)
                 CBv2StepProfiler.record("v2.mtp.draft.chained", seconds: 0)
-                let drafted = spec.blockDepth == depth ? spec.ids : spec.ids[0..., 0 ..< depth]
+                let extended = spec.extended?.ids.dim(1) == depth && spec.extended?.approved == true ? spec.extended : nil
+                let drafted = extended?.ids ?? (spec.blockDepth == depth ? spec.ids : spec.ids[0..., 0 ..< depth])
                 s.stagedInputCount = depth
-                s.rowCount = (spec.blockDepth == depth && (depth == 2 || depth == 3 || depth == 4)) ? spec.rowCount : nil
+                s.rowCount = extended?.rowCount ?? ((spec.blockDepth == depth && (depth == 2 || depth == 3 || depth == 4)) ? spec.rowCount : nil)
                 s.siblingFlag = (spec.blockDepth == 2 && depth == 2) ? spec.siblingFlag : nil
                 s.roots.append(drafted)
                 return drafted
@@ -1391,6 +1401,14 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
             : targetHidden.squeezed(axis: 0)[0 ..< n, 0...]
         let depth = min(max(draftDepth, 1), draftLimit)
 
+        let extensionDepth = CBv2MTPPreparedExtension.depth
+        let prepareExtended = (3 ... 4).contains(extensionDepth) && Self.preparedExtensionEnabled
+            && depth == 2 && draftLimit >= extensionDepth && rowSkipParameters != nil
+            && s.contiguous?.keys.count == c.numHiddenLayers && model.canUseFusedContiguousSDPA && model.canUseFusedSpec3
+            && c.numHiddenLayers == 3 && features.dtype == .bfloat16
+            && !CBv2MTPLookupSpeculation.exactAfterLookup
+        let computeDepth = prepareExtended ? extensionDepth : depth
+        var extended: State.ExtendedDraft?
         var nextRowCount: MLXArray?
         var nextSiblingFlag: MLXArray?
         func finishDraft(rows: MLXArray, markovFeat: MLXArray, seed: MLXArray) -> MLXArray {
@@ -1399,40 +1417,60 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
             var markov: MLXArray? = nil
             var previous = seed.reshaped(1)
             var proposals: [MLXArray] = []
-            proposals.reserveCapacity(depth)
+            proposals.reserveCapacity(computeDepth)
+            var narrowIDs: MLXArray?
+            var narrowProbability: MLXArray?
+            var rowCount: MLXArray?
             var probability: MLXArray?
             var sibState: MLXArray?
             let useRowSkip = ((depth == 2 || depth == 3 || depth == 4) && rowSkipParameters != nil)
-            for step in 0 ..< depth {
+            for step in 0 ..< computeDepth {
                 let gStep = (useRowSkip && Inkling2RowSkip.gateDeadSteps && step > 0) ? step : 0
                 let next = model.markovStep(
                     state: markov ?? previous, previous: previous,
                     context: plan.context[0..., step ..< (step + 1), 0...].squeezed(axis: 1),
-                    zeroState: step == 0, gateStep: gStep, previousRowCount: nextRowCount,
+                    zeroState: step == 0, gateStep: gStep, previousRowCount: rowCount,
                     previousProbability: probability, rowSkipParameters: rowSkipParameters,
-                    needNextState: step < depth - 1)
+                    needNextState: step < computeDepth - 1)
                 markov = next.state
-                let isFinalAppend = (step == depth - 1 && (depth == 2 || depth == 3 || depth == 4))
+                let isFinalAppend = step == computeDepth - 1 && (2 ... 4).contains(computeDepth)
+                let finishNarrow = prepareExtended && step == 1
                 if useRowSkip, let rowSkipParameters {
                     let selected = model.draftWithRowSkip(
                         plan: plan, step: step, latent: next.latent, head: head,
                         previousProbability: probability ?? Inkling2RowSkip.one,
-                        previousRowCount: nextRowCount ?? Inkling2RowSkip.oneRow,
+                        previousRowCount: rowCount ?? Inkling2RowSkip.oneRow,
                         parameters: rowSkipParameters,
-                        appendPrev: isFinalAppend ? proposals : [], gateStep: gStep,
+                        appendPrev: (isFinalAppend || finishNarrow) ? proposals : [], gateStep: gStep,
                         previousSiblingState: depth == 2 ? sibState : nil)
                     previous = selected.ids
                     probability = selected.probability
-                    nextRowCount = selected.rowCount
+                    rowCount = selected.rowCount
+                    if !prepareExtended || step <= 1 { nextRowCount = rowCount }
                     sibState = selected.siblingState
                     if depth == 2 && step == 1, let st = sibState {
                         nextSiblingFlag = st[0 ..< 1]
                     }
-                    if isFinalAppend { return previous }
+                    if finishNarrow {
+                        narrowIDs = previous
+                        if let flag = nextSiblingFlag {
+                            let linear = (flag .== 0) .&& (selected.rowCount .== 3)
+                            narrowProbability = which(linear, selected.probability, MLXArray(Float(0)))
+                        }
+                        previous = previous[0..., 1 ..< 2].reshaped(1)
+                    }
+                    if isFinalAppend {
+                        if let narrowIDs, let narrowProbability {
+                            extended = State.ExtendedDraft(
+                                ids: previous, rowCount: selected.rowCount, probability: narrowProbability)
+                            return narrowIDs
+                        }
+                        return narrowIDs ?? previous
+                    }
                 } else {
                     previous = model.draftTokens(
                         plan: plan, step: step, latent: next.latent, head: head,
-                        appendPrev: isFinalAppend ? proposals : [])
+                        appendPrev: (isFinalAppend || finishNarrow) ? proposals : [])
                     if isFinalAppend { return previous }
                 }
                 proposals.append(previous)
@@ -1474,7 +1512,7 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
                 let anchor = fused.blockInit?.residual ?? target.dsparkNormedEmbedding(fused.seedToken).reshaped(1, c.hiddenSize)
                 let contexts = [(kBufs[0], vBufs[0], 0, s0 + 1), (kBufs[1], vBufs[1], 0, s1 + 1), (kBufs[2], vBufs[2], 0, s2 + 1)]
                 let rows = model.blockHiddenContiguous(
-                    anchor: anchor, position: start + 1, contexts: contexts, activeDepth: depth,
+                    anchor: anchor, position: start + 1, contexts: contexts, activeDepth: computeDepth,
                     devicePositions: fused.position, contextMetas: fused.metas,
                     preInit: fused.blockInit)
                 let ids = finishDraft(rows: rows, markovFeat: fused.markovFeat, seed: fused.seedToken)
@@ -1482,7 +1520,9 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
                     verifyDepth: k, blockDepth: depth, startWritten: start, ids: ids,
                     rowCount: nextRowCount, siblingFlag: nextSiblingFlag, sibAware: curSib != nil,
                     projectedKV: nil, nextContiguousKeys: kBufs, nextContiguousValues: vBufs)
+                s.speculation?.extended = extended
                 var roots: [MLXArray] = [ids]
+                if let extended { roots.append(extended.probability) }
                 roots.append(contentsOf: fused.metas)
                 if let nextRowCount { roots.append(nextRowCount) }
                 if let nextSiblingFlag { roots.append(nextSiblingFlag) }
@@ -1681,6 +1721,21 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
     }
 }
 
+
+extension Inkling2DSparkDrafter: CBv2MTPPreparedExtensionProvider {
+    static let preparedExtensionEnabled = environmentSwitchDefaultOn("DARKBLOOM_INKLING2_PREPARED_EXTENSION")
+
+    public func prefersExtendedDraft(for requestState: any CBv2MTPRequestState, recordRead: () -> Void) -> Bool {
+        guard Self.preparedExtensionEnabled, hasConfirmedSpeculation(requestState: requestState, depth: 2),
+            let s = requestState as? State, let extended = s.speculation?.extended
+        else { return false }
+        if let approved = extended.approved { return approved }
+        recordRead()
+        let approved = extended.probability.item(Float.self) >= 0.8
+        s.speculation?.extended?.approved = approved
+        return approved
+    }
+}
 
 extension Inkling2DSparkDrafter: CBv2MTPVerificationRowLimitProvider {
     public func verificationRowLimit(for requestState: any CBv2MTPRequestState) -> MLXArray? {
