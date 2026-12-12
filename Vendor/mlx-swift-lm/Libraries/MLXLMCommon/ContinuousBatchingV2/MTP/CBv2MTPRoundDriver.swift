@@ -941,33 +941,45 @@ final class CBv2MTPRoundDriver {
             && usesRequestStatefulDrafter && config.fixedDraftTokens == nil
     }
 
-    /// Opt-in zero-sync fast-adapting cost-curve depth selector. Operates when
-    /// `usesMarginalPolicy` is off (so the certified verify head stays enabled
-    /// and zero `cbv2TopTwoRows` host syncs occur) and `maxDraftTokens >= 2`.
-    // Single-row DSpark with a declared maximum of three drafts. A zero
-    // threshold holds learned proposals at two. Long exact history lookups
-    // remain eligible for their separate extension. Negative disables
-    // this policy, restoring the declared depth or the existing adaptive mode.
+    // Single-request DSpark. Zero holds learned proposals at two and a negative
+    // threshold restores the declared depth or the existing adaptive selector.
+    // Exact history lookup can independently extend a short round to three.
     private static let burstThreshold: Int = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_BURST_STREAK"]
         return raw.flatMap(Int.init) ?? 3
     }()
 
+    // A threshold at or below the first one disables the fourth proposal.
+    // Defaults require three full rounds to enter depth three, then two more for four.
+    private static let fourthBurstThreshold: Int = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_BURST_STREAK4"]
+        return raw.flatMap(Int.init) ?? 5
+    }()
+
     var usesBurstDepth: Bool {
         Self.burstThreshold >= 0 && CBv2MTPFastAdaptiveConfig.envAdaptiveDepth == nil
-            && config.fixedDraftTokens == 3 && config.maxDraftTokens == 3
+            && (3 ... 4).contains(config.maxDraftTokens) && config.fixedDraftTokens == config.maxDraftTokens
             && config.maxSpeculativeBatch == 1 && config.acceptance == .exact
             && config.verificationMode == .rectangularExact
             && usesRequestStatefulDrafter && drafter is any CBv2MTPExternalDraftBypassing
             && EngineLoopV2.mtpLookupExtendK <= 3
     }
 
-    private static func burstDepth(_ run: Int) -> Int {
-        burstThreshold > 0 && run >= burstThreshold ? 3 : 2
+    private func burstDepth(_ run: Int) -> Int {
+        guard Self.burstThreshold > 0, run >= Self.burstThreshold else { return 2 }
+        if config.maxDraftTokens == 4, Self.fourthBurstThreshold > Self.burstThreshold,
+            run >= Self.fourthBurstThreshold
+        {
+            return 4
+        }
+        return 3
     }
 
-    func nextBurstDepth(for id: CBv2RequestID) -> Int {
-        Self.burstDepth(fastAdaptiveStates[id]?.burstRun ?? 0)
+    // Prepare for a possible full result while acceptance is in flight. Only
+    // the finalized streak can authorize verifying the extra proposal.
+    func nextBurstDepth(for id: CBv2RequestID, draftedDepth: Int) -> Int {
+        guard draftedDepth >= 2 else { return 2 }
+        return burstDepth((fastAdaptiveStates[id]?.burstRun ?? 0) + 1)
     }
 
     var usesFastAdaptiveDepth: Bool {
@@ -986,7 +998,7 @@ final class CBv2MTPRoundDriver {
             return min(max(offeredDepth, 0), config.maxDraftTokens)
         }
         if usesBurstDepth {
-            let cap = fastAdaptiveStates[id]?.burstPlan ?? 2
+            let cap = burstDepth(fastAdaptiveStates[id]?.burstRun ?? 0)
             return max(0, min(cap, offeredDepth, verificationLimit, remainingTokens - 1))
         }
         let state = fastAdaptiveStates[id] ?? CBv2MTPFastAdaptiveRequestState()
@@ -1031,7 +1043,6 @@ final class CBv2MTPRoundDriver {
             // The next draft is already in flight. On a miss consume only
             // its first two proposals. Never add a row the draft did not make.
             let full = !endedByTruncation && draftedDepth >= 2 && acceptedDepth == draftedDepth
-            state.burstPlan = full ? Self.burstDepth(state.burstRun) : 2
             state.burstRun = full ? state.burstRun + 1 : 0
             fastAdaptiveStates[id] = state
             return
