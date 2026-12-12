@@ -1988,15 +1988,27 @@ constexpr ushort xorMask = hwLayout ? ushort(16) : ushort(1);
 const int g = int(threadgroup_position_in_grid.y);
 const int lr = min(ROWS, max(1, liveRows[0]));
 const device GWT* w = isG ? (g == 0 ? g0 : g == 1 ? g1 : g2) : (g == 0 ? f0 : g == 1 ? f1 : f2);
-for (int idx = local; idx < lr * RANK; idx += TA)
-    dv[idx] = float(d[size_t(idx / RANK) * NDT + g * RANK + (idx % RANK)]);
-threadgroup_barrier(mem_flags::mem_threadgroup);
+// Barriärefresser (direct BF16 input for flat gate tails).
+constexpr bool ink2DirectD = metal::is_same_v<decltype(d[0]), decltype(f0[0])>
+    && metal::is_same_v<GWT, bfloat16_t> && metal::is_same_v<MT, float>
+    && H == 2304 && RANK == 64 && ROWSPLIT && (ROWS == 3 || ROWS == 4)
+    && ((NDT == 192 && MSG0 == 0 && TA == 256) || (NDT == 64 && MSG0 == 3 && TA == 128));
+if constexpr (!ink2DirectD) {
+    for (int idx = local; idx < lr * RANK; idx += TA)
+        dv[idx] = float(d[size_t(idx / RANK) * NDT + g * RANK + (idx % RANK)]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
 if (e >= H) return;
 float acc[ROWS];
 #pragma unroll
 for (int r = 0; r < ROWS; r++) acc[r] = 0.0f;
 if constexpr (RANK % 8 == 0 && sizeof(GWT) == 2) {
+    const device bfloat4* d4 = (const device bfloat4*)(d + g * RANK);
     const threadgroup float4* dv4 = (const threadgroup float4*)dv;
+    auto readD = [&](int idx) __attribute__((always_inline)) {
+        if constexpr (!ink2DirectD) return dv4[idx];
+        else return float4(d4[(idx / (RANK / 4)) * (NDT / 4) + idx % (RANK / 4)]);
+    };
     const device uint4* wp = (const device uint4*)(w + size_t(e) * RANK);
     if (lr == ROWS) {
         if constexpr (ROWS >= 5) {
@@ -2007,7 +2019,7 @@ if constexpr (RANK % 8 == 0 && sizeof(GWT) == 2) {
                 const float2 p2 = ink2_unpack_pair16<GWT>(wu.z), p3 = ink2_unpack_pair16<GWT>(wu.w);
                 #pragma unroll
                 for (int r = 0; r < ROWS; r++) {
-                    const float4 d0 = dv4[r * (RANK / 4) + c * 2 + 0], d1 = dv4[r * (RANK / 4) + c * 2 + 1];
+                    const float4 d0 = readD(r * (RANK / 4) + c * 2 + 0), d1 = readD(r * (RANK / 4) + c * 2 + 1);
                     float a = acc[r];
                     a = fma(d0.x, p0.x, a); a = fma(d0.y, p0.y, a);
                     a = fma(d0.z, p1.x, a); a = fma(d0.w, p1.y, a);
@@ -2026,7 +2038,7 @@ if constexpr (RANK % 8 == 0 && sizeof(GWT) == 2) {
                 const float2 p2 = ink2_unpack_pair16<GWT>(wu.z), p3 = ink2_unpack_pair16<GWT>(wu.w);
                 #pragma unroll
                 for (int r = 0; r < ROWS; r++) {
-                    const float4 d0 = dv4[r * (RANK / 4) + c * 2 + 0], d1 = dv4[r * (RANK / 4) + c * 2 + 1];
+                    const float4 d0 = readD(r * (RANK / 4) + c * 2 + 0), d1 = readD(r * (RANK / 4) + c * 2 + 1);
                     float a = acc[r];
                     a = fma(d0.x, p0.x, a); a = fma(d0.y, p0.y, a);
                     a = fma(d0.z, p1.x, a); a = fma(d0.w, p1.y, a);
@@ -2043,7 +2055,7 @@ if constexpr (RANK % 8 == 0 && sizeof(GWT) == 2) {
             const uint4 wu = wp[c];
             const float2 p0 = ink2_unpack_pair16<GWT>(wu.x), p1 = ink2_unpack_pair16<GWT>(wu.y);
             const float2 p2 = ink2_unpack_pair16<GWT>(wu.z), p3 = ink2_unpack_pair16<GWT>(wu.w);
-            const float4 d0 = dv4[c * 2 + 0], d1 = dv4[c * 2 + 1];
+            const float4 d0 = readD(c * 2 + 0), d1 = readD(c * 2 + 1);
             a0 = fma(d0.x, p0.x, a0); a0 = fma(d0.y, p0.y, a0);
             a0 = fma(d0.z, p1.x, a0); a0 = fma(d0.w, p1.y, a0);
             a0 = fma(d1.x, p2.x, a0); a0 = fma(d1.y, p2.y, a0);
@@ -2057,12 +2069,12 @@ if constexpr (RANK % 8 == 0 && sizeof(GWT) == 2) {
             const uint4 wu = wp[c];
             const float2 p0 = ink2_unpack_pair16<GWT>(wu.x), p1 = ink2_unpack_pair16<GWT>(wu.y);
             const float2 p2 = ink2_unpack_pair16<GWT>(wu.z), p3 = ink2_unpack_pair16<GWT>(wu.w);
-            const float4 d00 = dv4[c * 2 + 0], d01 = dv4[c * 2 + 1];
+            const float4 d00 = readD(c * 2 + 0), d01 = readD(c * 2 + 1);
             a0 = fma(d00.x, p0.x, a0); a0 = fma(d00.y, p0.y, a0);
             a0 = fma(d00.z, p1.x, a0); a0 = fma(d00.w, p1.y, a0);
             a0 = fma(d01.x, p2.x, a0); a0 = fma(d01.y, p2.y, a0);
             a0 = fma(d01.z, p3.x, a0); a0 = fma(d01.w, p3.y, a0);
-            const float4 d10 = dv4[(RANK / 4) + c * 2 + 0], d11 = dv4[(RANK / 4) + c * 2 + 1];
+            const float4 d10 = readD((RANK / 4) + c * 2 + 0), d11 = readD((RANK / 4) + c * 2 + 1);
             a1 = fma(d10.x, p0.x, a1); a1 = fma(d10.y, p0.y, a1);
             a1 = fma(d10.z, p1.x, a1); a1 = fma(d10.w, p1.y, a1);
             a1 = fma(d11.x, p2.x, a1); a1 = fma(d11.y, p2.y, a1);
@@ -2078,7 +2090,7 @@ if constexpr (RANK % 8 == 0 && sizeof(GWT) == 2) {
             #pragma unroll
             for (int r = 0; r < ROWS; r++) {
                 if (r < lr) {
-                    const float4 d0 = dv4[r * (RANK / 4) + c * 2 + 0], d1 = dv4[r * (RANK / 4) + c * 2 + 1];
+                    const float4 d0 = readD(r * (RANK / 4) + c * 2 + 0), d1 = readD(r * (RANK / 4) + c * 2 + 1);
                     float a = acc[r];
                     a = fma(d0.x, p0.x, a); a = fma(d0.y, p0.y, a);
                     a = fma(d0.z, p1.x, a); a = fma(d0.w, p1.y, a);
@@ -2330,11 +2342,28 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
             mvv[j] = float(m[(size_t(r) * 4 + MSG0 + g) * H + e]);
         }
     }
+    if constexpr (ink2DirectD) {
+    #pragma unroll
+    for (int j = 0; j < NJ; j++) {
+        if (2*j >= lr) break;
+        const float ev = metal::precise::tanh(acc[2*j]);
+        float od = 0.0f;
+        if (2*j + 1 < lr) od = metal::precise::tanh(acc[min(2*j+1, ROWS-1)]);
+        const float partner = simd_shuffle_xor(isG ? ev : od, xorMask);
+        const int r = 2*j + isG;
+        if (r < lr) {
+            const float fv = isG ? partner : ev;
+            const float gv = isG ? od : partner;
+            const size_t base = (size_t(g) * ROWS + r) * H;
+            vals[base + e] = (1.0f - fv) * hgv[j] + gv * mvv[j];
+        }
+    }
+    } else {
     float tf[ROWS], tgn[ROWS];
 """)
         s = replacingOnce(
-            s, "vals[base + e] = (1.0f - fv) * hg[base + e] + gv * float(m[(size_t(r) * 4 + MSG0 + g) * H + e]);",
-            "vals[base + e] = (1.0f - fv) * hgv[j] + gv * mvv[j];")
+            s, "vals[base + e] = (1.0f - fv) * hg[base + e] + gv * float(m[(size_t(r) * 4 + MSG0 + g) * H + e]);\n        }\n    }",
+            "vals[base + e] = (1.0f - fv) * hgv[j] + gv * mvv[j];\n        }\n    }\n    }")
         return s
     }
 
