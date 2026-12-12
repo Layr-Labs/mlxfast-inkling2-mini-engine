@@ -132,7 +132,7 @@ extension EngineLoopV2 {
             // Co-submit only immutable work. Scope the handle to this verify,
             // including on submission failure, cancellation and fallback.
             var earlyContext: MLXArray?
-            if let verify = graph.verify, verify.k == 2, !verify.skippedDrafter,
+            if let verify = graph.verify, (verify.k == 2 || verify.k == 3), !verify.skippedDrafter,
                 Self.mtpPostVerifySpeculationEnabled, nativeShutdownState == nil,
                 verify.rows.count == 1, !verify.hasAcceptMask,
                 verify.shortlistIDs == nil, verify.constraintLogits == nil,
