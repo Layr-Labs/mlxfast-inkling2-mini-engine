@@ -2850,7 +2850,7 @@ enum Inkling2PagedAttentionMetal {
     /// Fused `attentionPrep` + `fused8Body` (`PSUB == 8`, `KS == 4`, `L <= 4`, `D % 32 == 0`, `DREL <= 16`).
     /// Eliminates `attentionPrepKernel` dispatch and all intermediate Q/K/V/rel/sink DRAM round-trips;
     /// stages prepared Q/rel/sinks/new-KV in TG SRAM (`< 15 KB`, `63-68 GPRs`, `0 B` spill on `g17s`),
-    /// writes new K/V directly to pages and updated conv states to `cn` on `z == 0`. 0-ULP exact.
+    /// writes new K/V directly to pages and updated conv states to `cn`. 0-ULP exact.
     static let fused8PrepBody = #"""
             constexpr int NF = D / 8;
             constexpr int C_PER_SG = NF / 4;
@@ -2947,17 +2947,20 @@ enum Inkling2PagedAttentionMetal {
             // Fused attentionPrep preamble (lexically scoped so all prep GPRs die before Phase 1).
             {
                 const int p_est = ink2::lowest_key(qstart, base, window) / PTOK + z;
-                const bool need_kv = (z == 0) || ((p_est + 1) * PTOK > qstart && p_est * PTOK <= qstart + i1);
+                const bool need_kv = (!PARTITION_OWNS_KV && z == 0)
+                    || ((p_est + 1) * PTOK > qstart && p_est * PTOK <= qstart + i1);
                 if (need_kv) {
                     const bool isKey = sg < 4u;
                     const int t = (int)(sg & 3u);
-                    if (t <= i1) {
+                    // The boundary page reads physical rows, including a masked sibling.
+                    if (t <= i1 && (!PARTITION_OWNS_KV || (qstart + t) / PTOK == p_est)) {
                         const int r = b * L + t;
                         const bool r_live = r < live_cap;
                         const int c0 = kvh * D;
                         threadgroup T* kv_tg = (isKey ? tg_kn : tg_vn) + t * D;
+                        const bool writes_row = t >= i0 && (PARTITION_OWNS_KV || z == 0);
                         device T* pg_dst = nullptr;
-                        if (HAS_WRITE && z == 0 && t >= i0) {
+                        if (HAS_WRITE && writes_row) {
                             const int pos = qstart + t;
                             const int page = table[(pos / S) % tlen];
                             pg_dst = const_cast<device T*>(isKey ? pages.key_page(page) : pages.value_page(page))
@@ -2975,7 +2978,7 @@ enum Inkling2PagedAttentionMetal {
                             const int doff = isKey ? KDO : VDO;
                             const device float* cw = isKey ? kw : vw;
                             const float denom = metal::precise::sqrt(float(FULL ? 9 : 5));
-                            const bool doCap = (z == 0 && t >= i0) && (CAP || t == L - 1);
+                            const bool doCap = writes_row && (CAP || t == L - 1);
                             const size_t cnOff = size_t(CAP ? r : b) * 3 * (2 * C) + (isKey ? 0 : C) + c0;
                             const device T* pr = prod + size_t(r) * NTOT;
                             const device T* pNow = pr + off + c0;

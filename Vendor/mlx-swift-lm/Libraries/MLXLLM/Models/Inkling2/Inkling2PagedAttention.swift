@@ -912,7 +912,7 @@ public enum Inkling2PagedAttention {
     }
 
     /// Fused `attentionPrep` + `fused8Body`: computes Q/K/V/rel/sinks in TG SRAM, writes new K/V
-    /// directly to KV pages and updated conv state `cn` on `z == 0`, and executes 0-ULP `fused8Body`.
+    /// directly to KV pages and updated conv state `cn`, and executes 0-ULP `fused8Body`.
     /// Returns `nil` when any fused8 constraint is unmet so the caller falls back cleanly.
     public static func attendFusedPrep(
         prep: FusedPrepInputs,
@@ -966,12 +966,26 @@ public enum Inkling2PagedAttention {
         let rowLimited = liveRows != nil && b == 1 && l > 1
         let doPrepack = prep.prepackOProj && prep.gateOffset != nil && dtype == .bfloat16
             && b * l <= 4 && (!Inkling2RowSkip.enabled || rowLimited || b * l == 1)
+        let partitionOwnsKV: Bool
+        if b == 1, l == 3, write, prep.capture, dtype == .bfloat16,
+            headDim == 128, gqa == 3, kvHeads == 8
+        {
+            let row = plan.rows[0]
+            let earliest = plan.window.map { max(row.base, row.queryStart - $0 + 1) } ?? row.base
+            let lastWritePage = (row.queryStart + l - 1) / pageSize
+            // A boundary page can load keys below the window before masking them.
+            // Keep the original writer when any reserved write could alias those loads.
+            partitionOwnsKV = lastWritePage - earliest / pageSize < row.tableLength
+        } else {
+            partitionOwnsKV = false
+        }
         let prepVar = PrepVariant(
             kvHeads: kvHeads, ntot: prep.ntot, ro: prep.ro, so: prep.so, ko: prep.ko, vo: prep.vo,
             kdo: prep.isFull ? prep.kdo : 0, vdo: prep.isFull ? prep.vdo : 0,
             isFull: prep.isFull, referenceRounding: prep.referenceRounding, capture: prep.capture,
             qScaleDType: prep.queryScale.dtype, rScaleDType: prep.relativeScale.dtype,
-            gateOffset: prep.gateOffset ?? -1, prepackOProj: doPrepack)
+            gateOffset: prep.gateOffset ?? -1, prepackOProj: doPrepack,
+            partitionOwnsKV: partitionOwnsKV)
         let variant = Variant(
             dtype: dtype, headDim: headDim, gqa: gqa, qpt: qpt, storageBindings: storageBindings,
             tokenMajor: true, extent: proj.dim(1), relativeWidth: proj.dim(0),
@@ -1190,6 +1204,7 @@ public enum Inkling2PagedAttention {
         var gateOffset: Int = -1
         /// Direct W3 pair-layout output store (`PPACK`) for zero-shuffle `oProj`.
         var prepackOProj: Bool = false
+        var partitionOwnsKV: Bool = false
     }
 
     /// Everything a kernel's source and template depend on.
@@ -1257,6 +1272,7 @@ public enum Inkling2PagedAttention {
                     ("KDO", p.kdo), ("VDO", p.vdo), ("FULL", p.isFull), ("RR", p.referenceRounding),
                     ("CAP", p.capture), ("OGATE", p.gateOffset >= 0), ("OGO", max(0, p.gateOffset)),
                     ("PPACK", p.prepackOProj), ("U4_OPT", u4Opt),
+                    ("PARTITION_OWNS_KV", p.partitionOwnsKV),
                 ]
             }
             var template: [(String, any KernelTemplateArg)] = [
@@ -1288,6 +1304,7 @@ public enum Inkling2PagedAttention {
                     + "_\(dtypeName(p.qScaleDType))_\(dtypeName(p.rScaleDType))"
                     + (p.gateOffset >= 0 ? "_og\(p.gateOffset)" : "")
                     + (p.prepackOProj ? "_pp" : "")
+                    + (p.partitionOwnsKV ? "_kvpart" : "")
                     + (u4Opt != 0 ? "_u\(u4Opt)" : "")
             case .split, .splitItemsFirst, .splitItems, .fused, .sequential, .prefill:
                 return "inkling2_paged_\(pass)_\(dtypeName(dtype))_d\(headDim)_g\(gqa)_q\(qpt)_"
