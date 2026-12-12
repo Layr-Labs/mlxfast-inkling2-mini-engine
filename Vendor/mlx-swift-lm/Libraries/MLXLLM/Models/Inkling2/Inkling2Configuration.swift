@@ -1,3 +1,4 @@
+// Inkling 2 Mini model configuration (decoded from the model config.json).
 // Inkling 2 (`inkling2_loop`) configuration. Reference: transformers PR 51050
 // `configuration_inkling2_loop.py` (Apache-2.0).
 import Foundation
