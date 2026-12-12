@@ -1273,7 +1273,7 @@ extension Inkling2Kernels {
     }
 
     /// Packs the four activation pairs consumed by one matrix lane as contiguous words.
-    /// Only the last live row fills the clamped columns, including the fourth padding row.
+    /// The last live row fills missing columns. With four live rows every slot has its own writer.
     private static let projectionPairHeader = """
         template<typename T>
         inline void ink2_store_projection_pair(device T* pairs, size_t plane, int k, int row,
@@ -1281,7 +1281,7 @@ extension Inkling2Kernels {
             const uint position = (uint(e) & ~7u) + ((uint(e) & 1u) << 2) + ((uint(e) >> 1) & 3u);
             device T* base = pairs + plane * 4u * uint(k) + 2u * position;
             base[(uint(row) >> 1) * 2u * uint(k) + (uint(row) & 1u)] = value;
-            if (row + 1 == live) {
+            if (row + 1 == live && live < 4) {
                 if (row == 0) base[1] = value;
                 if (row < 2) base[2u * uint(k)] = value;
                 base[2u * uint(k) + 1u] = value;
@@ -3786,7 +3786,7 @@ extension Inkling2Kernels {
         let normType = norms[0].dtype, partialType = partial?.dtype ?? .float32, messageType = messages?.dtype ?? .float32
         let gateInputType: DType = referenceRounding ? dtype : .float32
         let ks = convKernel ?? convolved?.weight.dim(-1) ?? 0
-        let pairs = onProjectionPairs != nil && convolved == nil && !gates && rows == 3 && dtype == .bfloat16 && hidden % 32 == 0
+        let pairs = onProjectionPairs != nil && convolved == nil && !gates && (3 ... 4).contains(rows) && dtype == .bfloat16 && hidden % 32 == 0
         let mixHoist = (skHoist & 32) != 0 && convolved == nil && !gates
         let mixHoistV2 = mixHoist && (skHoist & 64) != 0
         let kernel = mixHoistV2 ? (pairs ? pairedProjectionMixHoistV2Kernel : givenNormsMixHoistV2Kernel)
@@ -3902,7 +3902,7 @@ extension Inkling2Kernels {
         onVals?(vals)
         let ln = nn - 1
         var skey = LaunchKey(kernel: 62, dtype: dtype, weightType: norms[0].dtype, a: hidden, b: rows); skey.c = nn
-        let pairs = onProjectionPairs != nil && rows == 3 && dtype == .bfloat16 && hidden % 32 == 0
+        let pairs = onProjectionPairs != nil && (3 ... 4).contains(rows) && dtype == .bfloat16 && hidden % 32 == 0
         let scaleHoist = (skHoist & 16) != 0
         skey.d = (pairs ? 1 : 0) + (scaleHoist ? 2 : 0)
         let scaled = lc.launch(skey) {
@@ -4381,7 +4381,7 @@ extension Inkling2Kernels {
 
         var projectionPairs: MLXArray?
         let keepPairs: ((MLXArray) -> Void)?
-        if b == 1 && rows == 3 && h % 32 == 0 && dtype == .bfloat16
+        if b == 1 && (3 ... 4).contains(rows) && h % 32 == 0 && dtype == .bfloat16
             && Inkling2BytesProjection.projectionPairsEnabled {
             keepPairs = { projectionPairs = $0 }
         } else {
@@ -4436,7 +4436,7 @@ extension Inkling2Kernels {
         let pairedPlan = distinct ? prep.pairedDistinct : prep.pairedShared
         let products: MLXArray
         if let transformed { products = transformed }
-        else if let projectionPairs, let paired = pairedPlan?.product(projectionPairs, touch: qkvTouch) {
+        else if let projectionPairs, let paired = pairedPlan?.product(projectionPairs, rows: rows, touch: qkvTouch) {
             products = paired
         } else {
             let viaScale = tailInputs.map { gateTailScale($0.partial, norms: $0.norms, eps: eps, dtype: dtype, rows: rows, hidden: h, epsParams: prep.epsParams, launchCache: lc) } ?? normed

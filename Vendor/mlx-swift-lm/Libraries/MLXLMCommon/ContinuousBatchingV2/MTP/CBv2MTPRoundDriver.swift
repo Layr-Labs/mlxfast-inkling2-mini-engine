@@ -966,8 +966,12 @@ final class CBv2MTPRoundDriver {
         burstThreshold > 0 && run >= burstThreshold ? 3 : 2
     }
 
-    func nextBurstDepth(for id: CBv2RequestID) -> Int {
-        Self.burstDepth(fastAdaptiveStates[id]?.burstRun ?? 0)
+    // This draft starts before acceptance is known. Prepare its third proposal
+    // when a full result could reach the threshold. Only the finalized streak
+    // below authorizes verifying it. A miss consumes the existing two-token prefix.
+    func nextBurstDepth(for id: CBv2RequestID, draftedDepth: Int) -> Int {
+        guard draftedDepth >= 2 else { return 2 }
+        return Self.burstDepth((fastAdaptiveStates[id]?.burstRun ?? 0) + 1)
     }
 
     var usesFastAdaptiveDepth: Bool {
@@ -986,7 +990,7 @@ final class CBv2MTPRoundDriver {
             return min(max(offeredDepth, 0), config.maxDraftTokens)
         }
         if usesBurstDepth {
-            let cap = fastAdaptiveStates[id]?.burstPlan ?? 2
+            let cap = Self.burstDepth(fastAdaptiveStates[id]?.burstRun ?? 0)
             return max(0, min(cap, offeredDepth, verificationLimit, remainingTokens - 1))
         }
         let state = fastAdaptiveStates[id] ?? CBv2MTPFastAdaptiveRequestState()
@@ -1031,7 +1035,6 @@ final class CBv2MTPRoundDriver {
             // The next draft is already in flight. On a miss consume only
             // its first two proposals. Never add a row the draft did not make.
             let full = !endedByTruncation && draftedDepth >= 2 && acceptedDepth == draftedDepth
-            state.burstPlan = full ? Self.burstDepth(state.burstRun) : 2
             state.burstRun = full ? state.burstRun + 1 : 0
             fastAdaptiveStates[id] = state
             return
