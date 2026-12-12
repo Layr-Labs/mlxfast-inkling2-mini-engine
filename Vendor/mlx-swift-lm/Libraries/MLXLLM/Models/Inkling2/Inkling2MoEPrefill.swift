@@ -2597,12 +2597,13 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         let bitrev: Bool
         let gateUpTraversal: GateUpTraversal?
         let downTraversal: GateUpTraversal?
+        let wideGather: Bool
 
         init(
             format: Inkling2ExpertFormat, experts: Int, outputs: Int, inputs: Int,
             isW13: Bool, chunks: MLXArray, allFit: Bool,
             rankLut: MLXArray? = nil, directRank: Bool = false, bitrev: Bool = false,
-            gateUpTraversal: GateUpTraversal? = nil, downTraversal: GateUpTraversal? = nil
+            gateUpTraversal: GateUpTraversal? = nil, downTraversal: GateUpTraversal? = nil, wideGather: Bool = false
         ) {
             self.format = format
             self.experts = experts
@@ -2616,6 +2617,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
             self.bitrev = bitrev
             self.gateUpTraversal = gateUpTraversal
             self.downTraversal = downTraversal
+            self.wideGather = wideGather
         }
     }
 
@@ -2752,6 +2754,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
     /// different dispatch order. An alternative is kept only if it is bit-identical (`uint16`) to the
     /// baseline on two synthetic 24x/40x-occupancy plans and >= 4% faster (median of 8 ABBA pairs).
     /// `DARKBLOOM_INKLING2_PF_UP_TRAVERSAL_TUNE=0` (or legacy `INK2_PREFILL_TUNE_GRID=0`) disables.
+    private static let tuneWideGather = ProcessInfo.processInfo.environment["INKLING2_PREFILL_WIDE_GATHER"] != "0"
     private static let tuneGateUpGrid = ProcessInfo.processInfo.environment["INK2_PREFILL_TUNE_GRID"] != "0"
         && ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PF_UP_TRAVERSAL_TUNE"] != "0"
         && ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MOE_UP_GRIDXY"] == nil
@@ -2816,10 +2819,18 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                             baseline: baseline, other: other)
                     }
                 } ?? baseline
+                let wide = tuneWideGather && pack.bitrev && samples.allSatisfy { sample in
+                    prefersProjectionChange(expectedShape: [sample.pairs, bank.outputs / 2]) { alternate in
+                        runRegNaxOne(sample.x, tiles: sample.tiles, order: sample.order, bank: bank, pack: pack,
+                            topK: mlp.router.topK, pairs: sample.pairs, maxTiles: sample.maximumTiles,
+                            up: true, table: true, gatherBK: alternate ? 32 : 16, useACT: true,
+                            traversalOverride: selected, caps: caps)
+                    }
+                }
                 let tuned = RegNaxBank(format: pack.format, experts: pack.experts,
                     outputs: pack.outputs, inputs: pack.inputs, isW13: true, chunks: pack.chunks,
                     allFit: pack.allFit, rankLut: pack.rankLut, directRank: pack.directRank,
-                    bitrev: pack.bitrev, gateUpTraversal: selected)
+                    bitrev: pack.bitrev, gateUpTraversal: selected, wideGather: wide)
                 regNaxLock.withLock {
                     let id = ObjectIdentifier(q.weight)
                     if let entry = regNaxBanks[id], entry.0 === q.weight, entry.1 === pack {
@@ -2833,28 +2844,32 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
     private static func prefersAlternateGrid(
         sample: GridSample, bank: Bank, pack: RegNaxBank, caps: MLXArray, baseline: GateUpTraversal, other: GateUpTraversal
     ) -> Bool {
-        func project(_ traversal: GateUpTraversal) -> MLXArray {
-            runRegNaxOne(sample.x, tiles: sample.tiles, order: sample.order, bank: bank, pack: pack,
+        prefersProjectionChange(expectedShape: [sample.pairs, bank.outputs / 2]) { alternate in
+            let traversal = alternate ? other : baseline
+            return runRegNaxOne(sample.x, tiles: sample.tiles, order: sample.order, bank: bank, pack: pack,
                 topK: 8, pairs: sample.pairs, maxTiles: sample.maximumTiles, up: true, table: true,
                 gatherBK: 16, useACT: true, traversalOverride: traversal, caps: caps)
         }
-        let original = project(baseline), trial = project(other)
+    }
+
+    private static func prefersProjectionChange(expectedShape: [Int], project: (Bool) -> MLXArray) -> Bool {
+        let original = project(false), trial = project(true)
         eval(original, trial)
-        guard original.shape == [sample.pairs, bank.outputs / 2], trial.shape == original.shape,
+        guard original.shape == expectedShape, trial.shape == original.shape,
             all(isFinite(original)).item(Bool.self),
             all(original.view(dtype: .uint16) .== trial.view(dtype: .uint16)).item(Bool.self)
         else { return false }
-        func elapsed(_ traversal: GateUpTraversal) -> Double {
+        func elapsed(_ alternate: Bool) -> Double {
             let start = DispatchTime.now().uptimeNanoseconds
-            eval(project(traversal))
+            eval(project(alternate))
             return Double(DispatchTime.now().uptimeNanoseconds - start)
         }
         var ratios = [Double]()
         for i in 0 ..< 8 {
-            let first = i.isMultiple(of: 2) ? baseline : other
-            let a = elapsed(first), b = elapsed(first == baseline ? other : baseline)
+            let alternateFirst = !i.isMultiple(of: 2)
+            let a = elapsed(alternateFirst), b = elapsed(!alternateFirst)
             guard a > 0, b > 0 else { return false }
-            ratios.append(first == baseline ? b / a : a / b)
+            ratios.append(alternateFirst ? a / b : b / a)
         }
         ratios.sort()
         return ratios[5] < 1 && (ratios[3] + ratios[4]) * 0.5 <= 0.96
@@ -3003,10 +3018,21 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                 else { continue }
                 let sel = (q.format == .nvfp4) ? nvSel : ((q.format == .mxfp8) ? mxSel : nil)
                 guard let sel else { continue }
+                let dnSpec = downBKSpec(for: bank)
+                let canCompareDepth = tuneWideGather && pack.bitrev && dnSpec.bk == 16 && dnSpec.useACT
+                let wide = pack.downTraversal == nil ? (canCompareDepth && samples.allSatisfy { sample in
+                    let caps = constants.caps(layer.mlp.gateSoftcap, layer.mlp.upSoftcap)
+                    return prefersProjectionChange(expectedShape: [sample.pairs, bank.outputs]) { alternate in
+                        runRegNaxOne(xDn, tiles: sample.tiles, order: sample.order, bank: bank, pack: pack,
+                            topK: layer.mlp.router.topK, pairs: sample.pairs, maxTiles: sample.maximumTiles,
+                            up: false, table: false, gatherBK: alternate ? 32 : 16, useACT: true,
+                            traversalOverride: sel, caps: caps)
+                    }
+                }) : pack.wideGather
                 let tuned = RegNaxBank(format: pack.format, experts: pack.experts,
                     outputs: pack.outputs, inputs: pack.inputs, isW13: false, chunks: pack.chunks,
                     allFit: pack.allFit, rankLut: pack.rankLut, directRank: pack.directRank,
-                    bitrev: pack.bitrev, gateUpTraversal: pack.gateUpTraversal, downTraversal: sel)
+                    bitrev: pack.bitrev, gateUpTraversal: pack.gateUpTraversal, downTraversal: sel, wideGather: wide)
                 regNaxLock.withLock {
                     let id = ObjectIdentifier(q.weight)
                     if let entry = regNaxBanks[id], entry.0 === q.weight, entry.1 === pack {
@@ -3293,13 +3319,18 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         let inlineRaw = (opt & 1) != 0
         let rankCB = !isMx && (rankCBOverride ?? (pack.rankLut != nil))
         let directRank = rankCB && (directRankOverride ?? pack.directRank)
-        let effGatherBK = (gatherBK == 16 || gatherBK == 32) ? gatherBK : 0
+        // Explicit calibration calls retain their requested K depth. Normal dispatch reuses
+        // the bank's choice only within the calibrated range of pairs per expert.
+        let useWide = traversalOverride == nil && pack.wideGather && gatherBK == 16 && useACT
+            && pairs >= 24 * bank.experts && pairs <= 40 * bank.experts
+        let requestedDepth = useWide ? 32 : gatherBK
+        let effGatherBK = (requestedDepth == 16 || requestedDepth == 32) ? requestedDepth : 0
         let effUseACT = effGatherBK > 0 && (up || useACT)
         let rawTight = max(0, min(2, up ? Inkling2PrefillOpt.moeBK16TightUp : Inkling2PrefillOpt.moeBK16Tight))
         let effTight = effGatherBK > 0
             ? ((rawTight == 2 && (effGatherBK != 16 || !effUseACT)) ? 1 : rawTight)
             : 0
-        let registerUnpack = !isMx && effGatherBK == 16 && effUseACT
+        let registerUnpack = !isMx && (effGatherBK == 16 || (effGatherBK == 32 && pack.bitrev)) && effUseACT
             && (Inkling2PrefillOpt.registerUnpackMask & (up ? 1 : 2)) != 0
         let nvUnpack12Op = !isMx && registerUnpack && Inkling2PrefillOpt.nvUnpack12Op
         let nvUnpackBitrev = !isMx && registerUnpack && pack.bitrev
