@@ -512,6 +512,31 @@ public protocol CBv2MTPPostVerifySpeculating: CBv2MTPRequestStatefulDrafter {
     func hasConfirmedSpeculation(requestState: any CBv2MTPRequestState, depth: Int) -> Bool
 }
 
+/// A read-only projection of the target features can share the verification
+/// graph. It is never adopted on its own. The device acceptance packet still
+/// orders all selection and writes to drafter state.
+public protocol CBv2MTPEarlyProjecting: CBv2MTPPostVerifySpeculating {
+    func projectVerifyFeatures(
+        _ hidden: MLXArray, depth: Int, requestState: any CBv2MTPRequestState
+    ) -> MLXArray?
+
+    func speculateNextRound(
+        targetTokens: MLXArray, targetHidden: MLXArray, draftTokens: MLXArray, depth: Int,
+        draftDepth: Int, requestState: any CBv2MTPRequestState, earlyContext: MLXArray?
+    ) -> [MLXArray]
+}
+
+extension CBv2MTPEarlyProjecting {
+    public func speculateNextRound(
+        targetTokens: MLXArray, targetHidden: MLXArray, draftTokens: MLXArray, depth: Int,
+        draftDepth: Int, requestState: any CBv2MTPRequestState
+    ) -> [MLXArray] {
+        speculateNextRound(
+            targetTokens: targetTokens, targetHidden: targetHidden, draftTokens: draftTokens,
+            depth: depth, draftDepth: draftDepth, requestState: requestState, earlyContext: nil)
+    }
+}
+
 extension CBv2MTPPostVerifySpeculating {
     public func hasConfirmedSpeculation(
         requestState: any CBv2MTPRequestState, depth: Int
