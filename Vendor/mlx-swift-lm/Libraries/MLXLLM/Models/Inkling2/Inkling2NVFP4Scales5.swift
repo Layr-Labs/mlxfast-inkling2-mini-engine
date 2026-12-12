@@ -13,6 +13,10 @@ import MLX
 
 enum Inkling2ExpertWeightTiles {
     static let downEnabled = enabled("DOWN", default: true)
+    /// Tile row height for NVFP4 `down` (`K = 1152`) weight tiles (`DARKBLOOM_INKLING2_EXPERT_WTILE_DOWN_ROWS`:
+    /// `2` default matching `Halb-Kachel` `DT=16 PT=2`; `4` restores verbatim `9192b647` 4-row tiles).
+    static let downTileRows: Int =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_EXPERT_WTILE_DOWN_ROWS"] == "4" ? 4 : 2
     static let tileUpEnabled = enabled("UP", default: true)
     /// `0-ULP` NVFP4 `BITREV_PACK` (`DARKBLOOM_INKLING2_DEC_BITREV=0|1|2`, default `1`):
     /// - `0`: off (raw NVFP4 words).
@@ -31,6 +35,7 @@ enum Inkling2ExpertWeightTiles {
         let packed: MLXArray
         let isTiled: Bool
         let isBitrev: Bool
+        let tileRows: Int
     }
 
     private static func enabled(_ projection: String, default fallback: Bool) -> Bool {
@@ -45,6 +50,7 @@ enum Inkling2ExpertWeightTiles {
         let packed: MLXArray
         let isTiled: Bool
         let isBitrev: Bool
+        let tileRows: Int
     }
 
     private static let lock = NSLock()
@@ -66,14 +72,14 @@ enum Inkling2ExpertWeightTiles {
     static func lookupEntry(_ weight: MLXArray) -> WeightEntry? {
         guard let id = identity(weight) else { return nil }
         return lock.withLock {
-            entries[id].map { WeightEntry(packed: $0.packed, isTiled: $0.isTiled, isBitrev: $0.isBitrev) }
+            entries[id].map { WeightEntry(packed: $0.packed, isTiled: $0.isTiled, isBitrev: $0.isBitrev, tileRows: $0.tileRows) }
         }
     }
 
     @discardableResult
     static func warm(_ weight: MLXArray, tiled requestedTiling: Bool = true, bitrev: Bool = false) -> MLXArray? {
         guard weight.ndim == 3 else { return nil }
-        let tileRows = weight.dim(2) == 2304 / 8 ? 8 : 4
+        let tileRows = weight.dim(2) == 2304 / 8 ? 8 : downTileRows
         let tiled = requestedTiling && weight.dim(1).isMultiple(of: tileRows)
         guard tiled || bitrev,
             Device.defaultDevice().deviceType == .gpu, weight.dtype == .uint32,
@@ -88,7 +94,7 @@ enum Inkling2ExpertWeightTiles {
             entries = entries.filter { key, entry in
                 entry.owner != nil && (entry.owner !== weight || key == id)
             }
-            if let hit = entries[id], hit.isTiled == tiled, hit.isBitrev == bitrev {
+            if let hit = entries[id], hit.isTiled == tiled, hit.isBitrev == bitrev, hit.tileRows == tileRows {
                 return hit.packed
             }
 
@@ -105,7 +111,7 @@ enum Inkling2ExpertWeightTiles {
                 outputShapes: [[1]], outputDTypes: [.uint32], initValue: 0)[0]
             guard errors.item(UInt32.self) == 0 else { return nil }
             entries[id] = Entry(
-                owner: weight, source: source, packed: packed, isTiled: tiled, isBitrev: bitrev)
+                owner: weight, source: source, packed: packed, isTiled: tiled, isBitrev: bitrev, tileRows: tileRows)
             return packed
         }
     }
