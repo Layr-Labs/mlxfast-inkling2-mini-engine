@@ -56,6 +56,8 @@ enum Inkling2PrefillOpt {
     /// - `8`: `CB5_RANK` (5-bit E4M3 rank-codebook NVFP4 scale packing, `D<=64`, `tg_sc[64]` BF16 LUT, `DIRECT_RANK` for `D<=32`).
     /// - `16`: `MX_BK64` (`BK=64` NAX loop for `regNaxMXFP8` over unchanged `584 u4` chunks).
     /// - `32`: `ACT_ALU` (bypass 512 KiB `activationFactors` L2-thrashing LUT, exact `0-ULP` ALU SwiGLU).
+    /// Two SIMD groups per adaptive NV down-projection threadgroup.
+    static let compactDownGroup = envInt("INKLING2_PREFILL_DOWN_GROUPS", default: 2) == 2
     static let moePrefillOpt: Int = envInt("DARKBLOOM_INKLING2_MOE_PREFILL_OPT", default: 20)
     /// `DARKBLOOM_INKLING2_MOE_GATHER_REG` (default `2` when `D7_4 != 0`, else `0` = baseline `runGatherX`):
     /// - `1`: zero-`tgX` register-direct indexed gather (`BK=32` NAX `aCT+wCT`) on NVFP4 & MXFP8 `UP` (skips `runGatherX`).
@@ -3285,8 +3287,10 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         let nTiles = bank.outputs / 32
         let effLmode = (cfg.lmode == 1 && nTiles % 4 != 0) ? 0 : cfg.lmode
         let effSgN = (effLmode == 1) ? 2 : ((nTiles % cfg.sgN == 0) ? cfg.sgN : 2)
-        let effThreads = 2 * effSgN * 32
-        let nGroups = (effLmode == 1) ? (nTiles / 4) : (nTiles / effSgN)
+        let twoGroups = !isMx && !up && effLmode == 1 && Inkling2PrefillOpt.compactDownGroup
+        let simdGroups = twoGroups ? 2 : 2 * effSgN
+        let effThreads = simdGroups * 32
+        let nGroups = nTiles / (effLmode == 1 ? simdGroups : effSgN)
         let allFit = allFitOverride ?? pack.allFit
         let fastDeq = (Inkling2PrefillOpt.regNaxOpt & 1) != 0
         let interleave = (effLmode == 1) && ((opt & 6) != 0)
@@ -3337,7 +3341,8 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
             + (colBand << 26)
         let tileDepth = effGatherBK > 0 ? effGatherBK : ((isMx && !mxBK64) ? 32 : 64)
         let key = Key(
-            kind: kind, format: effLmode * 32 + effSgN * 4 + (compactGrid ? (gridTiles << 8) : 0),
+            kind: kind, format: effLmode * 32 + effSgN * 4 + (compactGrid ? (gridTiles << 8) : 0)
+                + (twoGroups ? 1 << 17 : 0),
             n: bank.outputs, k: bank.inputs, experts: bank.experts, topK: topK, rows: pairs,
             tile: Tile(rows: 64, columns: 32, depth: tileDepth, rowGroups: 2, columnGroups: effSgN, padding: 0))
         let gx = gridXY ? (nGroups * effThreads) : (gridTiles * effThreads)
@@ -3361,6 +3366,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
             } else {
                 return regNaxNVFP4Kernel.prepare(
                     template: [
+                        ("TWO_GROUPS", twoGroups),
                         ("N", bank.outputs), ("K", bank.inputs), ("E", bank.experts),
                         ("TOPK", topK), ("LMODE", effLmode), ("SGN", effSgN),
                         ("UP", up), ("TABLE", table), ("ALL_FIT", allFit), ("GRIDXY", gridXY),
@@ -3508,11 +3514,13 @@ inline void hw_e4m3x8_bf(uint2 v, thread vec<bfloat, 4>& lo, thread vec<bfloat, 
 #endif
 }
 
-template <int LMODE, int SGN, int N, bool INTERLEAVE_FLAG = false>
+template <int LMODE, int SGN, int N, bool INTERLEAVE_FLAG = false, bool TWO_GROUPS = false>
 __attribute__((always_inline))
 inline bool assign_tile(uint cnt, uint flag, uint sgid, uint xblk,
                         thread uint& nt, thread uint& m_off, thread uint& m_rem) {
     constexpr uint N_TILES = uint(N >> 5);
+    constexpr uint column_groups = TWO_GROUPS ? 2u : 4u;
+    constexpr uint columns_per_half = column_groups / 2u;
     if constexpr (LMODE == 0) {
         m_off = (sgid / uint(SGN)) * 32u;
         if (m_off >= cnt) return false;
@@ -3520,15 +3528,17 @@ inline bool assign_tile(uint cnt, uint flag, uint sgid, uint xblk,
         nt = xblk * uint(SGN) + (sgid % uint(SGN));
     } else if (flag == 0u) {
         m_off = 0u; m_rem = cnt;
-        nt = xblk * 4u + sgid;
+        nt = xblk * column_groups + sgid;
     } else {
-        m_off = (sgid >> 1u) * 32u;
+        m_off = (sgid / columns_per_half) * 32u;
         if (m_off >= cnt) return false;
         m_rem = min(32u, cnt - m_off);
         if constexpr (INTERLEAVE_FLAG) {
-            nt = xblk * 4u + ((flag == 2u) ? 2u : 0u) + (sgid & 1u);
+            nt = xblk * column_groups + ((flag == 2u) ? columns_per_half : 0u)
+                + sgid % columns_per_half;
         } else {
-            nt = ((flag == 2u) ? (N_TILES >> 1u) : 0u) + xblk * 2u + (sgid & 1u);
+            nt = ((flag == 2u) ? (N_TILES >> 1u) : 0u) + xblk * columns_per_half
+                + sgid % columns_per_half;
         }
     }
     return nt < N_TILES;
@@ -4087,7 +4097,7 @@ if constexpr (COMPACT_GRID) {
     if constexpr (FAST_DEQ || INLINE_RAW || RANK_CB || GATHER_BK > 0) { if (uint(tmeta0.z) == 0u) return; }
 }
 
-constexpr uint NT = uint(2 * SGN * 32);
+constexpr uint NT = TWO_GROUPS ? 64u : uint(2 * SGN * 32);
 threadgroup vec<bfloat, 2> tg_lut[REGISTER_UNPACK ? 1 : 256];
 if constexpr (!REGISTER_UNPACK) {
 for (uint i = thread_index_in_threadgroup; i < 256u; i += NT)
@@ -4107,7 +4117,7 @@ if (expert < 0) break;
 const uint start = uint(tmeta.y), cnt = uint(tmeta.z), flag = uint(tmeta.w);
 
 uint nt = 0u, m_off = 0u, m_rem = 0u;
-if (cnt > 0u && rnax::assign_tile<LMODE, SGN, N, INTERLEAVE_FLAG>(cnt, flag, simdgroup_index_in_threadgroup, xblk, nt, m_off, m_rem)) {
+if (cnt > 0u && rnax::assign_tile<LMODE, SGN, N, INTERLEAVE_FLAG, TWO_GROUPS>(cnt, flag, simdgroup_index_in_threadgroup, xblk, nt, m_off, m_rem)) {
 const uint lane = thread_index_in_simdgroup;
 const device uint4* chunk_buf = reinterpret_cast<const device uint4*>(chunks);
 const bool hi_y = (((lane >> 3u) & 1u) != 0u), hi_1 = ((lane & 1u) != 0u);
