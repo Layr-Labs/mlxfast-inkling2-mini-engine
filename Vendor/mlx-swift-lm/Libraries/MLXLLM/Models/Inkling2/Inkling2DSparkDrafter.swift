@@ -1499,6 +1499,7 @@ extension Inkling2DSparkDrafter: CBv2MTPEarlyProjecting {
                 return exactSpeculationAfterLookup(
                     s, contiguous: contiguous, targets: targets, drafts: drafts,
                     features: features, targetHidden: targetHidden, k: k, depth: depth,
+                    earlyContext: earlyContext,
                     finishDraft: finishDraft, rowCount: { nextRowCount },
                     siblingFlag: { nextSiblingFlag })
             }
@@ -1619,6 +1620,7 @@ extension Inkling2DSparkDrafter: CBv2MTPEarlyProjecting {
     private func exactSpeculationAfterLookup(
         _ s: State, contiguous: ContiguousState, targets: MLXArray, drafts: MLXArray,
         features: MLXArray, targetHidden: MLXArray, k: Int, depth: Int,
+        earlyContext: MLXArray?,
         finishDraft: (MLXArray, MLXArray, MLXArray) -> MLXArray,
         rowCount: () -> MLXArray?, siblingFlag: () -> MLXArray?
     ) -> [MLXArray] {
@@ -1639,6 +1641,37 @@ extension Inkling2DSparkDrafter: CBv2MTPEarlyProjecting {
             {
                 return []
             }
+        }
+        if model.canUseFusedSpec3 && c.numHiddenLayers == 3 && features.dtype == .bfloat16 {
+            let s0 = start - contiguous.basePositions[0], s1 = start - contiguous.basePositions[1], s2 = start - contiguous.basePositions[2]
+            let kBufs = contiguous.keys, vBufs = contiguous.values
+            let fused = model.fusedSpecPreambleAndContextKV(
+                targets: targets, drafts: drafts, features: features,
+                start: start, slots: (s0, s1, s2), kBufs: kBufs, vBufs: vBufs, depth: k,
+                embedParams: target.dsparkEmbeddingParameters,
+                siblingFlag: nil, earlyContext: earlyContext)
+            let anchor = fused.blockInit?.residual ?? target.dsparkNormedEmbedding(fused.seedToken).reshaped(1, c.hiddenSize)
+            let contexts = [
+                (kBufs[0], vBufs[0], 0, recordedLength(0, accepted: 0)),
+                (kBufs[1], vBufs[1], 0, recordedLength(1, accepted: 0)),
+                (kBufs[2], vBufs[2], 0, recordedLength(2, accepted: 0)),
+            ]
+            let rows = model.blockHiddenContiguous(
+                anchor: anchor, position: start + 1, contexts: contexts, activeDepth: depth,
+                devicePositions: fused.position, contextMetas: fused.metas,
+                preInit: fused.blockInit)
+            let ids = finishDraft(rows, fused.markovFeat, fused.seedToken)
+            var spec = State.Speculation(
+                verifyDepth: k, blockDepth: depth, startWritten: start, ids: ids,
+                rowCount: rowCount(), siblingFlag: siblingFlag(), sibAware: false,
+                projectedKV: nil, nextContiguousKeys: kBufs, nextContiguousValues: vBufs)
+            spec.afterLookup = true
+            s.speculation = spec
+            var roots: [MLXArray] = [ids]
+            roots.append(contentsOf: fused.metas)
+            if let r = rowCount() { roots.append(r) }
+            if let f = siblingFlag() { roots.append(f) }
+            return roots
         }
         let acc = cumprod(equal(drafts, targets[0..., 0 ..< k]).asType(.int32), axis: 1).sum()
             .asType(.int32)
