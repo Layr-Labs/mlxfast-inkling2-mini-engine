@@ -33,6 +33,17 @@ enum Inkling2PrefillGEMM {
     static let gate1DownEnabled: Bool = envFlag("DARKBLOOM_INKLING2_PF_MLP_GATE1", default: true)
     /// `DARKBLOOM_INKLING2_PF_SPLIT2_REG=0|1`: zero-TG-SRAM, zero-barrier `32x64` `64t` in-register split-K (`PSZ+REM`, 0-ULP, default `1`).
     static let split2RegEnabled: Bool = envFlag("DARKBLOOM_INKLING2_PF_SPLIT2_REG", default: true)
+    /// `DARKBLOOM_INKLING2_W14_GEMM_ALT=0` restores the original timed alternates list: otherwise the
+    /// same-loop `pp` tile shapes (identical per-SIMD-group K order) also compete, bitwise-checked first.
+    static let w14GemmAltEnabled: Bool = envFlag("DARKBLOOM_INKLING2_W14_GEMM_ALT", default: true)
+    /// `DARKBLOOM_INKLING2_W14_GROUPED_ALT=0` keeps the grouped Q/K/V launch on its `pp64x64` loop:
+    /// otherwise paired (one activation fragment, two panels) and compact K16 grouped loops are
+    /// bitwise-checked against it on synthetic input and timed once per shape on G17s.
+    static let w14GroupedAltEnabled: Bool = envFlag("DARKBLOOM_INKLING2_W14_GROUPED_ALT", default: true)
+    /// `DARKBLOOM_INKLING2_W20_TENSOR_ALT=0` keeps the dense and grouped prefill alternates on register
+    /// fragment loops: otherwise one `matmul2d` 32x32 tile per SIMD group that reads both operands as
+    /// device tensor slices (K steps 16/32/64) also competes, bitwise-checked against the pinned kernel first.
+    static let w20TensorAltEnabled: Bool = envFlag("DARKBLOOM_INKLING2_W20_TENSOR_ALT", default: true)
     /// N-padding alignment step for `Inkling2Attention.concatPadded`: `64` when `pp_64x64_2x2` is active
     /// (`DARKBLOOM_INKLING2_PF_ALIGN64=0` keeps `128`), saving 64 wasted zero-padded rows on QKV projections.
     static let alignNPadStep: Int =
@@ -96,6 +107,24 @@ enum Inkling2PrefillGEMM {
     private static let compact32 = FastConfig(
         name: "compact_32x64", bm: 32, bn: 64, bk: 32, wm: 1, wn: 2, swizMax: 3)
 
+    // Same tile grid and swizzle as `pp64x64` / `pp32x64`; `bk` is the `matmul2d` K step on tensor slices.
+    // Complete tiles only (the aligned resolver path).
+    private static let tensor64K16 = FastConfig(
+        name: "w20_tensor_64x64_k16", bm: 64, bn: 64, bk: 16, wm: 2, wn: 2, swizMax: 3)
+    private static let tensor64K32 = FastConfig(
+        name: "w20_tensor_64x64_k32", bm: 64, bn: 64, bk: 32, wm: 2, wn: 2, swizMax: 3)
+    private static let tensor64K64 = FastConfig(
+        name: "w20_tensor_64x64_k64", bm: 64, bn: 64, bk: 64, wm: 2, wn: 2, swizMax: 3)
+    private static let tensor32K16 = FastConfig(
+        name: "w20_tensor_32x64_k16", bm: 32, bn: 64, bk: 16, wm: 1, wn: 2, swizMax: 3)
+    private static let tensor32K32 = FastConfig(
+        name: "w20_tensor_32x64_k32", bm: 32, bn: 64, bk: 32, wm: 1, wn: 2, swizMax: 3)
+    private static let tensor32K64 = FastConfig(
+        name: "w20_tensor_32x64_k64", bm: 32, bn: 64, bk: 64, wm: 1, wn: 2, swizMax: 3)
+    private static let tensorConfigs: Set<FastConfig> = [
+        tensor64K16, tensor64K32, tensor64K64, tensor32K16, tensor32K32, tensor32K64,
+    ]
+
     /// Proven zero-spill barrier-free ping-pong NAX configs (`pp_32x128_1x4` 4-SG default).
     static let fastCandidates: [FastConfig] = [pp32x128, pp64x64, pp64x128]
 
@@ -150,6 +179,15 @@ enum Inkling2PrefillGEMM {
             if effConfig == refillConfig {
                 return refillKernel.prepare(
                     template: [("T", xFlat.dtype), ("N", n), ("K", k), ("SWIZ", swiz)],
+                    grid: (gx, gy, 1), threadGroup: (effConfig.threads, 1, 1),
+                    outputShapes: [[m, n]], outputDTypes: [xFlat.dtype])
+            }
+            if tensorConfigs.contains(effConfig) {
+                return tensorKernel.prepare(
+                    template: [
+                        ("T", xFlat.dtype), ("N", n), ("K", k), ("SWIZ", swiz),
+                        ("WM", effConfig.wm), ("WN", effConfig.wn), ("KS", effConfig.bk),
+                    ],
                     grid: (gx, gy, 1), threadGroup: (effConfig.threads, 1, 1),
                     outputShapes: [[m, n]], outputDTypes: [xFlat.dtype])
             }
@@ -248,9 +286,20 @@ enum Inkling2PrefillGEMM {
 
             // Reuse the same K order and the same weights. Shorter register lifetimes
             // and fewer operand reads compete with the original ping-pong kernel.
-            let alternatives = original.bm == 64
+            var alternatives = original.bm == 64
                 ? [Inkling2PrefillGEMM.paired64, Inkling2PrefillGEMM.compact64, Inkling2PrefillGEMM.wide96]
                 : [Inkling2PrefillGEMM.paired32, Inkling2PrefillGEMM.compact32, Inkling2PrefillGEMM.wide96]
+            if Inkling2PrefillGEMM.w14GemmAltEnabled {
+                // Same ping-pong SIMD-group loop, other threadgroup shapes and swizzles.
+                alternatives += original.bm == 64
+                    ? [Inkling2PrefillGEMM.pp64x128, Inkling2PrefillGEMM.pp32x64, Inkling2PrefillGEMM.pp32x128]
+                    : [Inkling2PrefillGEMM.pp32x128, Inkling2PrefillGEMM.pp64x64, Inkling2PrefillGEMM.pp64x128]
+            }
+            if Inkling2PrefillGEMM.w20TensorAltEnabled && k % 64 == 0 && n % 64 == 0 {
+                alternatives += original.bm == 64
+                    ? [Inkling2PrefillGEMM.tensor64K16, Inkling2PrefillGEMM.tensor64K32, Inkling2PrefillGEMM.tensor64K64]
+                    : [Inkling2PrefillGEMM.tensor32K16, Inkling2PrefillGEMM.tensor32K32, Inkling2PrefillGEMM.tensor32K64]
+            }
             var winner = original
             var best = 0.975
             func trial(_ c: FastConfig) -> MLXArray {
@@ -326,9 +375,130 @@ enum Inkling2PrefillGEMM {
 
     private struct Grouped3Key: Hashable {
         let m: Int; let nq: Int; let nk: Int; let nv: Int; let k: Int; let swiz: Int; let dtype: DType
+        let variant: Int
     }
     private static let grouped3Lock = NSLock()
     nonisolated(unsafe) private static var grouped3Cache: [Grouped3Key: MLXFast.MLXFastKernel.Launch] = [:]
+
+    private struct Grouped3Shape: Hashable {
+        let m: Int; let nq: Int; let nk: Int; let nv: Int; let k: Int
+    }
+    private static let grouped3PickLock = NSLock()
+    nonisolated(unsafe) private static var grouped3Picks: [Grouped3Shape: Int] = [:]
+
+    /// Grouped Q/K/V launch: variant 0 is the original `pp64x64` loop (128 threads), 1 the paired
+    /// K16 loop (two 32x64 SIMD groups per 64x64 tile), 2 the compact K16 loop (four 32x32 groups),
+    /// 3/4/5 the W20 tensor-slice loop (four 32x32 groups, `matmul2d` K step 16/32/64).
+    private static func grouped3Launch(
+        m: Int, nq: Int, nk: Int, nv: Int, k: Int, variant: Int
+    ) -> MLXFast.MLXFastKernel.Launch {
+        let tilesM = m / 64, tilesTot = (nq + nk + nv) / 64
+        let swiz = tilesM >= 8 ? 3 : 2
+        return grouped3Lock.withLock {
+            let key = Grouped3Key(
+                m: m, nq: nq, nk: nk, nv: nv, k: k, swiz: swiz, dtype: .bfloat16, variant: variant)
+            if let hit = grouped3Cache[key] { return hit }
+            let span = 1 << swiz
+            let built: MLXFast.MLXFastKernel.Launch
+            if variant == 0 {
+                built = ppGrouped3Kernel.prepare(
+                    template: [("T", DType.bfloat16), ("NQ", nq), ("NK", nk), ("NV", nv), ("K", k), ("SWIZ", swiz)],
+                    grid: ((tilesTot * span) * 128, (tilesM + span - 1) / span, 1), threadGroup: (128, 1, 1),
+                    outputShapes: [[m, nq], [m, nk], [m, nv]],
+                    outputDTypes: [.bfloat16, .bfloat16, .bfloat16])
+            } else if variant >= 3 {
+                built = grouped3TensorKernel.prepare(
+                    template: [
+                        ("T", DType.bfloat16), ("NQ", nq), ("NK", nk), ("NV", nv), ("K", k), ("SWIZ", swiz),
+                        ("KS", 16 << (variant - 3)),
+                    ],
+                    grid: ((tilesTot * span) * 128, (tilesM + span - 1) / span, 1), threadGroup: (128, 1, 1),
+                    outputShapes: [[m, nq], [m, nk], [m, nv]],
+                    outputDTypes: [.bfloat16, .bfloat16, .bfloat16])
+            } else {
+                let threads = variant == 1 ? 64 : 128
+                built = grouped3AltKernel.prepare(
+                    template: [
+                        ("T", DType.bfloat16), ("NQ", nq), ("NK", nk), ("NV", nv), ("K", k), ("SWIZ", swiz),
+                        ("VAR", variant),
+                    ],
+                    grid: ((tilesTot * span) * threads, (tilesM + span - 1) / span, 1),
+                    threadGroup: (threads, 1, 1),
+                    outputShapes: [[m, nq], [m, nk], [m, nv]],
+                    outputDTypes: [.bfloat16, .bfloat16, .bfloat16])
+            }
+            grouped3Cache[key] = built
+            return built
+        }
+    }
+
+    /// Once per shape: alternate grouped loops must match the original launch bit for bit on all
+    /// three outputs (synthetic activations, real weights), then win interleaved timing trials.
+    private static func grouped3Variant(
+        m: Int, nq: Int, nk: Int, nv: Int, k: Int, qw: MLXArray, wK: MLXArray, wV: MLXArray
+    ) -> Int {
+        guard w14GroupedAltEnabled, GPU.deviceInfo().architecture.hasSuffix("17s") else { return 0 }
+        let shape = Grouped3Shape(m: m, nq: nq, nk: nk, nv: nv, k: k)
+        if let hit = grouped3PickLock.withLock({ grouped3Picks[shape] }) { return hit }
+        let picked = selectGrouped3(m: m, nq: nq, nk: nk, nv: nv, k: k, qw: qw, wK: wK, wV: wV)
+        return grouped3PickLock.withLock {
+            if let existing = grouped3Picks[shape] { return existing }
+            grouped3Picks[shape] = picked
+            return picked
+        }
+    }
+
+    private static func selectGrouped3(
+        m: Int, nq: Int, nk: Int, nv: Int, k: Int, qw: MLXArray, wK: MLXArray, wV: MLXArray
+    ) -> Int {
+        func synth(_ phase: Float) -> MLXArray {
+            sin((MLXArray(0 ..< (m * k)).asType(.float32) * Float(0.0017)) - phase)
+                .asType(.bfloat16).reshaped(m, k)
+        }
+        let inputs = [synth(0.4), synth(1.3), synth(2.2), qw, wK, wV]
+        eval(inputs)
+        defer { Memory.clearCache() }
+        func run(_ variant: Int) -> [MLXArray] {
+            grouped3Launch(m: m, nq: nq, nk: nk, nv: nv, k: k, variant: variant)(inputs)
+        }
+        func elapsed(_ variant: Int) -> Double {
+            let outs = run(variant) + run(variant) + run(variant)
+            let start = DispatchTime.now().uptimeNanoseconds
+            eval(outs)
+            return Double(DispatchTime.now().uptimeNanoseconds - start)
+        }
+        let base = run(0)
+        eval(base)
+        var winner = 0
+        var best = 0.975
+        let tensorAlts: [Int] = w20TensorAltEnabled && k % 64 == 0 && nq % 64 == 0 && nk % 64 == 0 && nv % 64 == 0
+            ? [3, 4, 5] : []
+        for alt in [1, 2] + tensorAlts {
+            let y = run(alt)
+            var checks = [MLXArray]()
+            for i in 0 ..< 3 {
+                checks.append((base[i].view(dtype: .uint16) .== y[i].view(dtype: .uint16)).all())
+                checks.append(all(isFinite(y[i])))
+            }
+            eval(checks)
+            guard checks.allSatisfy({ $0.item(Bool.self) }) else { continue }
+            var ratios = [Double]()
+            for i in 0 ..< 6 {
+                let forward = (i & 1) == 0
+                let a = elapsed(forward ? 0 : alt)
+                let b = elapsed(forward ? alt : 0)
+                guard a > 0, b > 0 else { return winner }
+                ratios.append(forward ? b / a : a / b)
+            }
+            ratios.sort()
+            let mid = 0.5 * (ratios[2] + ratios[3])
+            if mid < best && ratios[4] < 1.0 {
+                best = mid
+                winner = alt
+            }
+        }
+        return winner
+    }
 
     static func fastMatmul3(
         _ xQ: MLXArray, _ xK: MLXArray, _ xV: MLXArray,
@@ -353,20 +523,8 @@ enum Inkling2PrefillGEMM {
             fastResolver.verified(m: m, weight: wK, dtype: .bfloat16) == pp64x64,
             fastResolver.verified(m: m, weight: wV, dtype: .bfloat16) == pp64x64
         else { return nil }
-        let tilesM = m / 64, tilesTot = (nq + nk + nv) / 64
-        let swiz = tilesM >= 8 ? 3 : 2
-        let launch = grouped3Lock.withLock {
-            let key = Grouped3Key(m: m, nq: nq, nk: nk, nv: nv, k: k, swiz: swiz, dtype: .bfloat16)
-            if let hit = grouped3Cache[key] { return hit }
-            let span = 1 << swiz
-            let built = ppGrouped3Kernel.prepare(
-                template: [("T", DType.bfloat16), ("NQ", nq), ("NK", nk), ("NV", nv), ("K", k), ("SWIZ", swiz)],
-                grid: ((tilesTot * span) * 128, (tilesM + span - 1) / span, 1), threadGroup: (128, 1, 1),
-                outputShapes: [[m, nq], [m, nk], [m, nv]],
-                outputDTypes: [.bfloat16, .bfloat16, .bfloat16])
-            grouped3Cache[key] = built
-            return built
-        }
+        let variant = grouped3Variant(m: m, nq: nq, nk: nk, nv: nv, k: k, qw: qw, wK: wK, wV: wV)
+        let launch = grouped3Launch(m: m, nq: nq, nk: nk, nv: nv, k: k, variant: variant)
         let out = launch([xQ.reshaped(m, k), xK.reshaped(m, k), xV.reshaped(m, k), qw, wK, wV])
         let baseShape = Array(shape.dropLast())
         return (out[0].reshaped(baseShape + [nq]), out[1].reshaped(baseShape + [nk]), out[2].reshaped(baseShape + [nv]))
@@ -1327,6 +1485,119 @@ if (arm == 0) {
 """#,
         header: header, ensureRowContiguous: true)
 
+    /// Grouped Q/K/V with the paired (`VAR 1`) or compact (`VAR 2`) K16 SIMD-group loops of the
+    /// timed dense alternates: every accumulator takes the same 16-wide products in ascending K order.
+    private static let grouped3AltKernel = MLXFast.metalKernel(
+        name: "inkling2_prefill_gemm_grouped3_alt",
+        inputNames: ["xq", "xk", "xv", "wq", "wk", "wv"], outputNames: ["yq", "yk", "yv"],
+        source: #"""
+const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+const int M = int(xq_shape[0]);
+const int ty = (SWIZ > 0) ? ((int(threadgroup_position_in_grid.y) << SWIZ) + (int(threadgroup_position_in_grid.x) & ((1 << SWIZ) - 1))) : int(threadgroup_position_in_grid.y);
+const int tx = (SWIZ > 0) ? (int(threadgroup_position_in_grid.x) >> SWIZ) : int(threadgroup_position_in_grid.x);
+constexpr int TQ = NQ / 64, TK = NK / 64, TV = NV / 64, TTOT = TQ + TK + TV;
+if (ty * 64 >= M || tx >= TTOT) return;
+const int arm = (tx < TQ) ? 0 : ((tx < TQ + TK) ? 1 : 2);
+const int local_tx = (arm == 0) ? tx : ((arm == 1) ? (tx - TQ) : (tx - TQ - TK));
+const int N_use = (arm == 0) ? NQ : ((arm == 1) ? NK : NV);
+const device T* x = (arm == 0) ? xq : ((arm == 1) ? xk : xv);
+const device T* w = (arm == 0) ? wq : ((arm == 1) ? wk : wv);
+device T* y = (arm == 0) ? yq : ((arm == 1) ? yk : yv);
+const int r0 = ty * 64 + ((VAR == 1) ? int(sg) : int(sg / 2)) * 32;
+const int c0 = local_tx * 64 + ((VAR == 1) ? 0 : int(sg % 2) * 32);
+if (r0 >= M || c0 >= N_use) return;
+const short2 fc = dg::coord(lane);
+const device T* ap = x + size_t(r0 + int(fc.y)) * K + int(fc.x);
+const device T* bp = w + size_t(c0 + int(fc.y)) * K + int(fc.x);
+#define INK2_G3_STORE(R, C, CA, CB) if (arm == 0) { dg::store_frag16x32<T, NQ, true, true>(y, M, (R), (C), fc, CA, CB); } else if (arm == 1) { dg::store_frag16x32<T, NK, true, true>(y, M, (R), (C), fc, CA, CB); } else { dg::store_frag16x32<T, NV, true, true>(y, M, (R), (C), fc, CA, CB); }
+vec<float, 8> c00a = 0.0f, c00b = 0.0f;
+vec<float, 8> c10a = 0.0f, c10b = 0.0f;
+vec<T, 8> a0;
+vec<T, 8> a1;
+vec<T, 8> b0a, b0b;
+if (VAR == 1) {
+    vec<float, 8> c01a = 0.0f, c01b = 0.0f;
+    vec<float, 8> c11a = 0.0f, c11b = 0.0f;
+    vec<T, 8> b1a, b1b;
+    _Pragma("clang loop unroll(disable)")
+    for (int k = 0; k < K; k += 16) {
+        dg::load_pair(b0a, b0b, bp + 0, 0 * K, 8 * K, 16 * K, 24 * K);
+        dg::load_frag(a0, ap + 0, 0 * K, 8 * K);
+        dg::mma<T>(c00a, c00b, a0, b0a, b0b);
+        dg::load_frag(a1, ap + 0, 16 * K, 24 * K);
+        dg::mma<T>(c10a, c10b, a1, b0a, b0b);
+        dg::load_pair(b1a, b1b, bp + 0, 32 * K, 40 * K, 48 * K, 56 * K);
+        dg::mma<T>(c01a, c01b, a0, b1a, b1b);
+        dg::mma<T>(c11a, c11b, a1, b1a, b1b);
+        ap += 16; bp += 16;
+    }
+    INK2_G3_STORE(r0 + 0, c0 + 0, c00a, c00b)
+    INK2_G3_STORE(r0 + 0, c0 + 32, c01a, c01b)
+    INK2_G3_STORE(r0 + 16, c0 + 0, c10a, c10b)
+    INK2_G3_STORE(r0 + 16, c0 + 32, c11a, c11b)
+} else {
+    dg::load_pair(b0a, b0b, bp + 0, 0 * K, 8 * K, 16 * K, 24 * K);
+    dg::load_frag(a0, ap + 0, 0 * K, 8 * K);
+    dg::load_frag(a1, ap + 0, 16 * K, 24 * K);
+    _Pragma("clang loop unroll(disable)")
+    for (int k = 0; k < K - 16; k += 16) {
+        dg::mma<T>(c00a, c00b, a0, b0a, b0b);
+        dg::load_frag(a0, ap + 16, 0 * K, 8 * K);
+        dg::mma<T>(c10a, c10b, a1, b0a, b0b);
+        dg::load_frag(a1, ap + 16, 16 * K, 24 * K);
+        dg::load_pair(b0a, b0b, bp + 16, 0 * K, 8 * K, 16 * K, 24 * K);
+        ap += 16; bp += 16;
+    }
+    dg::mma<T>(c00a, c00b, a0, b0a, b0b);
+    dg::mma<T>(c10a, c10b, a1, b0a, b0b);
+    INK2_G3_STORE(r0 + 0, c0 + 0, c00a, c00b)
+    INK2_G3_STORE(r0 + 16, c0 + 0, c10a, c10b)
+}
+#undef INK2_G3_STORE
+"""#,
+        header: header, ensureRowContiguous: true)
+
+    /// W20: one 32x32 output tile per SIMD group, both operands read by `matmul2d` as device tensor
+    /// slices (K step `KS`); same tile grid and swizzle as `ppFastKernel`, complete tiles only.
+    private static let tensorKernel = MLXFast.metalKernel(
+        name: "inkling2_prefill_gemm_w20_tensor",
+        inputNames: ["x", "w"], outputNames: ["y"],
+        source: #"""
+const uint sg = simdgroup_index_in_threadgroup;
+const int M = int(x_shape[0]);
+const int ty = (SWIZ > 0) ? ((int(threadgroup_position_in_grid.y) << SWIZ) + (int(threadgroup_position_in_grid.x) & ((1 << SWIZ) - 1))) : int(threadgroup_position_in_grid.y);
+const int tx = (SWIZ > 0) ? (int(threadgroup_position_in_grid.x) >> SWIZ) : int(threadgroup_position_in_grid.x);
+const int r0 = ty * (WM * 32) + (int(sg) / WN) * 32, c0 = tx * (WN * 32) + (int(sg) % WN) * 32;
+if (r0 >= M || c0 >= N) return;
+dg::tensor_tile32<T, N, K, KS>(x, w, y, r0, c0);
+"""#,
+        header: header, ensureRowContiguous: true)
+
+    /// W20 grouped Q/K/V (`VAR 3..5`): the `tensorKernel` SIMD-group tile on the grouped 64x64 grid.
+    private static let grouped3TensorKernel = MLXFast.metalKernel(
+        name: "inkling2_prefill_gemm_grouped3_w20_tensor",
+        inputNames: ["xq", "xk", "xv", "wq", "wk", "wv"], outputNames: ["yq", "yk", "yv"],
+        source: #"""
+const uint sg = simdgroup_index_in_threadgroup;
+const int M = int(xq_shape[0]);
+const int ty = (SWIZ > 0) ? ((int(threadgroup_position_in_grid.y) << SWIZ) + (int(threadgroup_position_in_grid.x) & ((1 << SWIZ) - 1))) : int(threadgroup_position_in_grid.y);
+const int tx = (SWIZ > 0) ? (int(threadgroup_position_in_grid.x) >> SWIZ) : int(threadgroup_position_in_grid.x);
+constexpr int TQ = NQ / 64, TK = NK / 64, TV = NV / 64, TTOT = TQ + TK + TV;
+if (ty * 64 >= M || tx >= TTOT) return;
+const int arm = (tx < TQ) ? 0 : ((tx < TQ + TK) ? 1 : 2);
+const int local_tx = (arm == 0) ? tx : ((arm == 1) ? (tx - TQ) : (tx - TQ - TK));
+const int r0 = ty * 64 + int(sg / 2) * 32, c0 = local_tx * 64 + int(sg % 2) * 32;
+if (r0 >= M) return;
+if (arm == 0) {
+    dg::tensor_tile32<T, NQ, K, KS>(xq, wq, yq, r0, c0);
+} else if (arm == 1) {
+    dg::tensor_tile32<T, NK, K, KS>(xk, wk, yk, r0, c0);
+} else {
+    dg::tensor_tile32<T, NV, K, KS>(xv, wv, yv, r0, c0);
+}
+"""#,
+        header: header, ensureRowContiguous: true)
+
     private static let ppFastKernel = MLXFast.metalKernel(
         name: "inkling2_prefill_gemm_pp64x128",
         inputNames: ["x", "w"], outputNames: ["y"],
@@ -1380,6 +1651,8 @@ dg::store_frag16x32<T, N, ALIGN_M, ALIGN_N>(y, M, r0 + 16, c0, fc, c10, c11);
 
     /// Ends with a newline: MLX appends the kernel signature right after it.
     static let header = #"""
+#include <metal_tensor>
+#include <metal_cooperative_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 namespace dg {
 using namespace metal;
@@ -1456,6 +1729,37 @@ inline void store_frag16x32(
                 _Pragma("clang loop unroll(full)") for (int j = 0; j < 4; j++) if (n1 + j < N) dr[n1 + j] = static_cast<T>(c1f[i * 4 + j]);
             }
         }
+    }
+}
+// W20: C[r0 .. r0+32, c0 .. c0+32] = x[r0.., :] * w[c0.., :]^T over K in ascending `KS` steps,
+// both operands as device tensor slices (complete tiles only), FP32 accumulate, one rounding to T.
+template <typename T, int N, int K, int KS>
+inline void tensor_tile32(const device T* x, const device T* w, device T* y, int r0, int c0) {
+    using ext2 = metal::extents<int, metal::dynamic_extent, metal::dynamic_extent>;
+    metal::tensor<device T, ext2, metal::tensor_inline> tA(
+        const_cast<device T*>(x + size_t(r0) * K), ext2(K, 32));
+    metal::tensor<device T, ext2, metal::tensor_inline> tB(
+        const_cast<device T*>(w + size_t(c0) * K), ext2(K, 32));
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        32, 32, KS, false, true, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+    auto sA0 = tA.template slice<KS, 32>(0, 0);
+    auto sB0 = tB.template slice<KS, 32>(0, 0);
+    auto cT = op.template get_destination_cooperative_tensor<
+        metal::remove_addrspace_t<decltype(sA0)>, metal::remove_addrspace_t<decltype(sB0)>, float>();
+    _Pragma("clang loop unroll(full)")
+    for (ushort i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cT[i] = 0.0f;
+    _Pragma("clang loop unroll(disable)")
+    for (int k0 = 0; k0 < K; k0 += KS) {
+        auto sA = tA.template slice<KS, 32>(k0, 0);
+        auto sB = tB.template slice<KS, 32>(k0, 0);
+        op.run(sA, sB, cT);
+    }
+    _Pragma("clang loop unroll(full)")
+    for (ushort i = 0; i < cT.get_capacity(); ++i) {
+        if (!cT.is_valid_element(i)) continue;
+        const auto idx = cT.get_multidimensional_index(i);
+        y[size_t(r0 + int(idx[1])) * N + size_t(c0 + int(idx[0]))] = static_cast<T>(cT[i]);
     }
 }
 }  // namespace dg
