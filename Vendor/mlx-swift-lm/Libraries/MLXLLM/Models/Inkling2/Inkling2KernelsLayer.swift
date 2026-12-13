@@ -1284,7 +1284,7 @@ extension Inkling2Kernels {
             if (row + 1 == live) {
                 if (row == 0) base[1] = value;
                 if (row < 2) base[2u * uint(k)] = value;
-                base[2u * uint(k) + 1u] = value;
+                if (row < 3) base[2u * uint(k) + 1u] = value;
             }
         }
         """
@@ -2356,6 +2356,14 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
         return v
     }()
 
+    // The fused router GEMVs only read column zero of each 8x8 MMA.
+    private static let compactGemvColumn =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_COMPACT_GEMV_COLUMN"] != "0"
+
+    private static func compactColumn(rows: Int, hidden: Int, dtype: DType) -> Bool {
+        compactGemvColumn && (2 ... 4).contains(rows) && hidden == 2304 && dtype == .bfloat16
+    }
+
     private static let fusedMlpRouterHeader =
         rowHeader + """
 
@@ -2426,16 +2434,23 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
                     }
                 }
             }
-            simdgroup_store(acc, mma_buf + (og * SK + ks) * 64, 8);
+            if constexpr (COL0) {
+                // fn == 0 owns columns 0 and 1. Lay out split k with adjacent expert IDs.
+                if (fn == 0) mma_buf[ks * OPG + og * 8 + fm] = acc.thread_elements()[0];
+            } else {
+                simdgroup_store(acc, mma_buf + (og * SK + ks) * 64, 8);
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         device atomic_float* scOut = reinterpret_cast<device atomic_float*>(logits);
         device atomic_float* selOut = reinterpret_cast<device atomic_float*>(selection);
         if (tid < OPG) {
             const int ogOut = tid >> 3, lo = tid & 7;
-            float xv = mma_buf[ogOut * SK * 64 + lo * 8];
+            const int at = COL0 ? tid : ogOut * SK * 64 + lo * 8;
+            constexpr int stride = COL0 ? OPG : 64;
+            float xv = mma_buf[at];
             #pragma unroll
-            for (int s = 1; s < SK; s++) xv += mma_buf[(ogOut * SK + s) * 64 + lo * 8];
+            for (int s = 1; s < SK; s++) xv += mma_buf[at + s * stride];
             const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(xv)));
             const float sc = xv < 0.0f ? y : 1.0f - y;
             const int e = grp * OPG + tid;
@@ -2559,9 +2574,13 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
             if (tid < E && cnt > 0) {
                 uint mm = m0;
                 const uint p0 = ctz(mm); mm &= mm - 1u;
-                const uint p1 = (mm != 0u) ? ctz(mm) : 0u; mm &= mm - 1u;
-                const uint p2 = (mm != 0u) ? ctz(mm) : 0u;
-                items[i_off] = int(uint(tid) | (uint(cnt) << 7u) | (p0 << 9u) | (p1 << 14u) | (p2 << 19u));
+                const uint p1 = (mm != 0u) ? ctz(mm) : p0; mm &= mm - 1u;
+                const uint p2 = (mm != 0u) ? ctz(mm) : p0; mm &= mm - 1u;
+                const uint p3 = (mm != 0u) ? ctz(mm) : p0;
+                const uint word =
+                    uint(tid) | (uint(cnt) << 7u)
+                    | (p0 << 10u) | (p1 << 15u) | (p2 << 20u) | (p3 << 25u);
+                items[i_off] = int(word);
             }
             for (int row = nitems + tid; row < ITEMS; row += NT) {
                 items[row] = 0;
@@ -2603,7 +2622,7 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
             constexpr int NITER = (H / 32) / SK, PF = NITER < 3 ? NITER : 3;
             threadgroup uint4 xs4[(H * sizeof(T) + 15) / 16];
             threadgroup float red[S * RSTR + S + 4];
-            threadgroup float mma_buf[NG * SK * 64];
+            threadgroup float mma_buf[NG * SK * (COL0 ? 8 : 64)];
             threadgroup uint dev_arr[1];
             threadgroup atomic_uint mlo[E];
             threadgroup atomic_uint mhi[PAIRS > 32 ? E : 1];
@@ -2847,7 +2866,7 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
             constexpr int NITER = (H / 32) / SK, PF = NITER < 3 ? NITER : 3;
             threadgroup uint4 xs4[(H * sizeof(T) + 15) / 16];
             threadgroup float red[NSGP + 1];
-            threadgroup float mma_buf[NG * SK * 64];
+            threadgroup float mma_buf[NG * SK * (COL0 ? 8 : 64)];
             threadgroup uint dev_arr[1];
             threadgroup atomic_uint mlo[E];
             threadgroup atomic_uint mhi[PAIRS > 32 ? E : 1];
@@ -3786,7 +3805,9 @@ extension Inkling2Kernels {
         let normType = norms[0].dtype, partialType = partial?.dtype ?? .float32, messageType = messages?.dtype ?? .float32
         let gateInputType: DType = referenceRounding ? dtype : .float32
         let ks = convKernel ?? convolved?.weight.dim(-1) ?? 0
-        let pairs = onProjectionPairs != nil && convolved == nil && !gates && rows == 3 && dtype == .bfloat16 && hidden % 32 == 0
+        let pairs = onProjectionPairs != nil && convolved == nil && !gates
+            && (rows == 3 || (rows == 4 && Inkling2BytesProjection.wave2bPairs4))
+            && dtype == .bfloat16 && hidden % 32 == 0
         let mixHoist = (skHoist & 32) != 0 && convolved == nil && !gates
         let mixHoistV2 = mixHoist && (skHoist & 64) != 0
         let kernel = mixHoistV2 ? (pairs ? pairedProjectionMixHoistV2Kernel : givenNormsMixHoistV2Kernel)
@@ -3902,7 +3923,9 @@ extension Inkling2Kernels {
         onVals?(vals)
         let ln = nn - 1
         var skey = LaunchKey(kernel: 62, dtype: dtype, weightType: norms[0].dtype, a: hidden, b: rows); skey.c = nn
-        let pairs = onProjectionPairs != nil && rows == 3 && dtype == .bfloat16 && hidden % 32 == 0
+        let pairs = onProjectionPairs != nil
+            && (rows == 3 || (rows == 4 && Inkling2BytesProjection.wave2bPairs4))
+            && dtype == .bfloat16 && hidden % 32 == 0
         let scaleHoist = (skHoist & 16) != 0
         skey.d = (pairs ? 1 : 0) + (scaleHoist ? 2 : 0)
         let scaled = lc.launch(skey) {
@@ -3939,19 +3962,21 @@ extension Inkling2Kernels {
         let slots = expertSlots(experts: experts, pairs: pairs)
         let descItems = (expertMoeR3Opt & 4) != 0
         let opg = fusedMlpRouterOPG
-        let packed = packPlan && rows <= 3 && topK == 8
+        let packed = packPlan && (rows <= 3 || (rows == 4 && wave2bPack4)) && topK == 8
         var key = LaunchKey(kernel: 68, dtype: dtype, weightType: norm.dtype, a: hidden, b: rows, c: s * 1000 + nq * 100 + topK)
         key.d = slot + (descItems ? 4 : 0) + (packed ? 8 : 0)
         key.e = experts + 1000 * opg
         let routerHoist = (skHoist & 4) != 0
         let routerHoistV2 = routerHoist && (skHoist & 64) != 0
         if routerHoist { key.e += routerHoistV2 ? (2 << 20) : (1 << 20) }
+        let col0 = topK == 8 && compactColumn(rows: rows, hidden: hidden, dtype: dtype)
+        key.f = col0 ? 1 : 0
         let launch = launchCache.launch(key) {
             (routerHoistV2 ? mixGivenNormRouterHoistV2Kernel : (routerHoist ? mixGivenNormRouterHoistKernel : mixGivenNormRouterKernel)).prepare(
                 template: [
                     ("T", dtype), ("NWT", norm.dtype), ("H", hidden), ("S", s), ("NQ", nq),
                     ("E", experts), ("TOPK", topK), ("SK", sk), ("OPG", opg), ("ROWS", rows), ("ITEMS", slots), ("SLOT", slot),
-                    ("DESC_ITEMS", descItems), ("PACK_PLAN", packed),
+                    ("DESC_ITEMS", descItems), ("PACK_PLAN", packed), ("COL0", col0),
                 ],
                 grid: (rowThreads * (experts / opg), rows, 1), threadGroup: (rowThreads, 1, 1),
                 outputShapes: [
@@ -3998,11 +4023,13 @@ extension Inkling2Kernels {
         let slots = expertSlots(experts: experts, pairs: pairs)
         let descItems = (expertMoeR3Opt & 4) != 0
         let opg = fusedMlpRouterOPG
-        let packed = packPlan && rows <= 3 && topK == 8
+        let packed = packPlan && (rows <= 3 || (rows == 4 && wave2bPack4)) && topK == 8
         var key = LaunchKey(kernel: 65, dtype: dtype, weightType: norm.dtype, a: hidden, b: rows, c: s * 1000 + nq * 100 + topK)
         key.d = (convolved.boundary ? 1 : 0) + (capture ? 2 : 0) + (referenceRounding ? 4 : 0)
             + (convolved.tokens == 1 ? 8 : 0) + 16 * slot + (descItems ? 64 : 0) + (packed ? 128 : 0)
         key.e = ks + 100 * experts + 100_000 * opg
+        let col0 = topK == 8 && compactColumn(rows: rows, hidden: hidden, dtype: dtype)
+        key.f = col0 ? 1 : 0
         let launch = launchCache.launch(key) {
             mixConvNormRouterKernel.prepare(
                 template: [
@@ -4010,7 +4037,7 @@ extension Inkling2Kernels {
                     ("KS", ks), ("LC", convolved.tokens == 1 ? 1 : 0), ("RR", referenceRounding),
                     ("BOUNDARY", convolved.boundary), ("CAP", capture),
                     ("E", experts), ("TOPK", topK), ("SK", sk), ("OPG", opg), ("ROWS", rows), ("ITEMS", slots), ("SLOT", slot),
-                    ("DESC_ITEMS", descItems), ("PACK_PLAN", packed),
+                    ("DESC_ITEMS", descItems), ("PACK_PLAN", packed), ("COL0", col0),
                 ],
                 grid: (rowThreads * (experts / opg), rows, 1), threadGroup: (rowThreads, 1, 1),
                 outputShapes: [
@@ -4082,19 +4109,21 @@ extension Inkling2Kernels {
         let slots = expertSlots(experts: experts, pairs: pairs)
         let descItems = (expertMoeR3Opt & 4) != 0
         let opg = fusedMlpRouterOPG
-        let packed = packPlan && rows <= 3 && topK == 8
+        let packed = packPlan && (rows <= 3 || (rows == 4 && wave2bPack4)) && topK == 8
         var rkey = LaunchKey(kernel: 66, dtype: dtype, weightType: norm.dtype, a: hidden, b: rows, c: experts * 100 + topK)
         rkey.d = slot + (descItems ? 4 : 0) + (packed ? 8 : 0)
         rkey.e = opg
         let routerHoist = (skHoist & 2) != 0
         let routerHoistV2 = routerHoist && (skHoist & 64) != 0
         if routerHoist { rkey.e += routerHoistV2 ? (2 << 20) : (1 << 20) }
+        let col0 = topK == 8 && compactColumn(rows: rows, hidden: hidden, dtype: dtype)
+        rkey.f = col0 ? 1 : 0
         let launch = launchCache.launch(rkey) {
             (routerHoistV2 ? gateTailScaleRouterHoistV2Kernel : (routerHoist ? gateTailScaleRouterHoistKernel : gateTailScaleRouterKernel)).prepare(
                 template: [
                     ("T", dtype), ("NWT", norm.dtype), ("H", hidden),
                     ("E", experts), ("TOPK", topK), ("SK", sk), ("OPG", opg), ("ROWS", rows), ("ITEMS", slots), ("SLOT", slot),
-                    ("DESC_ITEMS", descItems), ("PACK_PLAN", packed),
+                    ("DESC_ITEMS", descItems), ("PACK_PLAN", packed), ("COL0", col0),
                 ],
                 grid: (rowThreads * (experts / opg), rows, 1), threadGroup: (rowThreads, 1, 1),
                 outputShapes: [
@@ -4381,7 +4410,8 @@ extension Inkling2Kernels {
 
         var projectionPairs: MLXArray?
         let keepPairs: ((MLXArray) -> Void)?
-        if b == 1 && rows == 3 && h % 32 == 0 && dtype == .bfloat16
+        if b == 1 && (rows == 3 || (rows == 4 && Inkling2BytesProjection.wave2bPairs4))
+            && h % 32 == 0 && dtype == .bfloat16
             && Inkling2BytesProjection.projectionPairsEnabled {
             keepPairs = { projectionPairs = $0 }
         } else {
@@ -4436,7 +4466,7 @@ extension Inkling2Kernels {
         let pairedPlan = distinct ? prep.pairedDistinct : prep.pairedShared
         let products: MLXArray
         if let transformed { products = transformed }
-        else if let projectionPairs, let paired = pairedPlan?.product(projectionPairs, touch: qkvTouch) {
+        else if let projectionPairs, let paired = pairedPlan?.product(projectionPairs, rows: rows, touch: qkvTouch) {
             products = paired
         } else {
             let viaScale = tailInputs.map { gateTailScale($0.partial, norms: $0.norms, eps: eps, dtype: dtype, rows: rows, hidden: h, epsParams: prep.epsParams, launchCache: lc) } ?? normed
