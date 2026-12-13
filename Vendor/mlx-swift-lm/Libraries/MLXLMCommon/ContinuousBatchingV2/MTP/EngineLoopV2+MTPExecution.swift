@@ -801,7 +801,7 @@ extension EngineLoopV2 {
     static let mtpLookupSpecMode: Int = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_SPEC"]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        return raw.flatMap(Int.init).map { (0 ... 2).contains($0) ? $0 : 0 } ?? 2
+        return raw.flatMap(Int.init).map { (0 ... 2).contains($0) ? $0 : 0 } ?? 1
     }()
     static var mtpLookupSpecEnabled: Bool { mtpLookupSpecMode > 0 }
 

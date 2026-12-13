@@ -973,7 +973,7 @@ final class CBv2MTPRoundDriver {
     }
 
     func nextBurstDepth(for id: CBv2RequestID) -> Int {
-        Self.burstDepth(fastAdaptiveStates[id]?.burstRun ?? 0)
+        Self.burstDepth((fastAdaptiveStates[id]?.burstRun ?? 0) + 1)
     }
 
     var usesFastAdaptiveDepth: Bool {
@@ -1037,8 +1037,9 @@ final class CBv2MTPRoundDriver {
             // The next draft is already in flight. On a miss consume only
             // its first two proposals. Never add a row the draft did not make.
             let full = !endedByTruncation && draftedDepth >= 2 && acceptedDepth == draftedDepth
-            state.burstPlan = full ? Self.burstDepth(state.burstRun) : 2
-            state.burstRun = full ? state.burstRun + 1 : 0
+            let nextRun = full ? state.burstRun + 1 : 0
+            state.burstPlan = full ? Self.burstDepth(nextRun) : 2
+            state.burstRun = nextRun
             fastAdaptiveStates[id] = state
             return
         }
