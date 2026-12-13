@@ -390,13 +390,30 @@ public enum Inkling2PagedAttention {
     /// sinks it needs, 16 segments would pass Metal's 31 buffer slots.
     public static let fusedMaximumSegmentBindings = 8
 
-    /// Row-major contiguity check without copying MLX shape/stride arrays.
+    /// `DARKBLOOM_INKLING2_NEW_STRIDES_ONCE=0` restores the per-axis stride fetch
+    /// (each `strides` read builds a fresh `[Int]`); default reads them once per array.
+    static let stridesOnceEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_NEW_STRIDES_ONCE"] != "0"
+
+    /// Row-major contiguity check: strides are fetched at most once per array.
     private static func isRowContiguous(_ a: MLXArray) -> Bool {
         let nd = a.ndim
         var expected = 1
+        guard stridesOnceEnabled else {
+            for axis in stride(from: nd - 1, through: 0, by: -1) {
+                let dim = a.dim(axis)
+                if dim > 1 && a.strides[axis] != expected { return false }
+                expected *= max(dim, 1)
+            }
+            return true
+        }
+        var strides: [Int]? = nil
         for axis in stride(from: nd - 1, through: 0, by: -1) {
             let dim = a.dim(axis)
-            if dim > 1 && a.strides[axis] != expected { return false }
+            if dim > 1 {
+                if strides == nil { strides = a.strides }
+                if strides![axis] != expected { return false }
+            }
             expected *= max(dim, 1)
         }
         return true
@@ -987,12 +1004,15 @@ public enum Inkling2PagedAttention {
         let end = row.queryStart + l
         let directPrefix = directPrefixEnabled && b == 1 && qpt == 2 && plan.maxPartitions > 1
             && row.base == 0 && end <= (plan.window ?? Int.max) && row.queryStart <= row.tableLength * pageSize
+        let directSlidingTlen = (!directPrefix && directPrefixEnabled && b == 1 && qpt == 2 && plan.maxPartitions > 1
+            && row.base == 0 && plan.window != nil && row.tableLength > 0) ? row.tableLength : 0
         let prepVar = PrepVariant(
             kvHeads: kvHeads, ntot: prep.ntot, ro: prep.ro, so: prep.so, ko: prep.ko, vo: prep.vo,
             kdo: prep.isFull ? prep.kdo : 0, vdo: prep.isFull ? prep.vdo : 0,
             isFull: prep.isFull, referenceRounding: prep.referenceRounding, capture: prep.capture,
             qScaleDType: prep.queryScale.dtype, rScaleDType: prep.relativeScale.dtype,
-            gateOffset: prep.gateOffset ?? -1, prepackOProj: doPrepack, directPrefix: directPrefix)
+            gateOffset: prep.gateOffset ?? -1, prepackOProj: doPrepack, directPrefix: directPrefix,
+            directSlidingTlen: directSlidingTlen)
         let variant = Variant(
             dtype: dtype, headDim: headDim, gqa: gqa, qpt: qpt, storageBindings: storageBindings,
             tokenMajor: true, extent: proj.dim(1), relativeWidth: proj.dim(0),
@@ -1213,6 +1233,8 @@ public enum Inkling2PagedAttention {
         var prepackOProj: Bool = false
         /// One sequence, two queries per group, multiple partitions and a fully addressable prefix.
         var directPrefix: Bool = false
+        /// Compile-time ring table length for sliding-window decode (`end > window`), 0 when inactive.
+        var directSlidingTlen: Int = 0
     }
 
     /// Everything a kernel's source and template depend on.
@@ -1274,7 +1296,7 @@ public enum Inkling2PagedAttention {
                 ]
             }
             if pass == .fusedPrep, let p = prep {
-                return [
+                var tmpl: [(String, any KernelTemplateArg)] = [
                     ("T", dtype), ("D", headDim), ("S", pageSize), ("GQA", gqa), ("KVH", p.kvHeads),
                     ("QPT", qpt), ("PTOK", partitionTokens), ("REL", extent), ("DREL", relativeWidth),
                     ("BIAS", 1), ("HAS_WRITE", write), ("FUSED_PARTS", fusedMaximumPartitions),
@@ -1283,6 +1305,8 @@ public enum Inkling2PagedAttention {
                     ("CAP", p.capture), ("OGATE", p.gateOffset >= 0), ("OGO", max(0, p.gateOffset)),
                     ("PPACK", p.prepackOProj), ("U4_OPT", u4Opt),
                 ]
+                if p.directSlidingTlen > 0 { tmpl.append(("TLEN", p.directSlidingTlen)) }
+                return tmpl
             }
             var template: [(String, any KernelTemplateArg)] = [
                 ("T", dtype), ("D", headDim), ("S", pageSize), ("GQA", gqa), ("QPT", qpt),
@@ -1315,6 +1339,7 @@ public enum Inkling2PagedAttention {
                     + (p.prepackOProj ? "_pp" : "")
                     + (u4Opt != 0 ? "_u\(u4Opt)" : "")
                     + (p.directPrefix ? "_prefix" : "")
+                    + (p.directSlidingTlen > 0 ? "_slide\(p.directSlidingTlen)" : "")
             case .split, .splitItemsFirst, .splitItems, .fused, .sequential, .prefill:
                 return "inkling2_paged_\(pass)_\(dtypeName(dtype))_d\(headDim)_g\(gqa)_q\(qpt)_"
                     + "\(storage)_\(tokenMajor ? "tm" : "hm")" + (write ? "_write" : "")
@@ -1395,7 +1420,9 @@ public enum Inkling2PagedAttention {
                             + binding.names + ["tables", "rowinfo", "wfence"] + extra,
                         outputNames: ["out", "fence", "cn"],
                         source: Inkling2PagedAttentionMetal.fusedPrepBodyCS(
-                            bits: variant.u4Opt >> 8, directPrefix: variant.prep?.directPrefix == true)
+                            bits: variant.u4Opt >> 8,
+                            directPrefix: variant.prep?.directPrefix == true,
+                            directSliding: (variant.prep?.directSlidingTlen ?? 0) > 0)
                             .replacingOccurrences(of: "PAGES_DECL", with: binding.declaration)
                             .replacingOccurrences(
                                 of: "LIVE_CAP_EXPR",
@@ -1568,18 +1595,57 @@ public enum Inkling2PagedAttention {
         /// Shapes grow with batch composition and context; start over rather
         /// than keep every one.
         static let capacity = 4096
+        /// `DARKBLOOM_INKLING2_NEW_LAUNCH_MRU=0` disables the most-recent-launch
+        /// ring: decode alternates a few keys per layer kind, so a field-wise `==`
+        /// against them skips SipHash over the whole `Variant` on almost every call.
+        static let mruEnabled =
+            ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_NEW_LAUNCH_MRU"] != "0"
+        static let mruSlots = 8
+        private var mruKeys: [LaunchKey] = []
+        private var mruLaunches: [MLXFast.MLXFastKernel.Launch] = []
+        private var mruNext = 0
+
+        /// Caller holds `lock`. Returns the ring hit for `key`, if any.
+        private func mruLookup(_ key: LaunchKey) -> MLXFast.MLXFastKernel.Launch? {
+            for i in mruKeys.indices where mruKeys[i] == key { return mruLaunches[i] }
+            return nil
+        }
+
+        /// Caller holds `lock`. Records `key -> made`, replacing the oldest slot when full.
+        private func mruInsert(_ key: LaunchKey, _ made: MLXFast.MLXFastKernel.Launch) {
+            if mruKeys.count < Self.mruSlots {
+                mruKeys.append(key)
+                mruLaunches.append(made)
+            } else {
+                mruKeys[mruNext] = key
+                mruLaunches[mruNext] = made
+                mruNext = (mruNext + 1) % Self.mruSlots
+            }
+        }
 
         func launch(
             _ key: LaunchKey,
             _ prepare: (MLXFast.MLXFastKernel) -> MLXFast.MLXFastKernel.Launch
         ) -> MLXFast.MLXFastKernel.Launch {
-            if let made = lock.withLock({ launches[key] }) {
+            let mru = Self.mruEnabled
+            if let made = lock.withLock({ () -> MLXFast.MLXFastKernel.Launch? in
+                if mru, let hit = mruLookup(key) { return hit }
+                guard let made = launches[key] else { return nil }
+                if mru { mruInsert(key, made) }
+                return made
+            }) {
                 return made
             }
             let made = prepare(kernels.kernel(key.pass, key.variant))
             lock.withLock {
-                if launches.count >= Self.capacity { launches.removeAll(keepingCapacity: true) }
+                if launches.count >= Self.capacity {
+                    launches.removeAll(keepingCapacity: true)
+                    mruKeys.removeAll(keepingCapacity: true)
+                    mruLaunches.removeAll(keepingCapacity: true)
+                    mruNext = 0
+                }
                 launches[key] = made
+                if mru { mruInsert(key, made) }
             }
             return made
         }
