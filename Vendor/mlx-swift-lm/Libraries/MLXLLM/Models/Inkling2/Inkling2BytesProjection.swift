@@ -20,6 +20,7 @@ public final class Inkling2BytesRows: @unchecked Sendable {
     let preTileSizes: [Int]
     let preTileSK: Int
     let preTileCount: Int
+    let preEscInline: Bool
     let escapes: MLXArray
     let rowOffsets: MLXArray
 
@@ -33,6 +34,7 @@ public final class Inkling2BytesRows: @unchecked Sendable {
         packed: MLXArray, packedTile: MLXArray? = nil,
         packedPreTile: MLXArray? = nil, preEscMask: MLXArray? = nil,
         preTileSizes: [Int] = [], preTileSK: Int = 0, preTileCount: Int = 0,
+        preEscInline: Bool = false,
         escapes: MLXArray, rowOffsets: MLXArray
     ) {
         self.rows = rows
@@ -45,6 +47,7 @@ public final class Inkling2BytesRows: @unchecked Sendable {
         self.preTileSizes = preTileSizes
         self.preTileSK = preTileSK
         self.preTileCount = preTileCount
+        self.preEscInline = preEscInline
         self.escapes = escapes
         self.rowOffsets = rowOffsets
     }
@@ -68,7 +71,7 @@ public final class Inkling2BytesRows: @unchecked Sendable {
             packed: built.packed, packedTile: built.packedTile,
             packedPreTile: built.packedPreTile, preEscMask: built.preEscMask,
             preTileSizes: built.preTileSizes, preTileSK: built.preTileSK,
-            preTileCount: built.preTileCount,
+            preTileCount: built.preTileCount, preEscInline: built.preEscInline,
             escapes: built.escapes, rowOffsets: built.rowOffsets)
     }
 
@@ -165,6 +168,7 @@ public final class Inkling2BytesRows: @unchecked Sendable {
                 let preSizes: [Int]
                 let preSK: Int
                 let preTiles: Int
+                let preEscInline: Bool
                 let escapes: MLXArray
                 let rowOffsets: MLXArray
                 let ok: MLXArray
@@ -209,6 +213,7 @@ public final class Inkling2BytesRows: @unchecked Sendable {
                 var preSizes: [Int] = []
                 var preSK = 0
                 var preTiles = 0
+                var preEscInline = false
                 let wantTile = buildTileMask?[p.item.index] ?? true
                 let sk = Inkling2Kernels.segmentedSplitK(k, outputs: n)
                 if let sizes = preSizesList?[p.item.index],
@@ -218,14 +223,17 @@ public final class Inkling2BytesRows: @unchecked Sendable {
                     sizes.allSatisfy({ $0 >= 8 && $0 % 8 == 0 }),
                     k / 32 <= sk * 32
                 {
+                    let inlineEsc = Inkling2BytesProjection.preEscInlineEnabled && k / 32 <= sk * 12
                     let built = buildPreTile2GPU(
-                        packed: p.packed, original: p.item.w16, base: p.base, k: k, sk: sk, sizes: sizes)
+                        packed: p.packed, original: p.item.w16, base: p.base, k: k, sk: sk, sizes: sizes,
+                        inlineEsc: inlineEsc)
                     packedPreTile = built.tiled
                     preEscMask = built.escMask
                     preTileMM = built.mismatches
                     preSizes = sizes
                     preSK = sk
                     preTiles = built.numTiles
+                    preEscInline = inlineEsc
                     toEval.append(built.tiled)
                     toEval.append(built.escMask)
                     toEval.append(built.mismatches)
@@ -252,6 +260,7 @@ public final class Inkling2BytesRows: @unchecked Sendable {
                         packedItem: p, packedTile: packedTile, tileMM: tileMM,
                         packedPreTile: packedPreTile, preEscMask: preEscMask,
                         preTileMM: preTileMM, preSizes: preSizes, preSK: preSK, preTiles: preTiles,
+                        preEscInline: preEscInline,
                         escapes: escapes, rowOffsets: rowOffsets, ok: ok))
                 toEval.append(p.packed)
                 toEval.append(escapes)
@@ -274,6 +283,7 @@ public final class Inkling2BytesRows: @unchecked Sendable {
                         preTileSizes: preOK ? f.preSizes : [],
                         preTileSK: preOK ? f.preSK : 0,
                         preTileCount: preOK ? f.preTiles : 0,
+                        preEscInline: preOK ? f.preEscInline : false,
                         escapes: f.escapes, rowOffsets: f.rowOffsets)
                 }
             }
@@ -562,15 +572,20 @@ public final class Inkling2BytesRows: @unchecked Sendable {
                     p2 -= (((q2 + 0x00800080u) & 0x08000800u) >> 4u) * correction;
                     p3 -= (((q3 + 0x00800080u) & 0x08000800u) >> 4u) * correction;
                 } else {
-                    uint m = ((q0 & 0x0780u) == 0x0780u ? 1u : 0u) | ((q0 & 0x07800000u) == 0x07800000u ? 2u : 0u)
-                        | ((q1 & 0x0780u) == 0x0780u ? 4u : 0u) | ((q1 & 0x07800000u) == 0x07800000u ? 8u : 0u)
-                        | ((q2 & 0x0780u) == 0x0780u ? 16u : 0u) | ((q2 & 0x07800000u) == 0x07800000u ? 32u : 0u)
-                        | ((q3 & 0x0780u) == 0x0780u ? 64u : 0u) | ((q3 & 0x07800000u) == 0x07800000u ? 128u : 0u);
+                    // Sentinel carries from bit 10 to bit 11. Keep four sparse
+                    // bits at positions 8..11 in each half, in pair order.
+                    const uint bump = 0x00800080u, carry = 0x08000800u;
+                    uint m = (((q0 + bump) & carry) >> 3u)
+                        | (((q1 + bump) & carry) >> 2u)
+                        | (((q2 + bump) & carry) >> 1u)
+                        | ((q3 + bump) & carry);
                     if (__builtin_expect(m != 0u, 0)) {
                         do {
-                            const uint t = ctz(m); m &= m - 1u;
-                            const uint e = bytes_escape(esc, offs, row, k0 + t), p = t >> 1, sh = (t & 1u) << 4;
-                            const uint lm = ~(0x7F80u << sh), lv = (e << 7) << sh;
+                            const uint bit = ctz(m); m &= m - 1u;
+                            const uint p = bit & 3u, sh = bit & 16u;
+                            const uint t = 2u * p + (bit >> 4u);
+                            const uint e = bytes_escape(esc, offs, row, k0 + t);
+                        const uint lm = ~(0x7F80u << sh), lv = (e << 7) << sh;
                             if (p == 0u) p0 = (p0 & lm) | lv; else if (p == 1u) p1 = (p1 & lm) | lv;
                             else if (p == 2u) p2 = (p2 & lm) | lv; else p3 = (p3 & lm) | lv;
                         } while (m != 0u);
@@ -594,6 +609,26 @@ public final class Inkling2BytesRows: @unchecked Sendable {
                     bytes_mma_1pair(a1, bytes_pre_q67(wA.w, wB.x, wB.y) + b2, ub.w, vb.w);
                 } else {
                     const uint correction = tag == fallback ? 0u : 15u + tag;
+                    bytes_pre_mma_esc_row(a0, wA.x, wA.y, wA.z, b2, correction, esc, offs, row0, k0, ub, vb);
+                    bytes_pre_mma_esc_row(a1, wA.w, wB.x, wB.y, b2, correction, esc, offs, row0 + d1, k0, ub, vb);
+                }
+            }
+            // INLINE_ESC: byte j of `hints` is E ^ (BASE + 15) when step j has the fallback tag and all
+            // its escapes share exponent E, else 0. The carry correction BASE + 15 - E (mod 2^32) is
+            // exact for any E. A zero byte gives correction 0, which keeps the table search.
+            inline uint bytes_pre_inline_correction(uint tag, uint fallback, uint3 hints, uint j, uint base15) {
+                const uint h = ((j < 4u ? hints.x : (j < 8u ? hints.y : hints.z)) >> ((j & 3u) << 3)) & 0xFFu;
+                return tag != fallback ? 15u + tag : base15 - (h ^ base15);
+            }
+            inline void bytes_pre_mma_2x_inl(
+                thread simdgroup_float8x8& a0, thread simdgroup_float8x8& a1,
+                uint4 wA, uint2 wB, uint tag, uint fallback, uint3 hints, uint j, uint base15,
+                const device uint* esc, const device uint* offs,
+                uint row0, uint d1, uint k0, uint b2, bfloat4 ub, bfloat4 vb) {
+                if (__builtin_expect(tag == 0u, 1)) {
+                    bytes_pre_mma_2x(a0, a1, wA, wB, 0u, fallback, esc, offs, row0, d1, k0, b2, ub, vb);
+                } else {
+                    const uint correction = bytes_pre_inline_correction(tag, fallback, hints, j, base15);
                     bytes_pre_mma_esc_row(a0, wA.x, wA.y, wA.z, b2, correction, esc, offs, row0, k0, ub, vb);
                     bytes_pre_mma_esc_row(a1, wA.w, wB.x, wB.y, b2, correction, esc, offs, row0 + d1, k0, ub, vb);
                 }
@@ -926,8 +961,11 @@ public final class Inkling2BytesRows: @unchecked Sendable {
 
     /// Builds tile-interleaved NR=2 Pre-Add `packedPreTile` `[numTiles, NSB, 192]` + uniform
     /// `escMask` `[numTiles, SK]` and GPU self-verifies every word and mask bit against `packed`.
+    /// `inlineEsc`: `escMask` is `[numTiles, SK, 4]` (tag word + 12 per-step exponent hint bytes)
+    /// and the verify also checks every hint and every weight decoded without the table against `original`.
     fileprivate static func buildPreTile2GPU(
-        packed: MLXArray, original: MLXArray, base: Int, k: Int, sk: Int, sizes: [Int]
+        packed: MLXArray, original: MLXArray, base: Int, k: Int, sk: Int, sizes: [Int],
+        inlineEsc: Bool = false
     ) -> (tiled: MLXArray, escMask: MLXArray, mismatches: MLXArray, numTiles: Int) {
         let nsb = k / 32
         var tileRowsHost: [UInt32] = []
@@ -948,6 +986,19 @@ public final class Inkling2BytesRows: @unchecked Sendable {
         let tileRows = MLXArray(tileRowsHost, [numTiles, 2])
         let prm = MLXArray([UInt32(numTiles), UInt32(nsb), UInt32(sk), UInt32(base), 0, 0, 0, 0], [8])
         let tileGrid = ((numTiles * nsb * 32 + 255) / 256) * 256
+        if inlineEsc {
+            let out = repackPreTile2InlineKernel(
+                [packed, tileRows, prm, original],
+                grid: (tileGrid, 1, 1), threadGroup: (256, 1, 1),
+                outputShapes: [[numTiles, nsb, 192], [numTiles, sk, 4]],
+                outputDTypes: [.uint32, .uint32],
+                initValue: 0)
+            let mm = verifyPreTile2InlineKernel(
+                [out[0], out[1], packed, tileRows, prm, original],
+                grid: (tileGrid, 1, 1), threadGroup: (256, 1, 1),
+                outputShapes: [[1]], outputDTypes: [.uint32], initValue: 0)[0]
+            return (out[0], out[1], mm, numTiles)
+        }
         let out = repackPreTile2Kernel(
             [packed, tileRows, prm, original],
             grid: (tileGrid, 1, 1), threadGroup: (256, 1, 1),
@@ -1025,6 +1076,48 @@ inline bool bytes_pack_pre2_lane(
     a = uint4(u0, u1, u2, u3); b = uint2(u4, u5);
     return simd_any((bytes_escape_mask(c0) | bytes_escape_mask(c1)) != 0u);
 }
+// INLINE_ESC: the two source rows, sub-block and exponent codes of one pre-tile lane.
+inline void bytes_pre2_lane_codes(
+    const device uint* packed, const device uint* tileRows, uint nsb, uint tile, uint s, uint lane,
+    thread uint& row0, thread uint& row1, thread uint& sub, thread uint& c0, thread uint& c1) {
+    const uint qid = lane >> 2, fm = (qid & 4u) + ((lane >> 1) & 3u);
+    sub = (qid & 2u) | (lane & 1u);
+    row0 = tileRows[tile * 2u] + fm;
+    row1 = tileRows[tile * 2u + 1u] + fm;
+    c0 = packed[(size_t(row0) * nsb + s) * 12u + 8u + sub];
+    c1 = packed[(size_t(row1) * nsb + s) * 12u + 8u + sub];
+}
+// Min and max source exponent over the lane's code-15 weights (255 and 0 when it has none).
+inline void bytes_pre2_esc_bounds(
+    const device ushort* w16, uint row0, uint row1, uint nsb, uint s, uint sub,
+    uint c0, uint c1, thread uint& myMin, thread uint& myMax) {
+    myMin = 255u;
+    myMax = 0u;
+    const size_t stride = size_t(nsb) * 32u;
+    const uint k0 = s * 32u + sub * 8u;
+    uint m0 = bytes_escape_mask(c0);
+    while (m0 != 0u) {
+        const uint bit = ctz(m0); m0 &= m0 - 1u;
+        const uint cpos = bit >> 2, t = ((cpos & 3u) << 1) | (cpos >> 2);
+        const uint e = (uint(w16[size_t(row0) * stride + k0 + t]) >> 7) & 0xFFu;
+        myMin = min(myMin, e);
+        myMax = max(myMax, e);
+    }
+    uint m1 = bytes_escape_mask(c1);
+    while (m1 != 0u) {
+        const uint bit = ctz(m1); m1 &= m1 - 1u;
+        const uint cpos = bit >> 2, t = ((cpos & 3u) << 1) | (cpos >> 2);
+        const uint e = (uint(w16[size_t(row1) * stride + k0 + t]) >> 7) & 0xFFu;
+        myMin = min(myMin, e);
+        myMax = max(myMax, e);
+    }
+}
+// One row's four pair words as bytes_pre_mma_2x / bytes_pre_mma_esc_row form them without the
+// table search (correction 0 = the plain add of the fast path).
+inline uint4 bytes_pre_decode_row(uint u0, uint u1, uint u2, uint b2, uint correction) {
+    const uint4 q = uint4(u0 & 0x87FF87FFu, u1 & 0x87FF87FFu, u2 & 0x87FF87FFu, bytes_pre_q67(u0, u1, u2));
+    return (q + b2) - (((q + 0x00800080u) & 0x08000800u) >> 4u) * correction;
+}
 """
 
     private static let repackPreTile2Kernel = MLXFast.metalKernel(
@@ -1094,6 +1187,92 @@ if (bits == 1u || !anyE) {
                 bad = true;
             }
         }
+    }
+}
+if (bad) atomic_fetch_add_explicit((device atomic_uint*)mismatches, 1u, memory_order_relaxed);
+""",
+        header: header + preTilePackHelpers)
+
+    /// `repackPreTile2Kernel` with a `[numTiles, SK, 4]` record: word 0 holds the same step tags,
+    /// words 1...3 hold byte j = E ^ (base + 15) for a fallback-tagged step j < 12 whose escapes
+    /// all have exponent E (else 0).
+    private static let repackPreTile2InlineKernel = MLXFast.metalKernel(
+        name: "inkling2_bytes_rows_repack_pretile2_inline",
+        inputNames: ["packed", "tileRows", "prm", "original"],
+        outputNames: ["tiled", "escMask"],
+        source: """
+const uint numTiles = prm[0], nsb = prm[1], sk = prm[2], step = thread_position_in_grid.x >> 5;
+if (step >= numTiles * nsb) return;
+const uint lane = thread_position_in_grid.x & 31u, tile = step / nsb, s = step % nsb;
+uint4 a; uint2 b;
+const bool anyE = bytes_pack_pre2_lane(packed, tileRows, nsb, tile, s, lane, a, b);
+device uint* dst = tiled + size_t(step) * 192u;
+((device uint4*)dst)[lane] = a; ((device uint2*)(dst + 128u))[lane] = b;
+if (anyE) {
+    const uint bits = nsb <= 10u * sk ? 3u : (nsb <= 16u * sk ? 2u : 1u);
+    const uint tag = bits == 1u ? 1u : ink2_step_tag(original, tileRows, nsb, tile, s, lane, prm[3], bits);
+    uint row0, row1, sub, c0, c1, myMin, myMax;
+    bytes_pre2_lane_codes(packed, tileRows, nsb, tile, s, lane, row0, row1, sub, c0, c1);
+    bytes_pre2_esc_bounds(original, row0, row1, nsb, s, sub, c0, c1, myMin, myMax);
+    const uint gMin = simd_min(myMin), gMax = simd_max(myMax), j = s / sk;
+    device uint* rec = escMask + size_t(tile * sk + (s % sk)) * 4u;
+    if (lane == 0u && tag != 0u)
+        atomic_fetch_or_explicit((device atomic_uint*)rec, tag << (j * bits), memory_order_relaxed);
+    if (lane == 0u && tag == (1u << bits) - 1u && gMin == gMax && j < 12u)
+        atomic_fetch_or_explicit((device atomic_uint*)(rec + 1u + (j >> 2)),
+            ((gMin ^ (prm[3] + 15u)) & 0xFFu) << ((j & 3u) << 3), memory_order_relaxed);
+}
+""",
+        header: header + preTilePackHelpers)
+
+    /// Verifies `repackPreTile2InlineKernel`: every word, tag and hint byte, and every weight the hot
+    /// kernels decode without the table search, bit for bit against `original`.
+    private static let verifyPreTile2InlineKernel = MLXFast.metalKernel(
+        name: "inkling2_bytes_rows_verify_pretile2_inline",
+        inputNames: ["tiled", "escMask", "packed", "tileRows", "prm", "original"],
+        outputNames: ["mismatches"],
+        source: """
+const uint numTiles = prm[0], nsb = prm[1], sk = prm[2], step = thread_position_in_grid.x >> 5;
+if (step >= numTiles * nsb) return;
+const uint lane = thread_position_in_grid.x & 31u, tile = step / nsb, s = step % nsb;
+uint4 ea; uint2 eb;
+const bool anyE = bytes_pack_pre2_lane(packed, tileRows, nsb, tile, s, lane, ea, eb);
+const device uint* tp = tiled + size_t(step) * 192u;
+const uint4 a = ((const device uint4*)tp)[lane]; const uint2 b = ((const device uint2*)(tp + 128u))[lane];
+bool bad = (any(a != ea) || any(b != eb));
+#if INK2_QKV_Q67_ROT
+{
+    const uint qid = lane >> 2, fm = (qid & 4u) + ((lane >> 1) & 3u), sub = (qid & 2u) | (lane & 1u);
+    const device uint* s0 = packed + (size_t(tileRows[tile * 2u] + fm) * nsb + s) * 12u;
+    const device uint* s1 = packed + (size_t(tileRows[tile * 2u + 1u] + fm) * nsb + s) * 12u;
+    if (!bytes_verify_pre8_decode(*((const device uint2*)(s0 + sub * 2u)), s0[8u + sub], a.x, a.y, a.z)
+        || !bytes_verify_pre8_decode(*((const device uint2*)(s1 + sub * 2u)), s1[8u + sub], a.w, b.x, b.y)) {
+        bad = true;
+    }
+}
+#endif
+uint row0, row1, sub, c0, c1, myMin, myMax;
+bytes_pre2_lane_codes(packed, tileRows, nsb, tile, s, lane, row0, row1, sub, c0, c1);
+bytes_pre2_esc_bounds(original, row0, row1, nsb, s, sub, c0, c1, myMin, myMax);
+const uint gMin = simd_min(myMin), gMax = simd_max(myMax);
+const uint bits = nsb <= 10u * sk ? 3u : (nsb <= 16u * sk ? 2u : 1u);
+const uint search = (1u << bits) - 1u, base = prm[3], base15 = base + 15u, j = s / sk;
+const device uint* rec = escMask + size_t(tile * sk + (s % sk)) * 4u;
+const uint tag = (rec[0] >> (j * bits)) & search;
+const uint hint = j < 12u ? ((rec[1u + (j >> 2)] >> ((j & 3u) << 3)) & 0xFFu) : 0u;
+const uint wantHint = (anyE && tag == search && gMin == gMax && j < 12u) ? ((gMin ^ base15) & 0xFFu) : 0u;
+if (lane == 0u && (hint != wantHint || (!anyE && tag != 0u) || (bits == 1u && tag != uint(anyE)))) bad = true;
+// Same correction as bytes_pre_mma_2x_inl. Code-15 weights of a search step come from the table.
+const uint correction = tag == 0u ? 0u : bytes_pre_inline_correction(tag, search, uint3(rec[1], rec[2], rec[3]), j, base15);
+for (uint h = 0; h < 2u; ++h) {
+    const uint row = h == 0u ? row0 : row1, codes = h == 0u ? c0 : c1;
+    const uint4 p = h == 0u ? bytes_pre_decode_row(a.x, a.y, a.z, (base * 0x10001u) << 7, correction)
+                            : bytes_pre_decode_row(a.w, b.x, b.y, (base * 0x10001u) << 7, correction);
+    for (uint t = 0; t < 8u; ++t) {
+        const uint code = (codes >> ((t >> 1u) * 4u + (t & 1u) * 16u)) & 15u;
+        const uint got = (p[t >> 1u] >> ((t & 1u) << 4u)) & 0xFFFFu;
+        const bool searched = code == 15u && tag != 0u && correction == 0u;
+        if (!searched && got != uint(original[(size_t(row) * nsb + s) * 32u + sub * 8u + t])) bad = true;
     }
 }
 if (bad) atomic_fetch_add_explicit((device atomic_uint*)mismatches, 1u, memory_order_relaxed);
@@ -1445,19 +1624,44 @@ const int lr = min(count, max(1, FLAT_PAIRS ? ink2_load_live_rows(liveRows) : li
 const int sizes[8] = {N0, N1, N2, N3, N4, N5, N6, N7};
 const int sources[8] = {X0, X1, X2, X3, X4, X5, X6, X7};
 const int gtile = int(threadgroup_position_in_grid.x);
-int tile = gtile, seg = 0, col = 0;
-for (; seg < NSEG - 1; seg++) {
-    const int tiles = (sizes[seg] + 15) / 16;
-    if (tile < tiles) break;
-    tile -= tiles; col += sizes[seg];
+// Attention has one possible half tile, at the end of the sink segment.
+// Every later packed tile is shifted by exactly the same padding amount.
+constexpr bool LINEAR = (NSEG == 6 || NSEG == 8)
+    && (N0 % 16 == 0) && (N1 % 16 == 0) && (N2 % 8 == 0)
+    && (N3 % 16 == 0) && (N4 % 16 == 0) && (N5 % 16 == 0)
+    && (NSEG == 6 || ((N6 % 16 == 0) && (N7 % 16 == 0)))
+    && X0 == X1 && X1 == X2 && X2 == X3
+    && (NSEG == 6 || (X4 == X5 && X6 == X7));
+constexpr int SINK_END = N0 + N1 + N2;
+constexpr int PAD = N2 % 16;
+const int gridCol = gtile * 16;
+const int channel = gridCol - (gridCol >= SINK_END ? PAD : 0);
+const bool duplicate = PAD != 0 && gridCol == SINK_END - 8;
+int col = 0, nb0 = 0, srcId = 0;
+uint d1;
+if constexpr (LINEAR) {
+    col = channel;
+    d1 = duplicate ? 0u : 8u;
+    const int key = SINK_END + N3;
+    const int val = key + N4 + (NSEG == 8 ? N5 : 0);
+    srcId = channel < key ? X0 : (channel < val ? X4 : (NSEG == 8 ? X6 : X5));
+} else {
+    int tile = gtile, seg = 0;
+    for (; seg < NSEG - 1; seg++) {
+        const int tiles = (sizes[seg] + 15) / 16;
+        if (tile < tiles) break;
+        tile -= tiles;
+        col += sizes[seg];
+    }
+    const int nseg = sizes[seg], first0 = tile * 16;
+    nb0 = min(first0, nseg - 8);
+    d1 = uint(((first0 + 8 < nseg) ? min(first0 + 8, nseg - 8) : nb0) - nb0);
+    srcId = sources[seg];
 }
-const int nseg = sizes[seg], first0 = tile * 16, nb0 = min(first0, nseg - 8);
-const uint d1 = uint(((first0 + 8 < nseg) ? min(first0 + 8, nseg - 8) : nb0) - nb0);
 const uint qid = lane >> 2, fm = (qid & 4u) + ((lane >> 1) & 3u), fn = ((qid & 2u) << 1) + ((lane & 1u) << 1);
 const uint sh = (fm & 1u) ? 16u : 0u;
 const uint sub = fn >> 1, xoff = (fm >> 1) * 8u;
 const uint wrow0 = uint(col + nb0) + fm;
-const int srcId = sources[seg];
 const device T* xsel = FLAT_PAIRS ? x0 + size_t(srcId) * 4u * uint(K)
     : (srcId == 0 ? x0 : srcId == 1 ? x1 : x2);
 const device T* xP = xsel + min(sub, uint(lr - 1)) * uint(K) + xoff + uint(ks) * 32u;
@@ -1471,7 +1675,14 @@ const device uint4* pairInput = (const device uint4*)(xsel + (PAIRED_X && fn != 
     + uint(ks) * 8u + fm;
 constexpr uint STEP_BITS = NSB <= 10 * SK ? 3u : (NSB <= 16 * SK ? 2u : 1u);
 constexpr uint SEARCH_TAG = (1u << STEP_BITS) - 1u;
-uint em = escMask[gtile * SK + ks];
+uint em;
+uint3 escHints = uint3(0u);
+if constexpr (INLINE_ESC) {
+    const uint4 rec = ((const device uint4*)escMask)[gtile * SK + ks];
+    em = rec.x; escHints = rec.yzw;
+} else {
+    em = escMask[gtile * SK + ks];
+}
 // Preserve all MMA operations. Only the first three output columns of
 // each 8x8 fragment are consumed on the paired three-row kernel.
 constexpr int STRIDE = SEG_COMPACT == 1 ? 48 : (SEG_COMPACT == 2 ? 64 : 128);
@@ -1505,7 +1716,12 @@ if (ks < NSB) {
             vb = xDelta == 0u ? ub : as_type<bfloat4>(ushort4((*((const device uint4*)(xp0 + xDelta))) >> sh));
             xp0 += SK * 32u;
         }
-        bytes_pre_mma_2x(a0, a1, wA, wB, em & SEARCH_TAG, SEARCH_TAG, esc, offs, wrow0, d1, uint(s) * 32u + sub * 8u, B2, ub, vb);
+        if constexpr (INLINE_ESC) {
+            bytes_pre_mma_2x_inl(a0, a1, wA, wB, em & SEARCH_TAG, SEARCH_TAG, escHints, uint(s) / uint(SK), uint(BASE) + 15u,
+                esc, offs, wrow0, d1, uint(s) * 32u + sub * 8u, B2, ub, vb);
+        } else {
+            bytes_pre_mma_2x(a0, a1, wA, wB, em & SEARCH_TAG, SEARCH_TAG, esc, offs, wrow0, d1, uint(s) * 32u + sub * 8u, B2, ub, vb);
+        }
         wA = nA; wB = nB; em >>= STEP_BITS;
     }
 }
@@ -1523,33 +1739,41 @@ if constexpr (SEG_COMPACT == 1) {
         }
     }
 } else if constexpr (SEG_COMPACT == 2) {
-    // Retain one padding column for aligned writes of two floats.
+    // Retain aligned pairs but exchange their order for the second
+    // octet. The consumer sees all 32 distinct bank indices.
     if (fn < 4u) {
         const uint at = fm * 4u + fn;
         *((threadgroup float2*)(mine + at)) = float2(a0.thread_elements()[0], a0.thread_elements()[1]);
-        *((threadgroup float2*)(mine + at + 32u)) = float2(a1.thread_elements()[0], a1.thread_elements()[1]);
+        *((threadgroup float2*)(mine + (at ^ 2u) + 32u)) = float2(a1.thread_elements()[0], a1.thread_elements()[1]);
     }
 } else {
     simdgroup_store(a0, mine, 8); simdgroup_store(a1, mine + 64, 8);
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
 const int countE = min(PAIRED_X ? 3 : int(x0_shape[0]), max(1, liveRows[0]));
-int tileE = int(threadgroup_position_in_grid.x), segE = 0, colE = 0;
-for (; segE < NSEG - 1; segE++) {
-    const int tiles = (sizes[segE] + 15) / 16;
-    if (tileE < tiles) break;
-    tileE -= tiles; colE += sizes[segE];
+int colE = 0, nsegE = 0, first0E = 0;
+if constexpr (LINEAR) {
+    colE = channel;
+    nsegE = duplicate ? 8 : 16;
+} else {
+    int tileE = int(threadgroup_position_in_grid.x), segE = 0;
+    for (; segE < NSEG - 1; segE++) {
+        const int tiles = (sizes[segE] + 15) / 16;
+        if (tileE < tiles) break;
+        tileE -= tiles; colE += sizes[segE];
+    }
+    nsegE = sizes[segE];
+    first0E = tileE * 16;
 }
-const int nsegE = sizes[segE], first0E = tileE * 16;
 constexpr int OUTPUTS = SEG_COMPACT == 0 ? 128 : 48;
 for (int e = int(thread_index_in_threadgroup); e < OUTPUTS; e += int(threads_per_threadgroup.x)) {
     const int h = SEG_COMPACT == 0 ? (e >> 6) : ((e >> 3) & 1);
     const int nl = e & 7, c = SEG_COMPACT == 0 ? ((e & 63) >> 3) : (e >> 4);
     const int first = first0E + h * 8;
     if (c >= countE || first >= nsegE) continue;
-    const int nb = min(first, nsegE - 8), n = nb + nl;
-    if (n < first || n >= nsegE) continue;
-    const int at = SEG_COMPACT == 1 ? e : (SEG_COMPACT == 2 ? h * 32 + nl * 4 + c : h * 64 + nl * 8 + c);
+    const int nb = LINEAR ? first : min(first, nsegE - 8), n = nb + nl;
+    if (!LINEAR && (n < first || n >= nsegE)) continue;
+    const int at = SEG_COMPACT == 1 ? e : (SEG_COMPACT == 2 ? h * 32 + nl * 4 + (c ^ (h << 1)) : h * 64 + nl * 8 + c);
     float v = buf[at]; for (int s = 1; s < SK; s++) v += buf[s * STRIDE + at];
     out[size_t(c) * NTOT + colE + n] = static_cast<OT>(v);
 }
@@ -1629,25 +1853,51 @@ threadgroup uint tg_uniq[33];
 if (tid < 32u) {
     const uint activeLen = min(uint(PRED_LEN >> 3), uint(max(1, predLiveRows[0]))) * 8u;
     const uint my_eid = (tid < activeLen) ? min(uint(predIds[tid]), uint(NUM_EXPERTS - 1)) : 0xFFFFu;
-    tg_eid[tid] = my_eid;
-    simdgroup_barrier(mem_flags::mem_threadgroup);
     uint my_key = 0u;
-    if (tid < activeLen) {
-        uint rmask = 0u, best_k = 7u, rbonus = 0u, first_j = 32u, first_r = 3u;
-        for (uint j = 0u; j < activeLen; j++) {
-            if (tg_eid[j] == my_eid) {
-                const uint jr = j >> 3u, jk = j & 7u;
-                rmask |= (1u << jr);
-                if (jk < best_k) best_k = jk;
-                rbonus += (8u - jk);
-                if (first_j == 32u) { first_j = j; first_r = jr; }
-            }
+    if constexpr (NUM_EXPERTS > 0 && NUM_EXPERTS <= 128) {
+        // Seven bit planes resolve equal expert IDs in all active slots.
+        // Each live bit is initially present, including slot 31 when live.
+        uint matches = uint(simd_vote::vote_t(simd_ballot(tid < activeLen)));
+        #pragma unroll
+        for (uint j = 0u; j < 7u; j++) {
+            const bool set = ((my_eid >> j) & 1u) != 0u;
+            const uint bits = uint(simd_vote::vote_t(simd_ballot(set)));
+            matches &= set ? bits : ~bits;
         }
-        if (first_j == tid) {
-            const uint sup = uint(popcount(rmask));
+        if (tid < activeLen && ctz(matches) == tid) {
+            // Compress the four slot bytes to one bit per nonempty row.
+            const uint q = (matches | (matches >> 4u)) & 0x0f0f0f0fu;
+            const uint sup = uint(popcount((q + 0x0f0f0f0fu) & 0x10101010u));
+            const uint both = matches | (matches >> 16u);
+            const uint best_k = ctz(both | (both >> 8u));
+            const uint bonus = 8u * uint(popcount(matches))
+                - uint(popcount(matches & 0xaaaaaaaau))
+                - 2u * uint(popcount(matches & 0xccccccccu))
+                - 4u * uint(popcount(matches & 0xf0f0f0f0u));
             const uint score = (sup << 16u) | ((7u - best_k) << 8u)
-                | (min(rbonus, 31u) << 3u) | (3u - first_r);
+                | (min(bonus, 31u) << 3u) | (3u - (tid >> 3u));
             my_key = (score << 5u) | (31u - tid);
+        }
+    } else {
+        tg_eid[tid] = my_eid;
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < activeLen) {
+            uint rmask = 0u, best_k = 7u, rbonus = 0u, first_j = 32u, first_r = 3u;
+            for (uint j = 0u; j < activeLen; j++) {
+                if (tg_eid[j] == my_eid) {
+                    const uint jr = j >> 3u, jk = j & 7u;
+                    rmask |= (1u << jr);
+                    if (jk < best_k) best_k = jk;
+                    rbonus += (8u - jk);
+                    if (first_j == 32u) { first_j = j; first_r = jr; }
+                }
+            }
+            if (first_j == tid) {
+                const uint sup = uint(popcount(rmask));
+                const uint score = (sup << 16u) | ((7u - best_k) << 8u)
+                    | (min(rbonus, 31u) << 3u) | (3u - first_r);
+                my_key = (score << 5u) | (31u - tid);
+            }
         }
     }
     uint count = 0u;
@@ -1992,7 +2242,7 @@ if constexpr (PAREPI) {
 constexpr int NSB = K / 32;
 constexpr uint B2 = (uint(BASE) * 0x10001u) << 7;
 const uint lane = thread_index_in_simdgroup;
-const int ks = int(simdgroup_index_in_threadgroup), count = PREPACKED ? prod_shape[0] : att_shape[0];
+const int ks = int(simdgroup_index_in_threadgroup), count = O_COMPACT ? 3 : (PREPACKED ? prod_shape[0] : att_shape[0]);
 const int lr = min(count, max(1, liveRows[0]));
 const int gtile = int(threadgroup_position_in_grid.x);
 const int first0 = gtile * 16;
@@ -2001,7 +2251,14 @@ const uint sub = fn >> 1;
 const uint wrow0 = uint(first0) + fm;
 constexpr uint STEP_BITS = NSB <= 10 * SK ? 3u : (NSB <= 16 * SK ? 2u : 1u);
 constexpr uint SEARCH_TAG = (1u << STEP_BITS) - 1u;
-uint em = escMask[gtile * SK + ks];
+uint em;
+uint3 escHints = uint3(0u);
+if constexpr (INLINE_ESC) {
+    const uint4 rec = ((const device uint4*)escMask)[gtile * SK + ks];
+    em = rec.x; escHints = rec.yzw;
+} else {
+    em = escMask[gtile * SK + ks];
+}
 constexpr int O_STRIDE = O_COMPACT ? 48 : 128;
 constexpr int O_ROW_STEP = O_COMPACT ? 16 : 1;
 threadgroup float buf[SK * O_STRIDE];
@@ -2009,14 +2266,25 @@ threadgroup float buf[SK * O_STRIDE];
 float4 oh_c4 = float4(0.0f);
 float oh_hv = 0.0f;
 bfloat oh_hh[3] = {bfloat(0), bfloat(0), bfloat(0)};
-if constexpr (PAREPI && OHOIST) {
+constexpr bool O_WAVE = O_COMPACT && OHOIST && PAREPI && SK == 8;
+const int outCh = int(lane & 7u);
+const int token = int(lane >> 3u);
+const int waveN = first0 + 8 * ks + outCh;
+if constexpr (O_WAVE) {
+    // All three history rows exist, even if only one new token is live.
+    if (ks < 2 && token < 3) {
+        oh_c4 = ((const device float4*)cw)[waveN];
+        oh_hh[0] = ap[int64_t(waveN) * ap_strides[2] + int64_t(token) * ap_strides[1]];
+        if (!BOUNDARY && token < lr) oh_hv = float(hid[size_t(token) * N + waveN]);
+    }
+} else if constexpr (PAREPI && OHOIST) {
     const int tid0 = int(thread_index_in_threadgroup);
     if (tid0 < 16 * lr) {
         const int r = tid0 / 16, n = first0 + (tid0 - r * 16);
-        const int L = LC > 0 ? LC : int(lp[0]);
+        const int L = O_COMPACT ? 3 : (LC > 0 ? LC : int(lp[0]));
         const bool sib = (L == 3) && (lp[1] != 0.0f);
-        const int b = LC == 1 ? r : (r / L);
-        const int t = LC == 1 ? 0 : (r % L);
+        const int b = O_COMPACT ? 0 : (LC == 1 ? r : (r / L));
+        const int t = O_COMPACT ? r : (LC == 1 ? 0 : (r % L));
         oh_c4 = ((const device float4*)cw)[n];
         oh_hv = BOUNDARY ? 0.0f : float(hid[size_t(r) * N + n]);
         const int64_t eb = b * ap_strides[0] + int64_t(n) * ap_strides[2];
@@ -2047,7 +2315,12 @@ if (ks < NSB) {
             const uint4 xy = *pairAtt; pairAtt += SK * 8u;
             const bfloat4 ub = as_type<bfloat4>(ushort4(xy));
             const bfloat4 vb = as_type<bfloat4>(ushort4(xy >> 16u));
-            bytes_pre_mma_2x(a0, a1, wA, wB, em & SEARCH_TAG, SEARCH_TAG, esc, offs, wrow0, 8u, uint(s) * 32u + sub * 8u, B2, ub, vb);
+            if constexpr (INLINE_ESC) {
+                bytes_pre_mma_2x_inl(a0, a1, wA, wB, em & SEARCH_TAG, SEARCH_TAG, escHints, uint(s) / uint(SK), uint(BASE) + 15u,
+                    esc, offs, wrow0, 8u, uint(s) * 32u + sub * 8u, B2, ub, vb);
+            } else {
+                bytes_pre_mma_2x(a0, a1, wA, wB, em & SEARCH_TAG, SEARCH_TAG, esc, offs, wrow0, 8u, uint(s) * 32u + sub * 8u, B2, ub, vb);
+            }
             wA = nA; wB = nB; em >>= STEP_BITS;
         }
     } else {
@@ -2072,7 +2345,12 @@ if (ks < NSB) {
             }
             bfloat4 ub, vb;
             bytes_load_og_bf16<SHUF, PREGATED>(att, prod, aBase, pBase, a0Base, a1Base, p0Base, p1Base, sameR, sh, src01, s, ub, vb);
-            bytes_pre_mma_2x(a0, a1, wA, wB, em & SEARCH_TAG, SEARCH_TAG, esc, offs, wrow0, 8u, uint(s) * 32u + sub * 8u, B2, ub, vb);
+            if constexpr (INLINE_ESC) {
+                bytes_pre_mma_2x_inl(a0, a1, wA, wB, em & SEARCH_TAG, SEARCH_TAG, escHints, uint(s) / uint(SK), uint(BASE) + 15u,
+                    esc, offs, wrow0, 8u, uint(s) * 32u + sub * 8u, B2, ub, vb);
+            } else {
+                bytes_pre_mma_2x(a0, a1, wA, wB, em & SEARCH_TAG, SEARCH_TAG, esc, offs, wrow0, 8u, uint(s) * 32u + sub * 8u, B2, ub, vb);
+            }
             wA = nA; wB = nB; em >>= STEP_BITS;
         }
     }
@@ -2095,15 +2373,53 @@ if constexpr (O_COMPACT) {
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
 const int tid = int(thread_index_in_threadgroup);
-if constexpr (PAREPI) {
+if constexpr (O_WAVE) {
+    // Two SIMD groups own eight channels each. Each 8-lane row has one
+    // old value and one new value. Reduce the new value exactly once.
+    if (ks < 2) {
+        bfloat cur = bfloat(0);
+        if (token < lr) {
+            const int at = token * 16 + ks * 8 + outCh;
+            float v = buf[at];
+            #pragma unroll
+            for (int s = 1; s < SK; ++s) v += buf[s * O_STRIDE + at];
+            cur = static_cast<bfloat>(v);
+        }
+        const uint bits = as_type<uint>(bfloat2(oh_hh[0], cur));
+        const bfloat2 a = as_type<bfloat2>(simd_shuffle(bits, ushort(outCh)));
+        const bfloat2 b = as_type<bfloat2>(simd_shuffle(bits, ushort(outCh + 8)));
+        const bfloat2 c = as_type<bfloat2>(simd_shuffle(bits, ushort(outCh + 16)));
+        if (token < lr) {
+            const bool first = token == 0;
+            const bool third = token == 2 && lp[1] == 0.0f;
+            const bfloat h0 = first ? a.x : (third ? c.x : b.x);
+            const bfloat h1 = first ? b.x : (third ? a.y : c.x);
+            const bfloat h2 = first ? c.x : (third ? b.y : a.y);
+            float acc = fma(float(h0), oh_c4.x, 0.0f);
+            acc = fma(float(h1), oh_c4.y, acc);
+            acc = fma(float(h2), oh_c4.z, acc);
+            const float now = float(cur);
+            acc = fma(now, oh_c4.w, acc);
+            float y = (acc + now) * (1.0f / metal::precise::sqrt(5.0f));
+            if constexpr (RR) { y = float(static_cast<bfloat>(y)); }
+            res[size_t(token) * N + waveN] = BOUNDARY ? y : oh_hv + y;
+            if (CAP || token == 2) {
+                const size_t base = size_t(CAP ? token : 0) * 3;
+                an[(base + 0) * N + waveN] = h1;
+                an[(base + 1) * N + waveN] = h2;
+                an[(base + 2) * N + waveN] = cur;
+            }
+        }
+    }
+} else if constexpr (PAREPI) {
     constexpr int NC = 16;
     if (tid < NC * lr) {
         const int r = tid / NC, cl = tid - r * NC;
         const int h = cl >> 3, nl = cl & 7, n = first0 + cl;
-        const int L = LC > 0 ? LC : int(lp[0]);
+        const int L = O_COMPACT ? 3 : (LC > 0 ? LC : int(lp[0]));
         const bool sib = (L == 3) && (lp[1] != 0.0f);
-        const int b = LC == 1 ? r : (r / L);
-        const int t = LC == 1 ? 0 : (r % L);
+        const int b = O_COMPACT ? 0 : (LC == 1 ? r : (r / L));
+        const int t = O_COMPACT ? r : (LC == 1 ? 0 : (r % L));
         const int baseAt = O_COMPACT ? cl : h * 64 + nl * 8;
         const float4 c4 = OHOIST ? oh_c4 : ((const device float4*)cw)[n];
         const float norm = 1.0f / metal::precise::sqrt(5.0f);
@@ -2147,15 +2463,15 @@ if constexpr (PAREPI) {
     const int h = tid >> 3, nl = tid & 7, n = first0 + tid;
     const float4 c4 = ((const device float4*)cw)[n];
     const float norm = 1.0f / metal::precise::sqrt(5.0f);
-    const int L = LC > 0 ? LC : int(lp[0]);
+    const int L = O_COMPACT ? 3 : (LC > 0 ? LC : int(lp[0]));
     const bool sib = (L == 3) && (lp[1] != 0.0f);
     const int64_t aps0 = ap_strides[0], aps1 = ap_strides[1], aps2 = ap_strides[2];
     const int baseAt = h * 64 + nl * 8;
     bfloat h0 = bfloat(0), h1 = bfloat(0), h2 = bfloat(0);
     bfloat sh0 = bfloat(0), sh1 = bfloat(0), sh2 = bfloat(0);
     for (int r = 0; r < lr; r++) {
-        const int b = LC == 1 ? r : (r / L);
-        const int t = LC == 1 ? 0 : (r % L);
+        const int b = O_COMPACT ? 0 : (LC == 1 ? r : (r / L));
+        const int t = O_COMPACT ? r : (LC == 1 ? 0 : (r % L));
         if (t == 0) {
             const int64_t eb = b * aps0 + int64_t(n) * aps2;
             h0 = ap[eb]; h1 = ap[eb + aps1]; h2 = ap[eb + 2 * aps1];
@@ -2381,6 +2697,14 @@ public enum Inkling2BytesProjection {
     static let segPreEnabled: Bool = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SEG_PRE"]?
             .lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+    /// `DARKBLOOM_INKLING2_PRE_ESC_INLINE=0` keeps the one-word step-tag `preEscMask`. Default ON: banks
+    /// with `NSB <= SK * 12` also store one exponent byte per step, so a fallback-tagged step whose escapes
+    /// share one exponent takes the carry correction instead of the table search (0-ULP, GPU-verified at load).
+    static let preEscInlineEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PRE_ESC_INLINE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
     }()
     /// `DARKBLOOM_INKLING2_QKV_Q67_ROT=0` disables Q67 sign+mantissa rotation in pre8 pack/unpack
@@ -2875,6 +3199,7 @@ public enum Inkling2BytesProjection {
             ("T", DType.bfloat16), ("OT", outType), ("K", k), ("SK", sk),
             ("NSEG", segments.count), ("NTOT", total), ("BASE", bank.base),
             ("SHUF", shuf), ("PAIRED_X", paired), ("FLAT_PAIRS", flatPairs), ("SEG_COMPACT", compact),
+            ("INLINE_ESC", bank.preEscInline),
         ]
         for i in 0 ..< 8 {
             template.append(("N\(i)", i < sizes.count ? sizes[i] : 8))
@@ -3032,7 +3357,8 @@ public enum Inkling2BytesProjection {
             let key = LaunchKey(
                 kind: hasTouch ? 17 : 7, k: k, rows: rows, total: total, base: bank.base, sk: sk,
                 sizesHash: sizesHash, sourcesHash: sourcesHash,
-                flags: (outType == .float32 ? 1 : 0) + (shuf ? 16 : 0) + (paired ? 32 : 0) + (segments.count << 12))
+                flags: (outType == .float32 ? 1 : 0) + (shuf ? 16 : 0) + (paired ? 32 : 0)
+                    + (bank.preEscInline ? 64 : 0) + (segments.count << 12))
             let launch = launches.launch(key) {
                 preparePreProduct(
                     segments: segments, sizes: sizes, k: k, sk: sk, rows: rows, total: total,
@@ -3225,6 +3551,7 @@ public enum Inkling2BytesProjection {
                 | (parRows ? 1 << 23 : 0)
                 | (prepacked ? 1 << 24 : 0)
                 | (oProjEpilogueHoist ? 1 << 25 : 0)
+                | (bank.preEscInline ? 1 << 26 : 0)
             let key = LaunchKey(
                 kind: hasTouch ? 18 : 11, k: k, rows: rows, total: n, base: bank.base, sk: sk,
                 sizesHash: pntot, sourcesHash: offset, flags: flags)
@@ -3242,7 +3569,7 @@ public enum Inkling2BytesProjection {
                         ("LC", lc), ("RR", referenceRounding), ("PAREPI", parRows),
                         ("BOUNDARY", boundary), ("CAP", capture), ("PREGATED", pregated),
                         ("PREPACKED", prepacked), ("OHOIST", oProjEpilogueHoist),
-                        ("O_COMPACT", compact),
+                        ("O_COMPACT", compact), ("INLINE_ESC", bank.preEscInline),
                     ],
                     grid: (tiles * 32 * sk, 1, 1), threadGroup: (32 * sk, 1, 1),
                     outputShapes: [[rows, n], [outStateRows, 3, n]],
