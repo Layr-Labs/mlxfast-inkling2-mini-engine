@@ -5851,48 +5851,34 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                     const uint m1 = (PAIRS > 32 && int(tid) < E)
                         ? atomic_load_explicit(&ink2_mhi[tid], memory_order_relaxed) : 0u;
                     const int cnt = int(popcount(m0)) + int(popcount(m1));
-                    const int p_ex = simd_prefix_exclusive_sum(cnt);
-                    int p_off = p_ex;
-                    int i_off = 0;
-                    int nitems = 0;
-                    if constexpr (DESC_ITEMS) {
-                        const int bkt = (cnt >= 4) ? 0 : (cnt == 3 ? 1 : (cnt == 2 ? 2 : 3));
-                        const uint bmask = (int(tid) < E && cnt > 0) ? (1u << uint(bkt * 8)) : 0u;
-                        const uint bex = simd_prefix_exclusive_sum(bmask);
-                        if (sg < NSG_E && lane == 31) {
-                            ink2_sgp[sg] = p_ex + cnt;
-                            ink2_sgi[sg] = int(bex + bmask);
-                        }
-                        threadgroup_barrier(mem_flags::mem_threadgroup);
-                        uint bprev = 0u, btot = 0u;
-                        #pragma unroll
-                        for (int s = 0; s < NSG_E; s++) {
-                            p_off += (s < sg) ? ink2_sgp[s] : 0;
-                            const uint sv = uint(ink2_sgi[s]);
-                            bprev += (s < sg) ? sv : 0u;
-                            btot += sv;
-                        }
-                        const uint c0 = btot & 0xFFu, c1 = (btot >> 8) & 0xFFu;
-                        const uint c2 = (btot >> 16) & 0xFFu, c3 = (btot >> 24) & 0xFFu;
-                        nitems = int(c0 + c1 + c2 + c3);
-                        const uint bbase = (bkt == 0) ? 0u : (bkt == 1 ? c0 : (bkt == 2 ? (c0 + c1) : (c0 + c1 + c2)));
-                        i_off = int(bbase + (((bprev + bex) >> uint(bkt * 8)) & 0xFFu));
-                    } else {
-                        const int act = cnt > 0 ? 1 : 0;
-                        const int i_ex = simd_prefix_exclusive_sum(act);
-                        if (sg < NSG_E && lane == 31) {
-                            ink2_sgp[sg] = p_ex + cnt;
-                            ink2_sgi[sg] = i_ex + act;
-                        }
-                        threadgroup_barrier(mem_flags::mem_threadgroup);
-                        i_off = i_ex;
-                        #pragma unroll
-                        for (int s = 0; s < NSG_E; s++) {
-                            p_off += (s < sg) ? ink2_sgp[s] : 0;
-                            i_off += (s < sg) ? ink2_sgi[s] : 0;
-                            nitems += ink2_sgi[s];
-                        }
+                    // BM_PLAN has at most 64 pairs. Along any prefix, counts
+                    // for multiplicities >=4, 3, 2 and 1 are bounded by
+                    // 16, 21, 32 and 64. Use 5, 5, 6 and 7 bits above the
+                    // low 7 bits holding pair count. No field can carry.
+                    const int bkt = DESC_ITEMS ? (cnt >= 4 ? 0 : (cnt == 3 ? 1 : (cnt == 2 ? 2 : 3))) : 3;
+                    const uint shift = (bkt == 0 ? 7u : (bkt == 1 ? 12u : (bkt == 2 ? 17u : 23u)));
+                    const uint packed = uint(cnt) + (cnt > 0 ? (1u << shift) : 0u);
+                    const uint localPrefix = simd_prefix_exclusive_sum(packed);
+                    if (sg < NSG_E && lane == 31) {
+                        ink2_sgp[sg] = int(localPrefix + packed);
                     }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    uint prior = localPrefix, totalCounts = 0u;
+                    #pragma unroll
+                    for (int s = 0; s < NSG_E; s++) {
+                        const uint groupCounts = uint(ink2_sgp[s]);
+                        prior += s < sg ? groupCounts : 0u;
+                        totalCounts += groupCounts;
+                    }
+                    const int p_off = int(prior & 127u);
+                    const uint c0 = (totalCounts >> 7) & 31u;
+                    const uint c1 = (totalCounts >> 12) & 31u;
+                    const uint c2 = (totalCounts >> 17) & 63u;
+                    const uint c3 = totalCounts >> 23;
+                    const int nitems = int(c0 + c1 + c2 + c3);
+                    const uint base = bkt == 0 ? 0u : (bkt == 1 ? c0 : (bkt == 2 ? c0 + c1 : c0 + c1 + c2));
+                    const uint fieldMask = bkt < 2 ? 31u : (bkt == 2 ? 63u : 127u);
+                    const int i_off = int(base + ((prior >> shift) & fieldMask));
                     if (int(tid) < E && cnt > 0) {
                         items[i_off * 3 + 0] = int(tid);
                         items[i_off * 3 + 1] = p_off;

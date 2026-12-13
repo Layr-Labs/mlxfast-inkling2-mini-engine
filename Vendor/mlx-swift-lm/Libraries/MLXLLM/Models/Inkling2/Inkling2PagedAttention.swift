@@ -390,13 +390,30 @@ public enum Inkling2PagedAttention {
     /// sinks it needs, 16 segments would pass Metal's 31 buffer slots.
     public static let fusedMaximumSegmentBindings = 8
 
-    /// Row-major contiguity check without copying MLX shape/stride arrays.
+    /// `DARKBLOOM_INKLING2_NEW_STRIDES_ONCE=0` restores the per-axis stride fetch
+    /// (each `strides` read builds a fresh `[Int]`); default reads them once per array.
+    static let stridesOnceEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_NEW_STRIDES_ONCE"] != "0"
+
+    /// Row-major contiguity check: strides are fetched at most once per array.
     private static func isRowContiguous(_ a: MLXArray) -> Bool {
         let nd = a.ndim
         var expected = 1
+        guard stridesOnceEnabled else {
+            for axis in stride(from: nd - 1, through: 0, by: -1) {
+                let dim = a.dim(axis)
+                if dim > 1 && a.strides[axis] != expected { return false }
+                expected *= max(dim, 1)
+            }
+            return true
+        }
+        var strides: [Int]? = nil
         for axis in stride(from: nd - 1, through: 0, by: -1) {
             let dim = a.dim(axis)
-            if dim > 1 && a.strides[axis] != expected { return false }
+            if dim > 1 {
+                if strides == nil { strides = a.strides }
+                if strides![axis] != expected { return false }
+            }
             expected *= max(dim, 1)
         }
         return true
@@ -1568,18 +1585,57 @@ public enum Inkling2PagedAttention {
         /// Shapes grow with batch composition and context; start over rather
         /// than keep every one.
         static let capacity = 4096
+        /// `DARKBLOOM_INKLING2_NEW_LAUNCH_MRU=0` disables the most-recent-launch
+        /// ring: decode alternates a few keys per layer kind, so a field-wise `==`
+        /// against them skips SipHash over the whole `Variant` on almost every call.
+        static let mruEnabled =
+            ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_NEW_LAUNCH_MRU"] != "0"
+        static let mruSlots = 8
+        private var mruKeys: [LaunchKey] = []
+        private var mruLaunches: [MLXFast.MLXFastKernel.Launch] = []
+        private var mruNext = 0
+
+        /// Caller holds `lock`. Returns the ring hit for `key`, if any.
+        private func mruLookup(_ key: LaunchKey) -> MLXFast.MLXFastKernel.Launch? {
+            for i in mruKeys.indices where mruKeys[i] == key { return mruLaunches[i] }
+            return nil
+        }
+
+        /// Caller holds `lock`. Records `key -> made`, replacing the oldest slot when full.
+        private func mruInsert(_ key: LaunchKey, _ made: MLXFast.MLXFastKernel.Launch) {
+            if mruKeys.count < Self.mruSlots {
+                mruKeys.append(key)
+                mruLaunches.append(made)
+            } else {
+                mruKeys[mruNext] = key
+                mruLaunches[mruNext] = made
+                mruNext = (mruNext + 1) % Self.mruSlots
+            }
+        }
 
         func launch(
             _ key: LaunchKey,
             _ prepare: (MLXFast.MLXFastKernel) -> MLXFast.MLXFastKernel.Launch
         ) -> MLXFast.MLXFastKernel.Launch {
-            if let made = lock.withLock({ launches[key] }) {
+            let mru = Self.mruEnabled
+            if let made = lock.withLock({ () -> MLXFast.MLXFastKernel.Launch? in
+                if mru, let hit = mruLookup(key) { return hit }
+                guard let made = launches[key] else { return nil }
+                if mru { mruInsert(key, made) }
+                return made
+            }) {
                 return made
             }
             let made = prepare(kernels.kernel(key.pass, key.variant))
             lock.withLock {
-                if launches.count >= Self.capacity { launches.removeAll(keepingCapacity: true) }
+                if launches.count >= Self.capacity {
+                    launches.removeAll(keepingCapacity: true)
+                    mruKeys.removeAll(keepingCapacity: true)
+                    mruLaunches.removeAll(keepingCapacity: true)
+                    mruNext = 0
+                }
                 launches[key] = made
+                if mru { mruInsert(key, made) }
             }
             return made
         }
