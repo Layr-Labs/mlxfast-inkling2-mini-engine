@@ -346,7 +346,7 @@ public final class Inkling2TextModel: Module {
             output = finalNorm(blocks: blocks, hidden: hidden, dtype: inputs.dtype)
         }
         if !capture.isEmpty, capture.contains(c.visitCount) { captured[c.visitCount] = output }
-        if isLongPrefill, let engine {
+        if isLongPrefill, let engine, !(Inkling2PrefillStep.active && Inkling2Diagnostics.section == nil) {
             Self.withPrefillLimits { engine.flushEarly(hidden: output) }
         }
         return (output, captured)
