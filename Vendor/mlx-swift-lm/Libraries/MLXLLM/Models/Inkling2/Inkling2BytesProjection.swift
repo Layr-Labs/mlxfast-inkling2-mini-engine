@@ -562,15 +562,20 @@ public final class Inkling2BytesRows: @unchecked Sendable {
                     p2 -= (((q2 + 0x00800080u) & 0x08000800u) >> 4u) * correction;
                     p3 -= (((q3 + 0x00800080u) & 0x08000800u) >> 4u) * correction;
                 } else {
-                    uint m = ((q0 & 0x0780u) == 0x0780u ? 1u : 0u) | ((q0 & 0x07800000u) == 0x07800000u ? 2u : 0u)
-                        | ((q1 & 0x0780u) == 0x0780u ? 4u : 0u) | ((q1 & 0x07800000u) == 0x07800000u ? 8u : 0u)
-                        | ((q2 & 0x0780u) == 0x0780u ? 16u : 0u) | ((q2 & 0x07800000u) == 0x07800000u ? 32u : 0u)
-                        | ((q3 & 0x0780u) == 0x0780u ? 64u : 0u) | ((q3 & 0x07800000u) == 0x07800000u ? 128u : 0u);
+                    // Sentinel carries from bit 10 to bit 11. Keep four sparse
+                    // bits at positions 8..11 in each half, in pair order.
+                    const uint bump = 0x00800080u, carry = 0x08000800u;
+                    uint m = (((q0 + bump) & carry) >> 3u)
+                        | (((q1 + bump) & carry) >> 2u)
+                        | (((q2 + bump) & carry) >> 1u)
+                        | ((q3 + bump) & carry);
                     if (__builtin_expect(m != 0u, 0)) {
                         do {
-                            const uint t = ctz(m); m &= m - 1u;
-                            const uint e = bytes_escape(esc, offs, row, k0 + t), p = t >> 1, sh = (t & 1u) << 4;
-                            const uint lm = ~(0x7F80u << sh), lv = (e << 7) << sh;
+                            const uint bit = ctz(m); m &= m - 1u;
+                            const uint p = bit & 3u, sh = bit & 16u;
+                            const uint t = 2u * p + (bit >> 4u);
+                            const uint e = bytes_escape(esc, offs, row, k0 + t);
+                        const uint lm = ~(0x7F80u << sh), lv = (e << 7) << sh;
                             if (p == 0u) p0 = (p0 & lm) | lv; else if (p == 1u) p1 = (p1 & lm) | lv;
                             else if (p == 2u) p2 = (p2 & lm) | lv; else p3 = (p3 & lm) | lv;
                         } while (m != 0u);
@@ -1445,19 +1450,44 @@ const int lr = min(count, max(1, FLAT_PAIRS ? ink2_load_live_rows(liveRows) : li
 const int sizes[8] = {N0, N1, N2, N3, N4, N5, N6, N7};
 const int sources[8] = {X0, X1, X2, X3, X4, X5, X6, X7};
 const int gtile = int(threadgroup_position_in_grid.x);
-int tile = gtile, seg = 0, col = 0;
-for (; seg < NSEG - 1; seg++) {
-    const int tiles = (sizes[seg] + 15) / 16;
-    if (tile < tiles) break;
-    tile -= tiles; col += sizes[seg];
+// Attention has one possible half tile, at the end of the sink segment.
+// Every later packed tile is shifted by exactly the same padding amount.
+constexpr bool LINEAR = (NSEG == 6 || NSEG == 8)
+    && (N0 % 16 == 0) && (N1 % 16 == 0) && (N2 % 8 == 0)
+    && (N3 % 16 == 0) && (N4 % 16 == 0) && (N5 % 16 == 0)
+    && (NSEG == 6 || ((N6 % 16 == 0) && (N7 % 16 == 0)))
+    && X0 == X1 && X1 == X2 && X2 == X3
+    && (NSEG == 6 || (X4 == X5 && X6 == X7));
+constexpr int SINK_END = N0 + N1 + N2;
+constexpr int PAD = N2 % 16;
+const int gridCol = gtile * 16;
+const int channel = gridCol - (gridCol >= SINK_END ? PAD : 0);
+const bool duplicate = PAD != 0 && gridCol == SINK_END - 8;
+int col = 0, nb0 = 0, srcId = 0;
+uint d1;
+if constexpr (LINEAR) {
+    col = channel;
+    d1 = duplicate ? 0u : 8u;
+    const int key = SINK_END + N3;
+    const int val = key + N4 + (NSEG == 8 ? N5 : 0);
+    srcId = channel < key ? X0 : (channel < val ? X4 : (NSEG == 8 ? X6 : X5));
+} else {
+    int tile = gtile, seg = 0;
+    for (; seg < NSEG - 1; seg++) {
+        const int tiles = (sizes[seg] + 15) / 16;
+        if (tile < tiles) break;
+        tile -= tiles;
+        col += sizes[seg];
+    }
+    const int nseg = sizes[seg], first0 = tile * 16;
+    nb0 = min(first0, nseg - 8);
+    d1 = uint(((first0 + 8 < nseg) ? min(first0 + 8, nseg - 8) : nb0) - nb0);
+    srcId = sources[seg];
 }
-const int nseg = sizes[seg], first0 = tile * 16, nb0 = min(first0, nseg - 8);
-const uint d1 = uint(((first0 + 8 < nseg) ? min(first0 + 8, nseg - 8) : nb0) - nb0);
 const uint qid = lane >> 2, fm = (qid & 4u) + ((lane >> 1) & 3u), fn = ((qid & 2u) << 1) + ((lane & 1u) << 1);
 const uint sh = (fm & 1u) ? 16u : 0u;
 const uint sub = fn >> 1, xoff = (fm >> 1) * 8u;
 const uint wrow0 = uint(col + nb0) + fm;
-const int srcId = sources[seg];
 const device T* xsel = FLAT_PAIRS ? x0 + size_t(srcId) * 4u * uint(K)
     : (srcId == 0 ? x0 : srcId == 1 ? x1 : x2);
 const device T* xP = xsel + min(sub, uint(lr - 1)) * uint(K) + xoff + uint(ks) * 32u;
@@ -1523,33 +1553,41 @@ if constexpr (SEG_COMPACT == 1) {
         }
     }
 } else if constexpr (SEG_COMPACT == 2) {
-    // Retain one padding column for aligned writes of two floats.
+    // Retain aligned pairs but exchange their order for the second
+    // octet. The consumer sees all 32 distinct bank indices.
     if (fn < 4u) {
         const uint at = fm * 4u + fn;
         *((threadgroup float2*)(mine + at)) = float2(a0.thread_elements()[0], a0.thread_elements()[1]);
-        *((threadgroup float2*)(mine + at + 32u)) = float2(a1.thread_elements()[0], a1.thread_elements()[1]);
+        *((threadgroup float2*)(mine + (at ^ 2u) + 32u)) = float2(a1.thread_elements()[0], a1.thread_elements()[1]);
     }
 } else {
     simdgroup_store(a0, mine, 8); simdgroup_store(a1, mine + 64, 8);
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
 const int countE = min(PAIRED_X ? 3 : int(x0_shape[0]), max(1, liveRows[0]));
-int tileE = int(threadgroup_position_in_grid.x), segE = 0, colE = 0;
-for (; segE < NSEG - 1; segE++) {
-    const int tiles = (sizes[segE] + 15) / 16;
-    if (tileE < tiles) break;
-    tileE -= tiles; colE += sizes[segE];
+int colE = 0, nsegE = 0, first0E = 0;
+if constexpr (LINEAR) {
+    colE = channel;
+    nsegE = duplicate ? 8 : 16;
+} else {
+    int tileE = int(threadgroup_position_in_grid.x), segE = 0;
+    for (; segE < NSEG - 1; segE++) {
+        const int tiles = (sizes[segE] + 15) / 16;
+        if (tileE < tiles) break;
+        tileE -= tiles; colE += sizes[segE];
+    }
+    nsegE = sizes[segE];
+    first0E = tileE * 16;
 }
-const int nsegE = sizes[segE], first0E = tileE * 16;
 constexpr int OUTPUTS = SEG_COMPACT == 0 ? 128 : 48;
 for (int e = int(thread_index_in_threadgroup); e < OUTPUTS; e += int(threads_per_threadgroup.x)) {
     const int h = SEG_COMPACT == 0 ? (e >> 6) : ((e >> 3) & 1);
     const int nl = e & 7, c = SEG_COMPACT == 0 ? ((e & 63) >> 3) : (e >> 4);
     const int first = first0E + h * 8;
     if (c >= countE || first >= nsegE) continue;
-    const int nb = min(first, nsegE - 8), n = nb + nl;
-    if (n < first || n >= nsegE) continue;
-    const int at = SEG_COMPACT == 1 ? e : (SEG_COMPACT == 2 ? h * 32 + nl * 4 + c : h * 64 + nl * 8 + c);
+    const int nb = LINEAR ? first : min(first, nsegE - 8), n = nb + nl;
+    if (!LINEAR && (n < first || n >= nsegE)) continue;
+    const int at = SEG_COMPACT == 1 ? e : (SEG_COMPACT == 2 ? h * 32 + nl * 4 + (c ^ (h << 1)) : h * 64 + nl * 8 + c);
     float v = buf[at]; for (int s = 1; s < SK; s++) v += buf[s * STRIDE + at];
     out[size_t(c) * NTOT + colE + n] = static_cast<OT>(v);
 }
@@ -1576,11 +1614,7 @@ for (int e = int(thread_index_in_threadgroup); e < OUTPUTS; e += int(threads_per
     /// Concurrent SLC weight pre-load touch kernel: streams `[0, NVEC4)` strided `uint4` elements in
     /// 4x-unrolled coalesced bursts (`TGS × 256` threads, 0 B TG mem, 0 barriers) on idle GPU cores
     /// alongside an immediately preceding low-occupancy kernel.
-    fileprivate static let slcTouchKernel = MLXFast.metalKernel(
-        name: "inkling2_bytes_slc_touch",
-        inputNames: ["buf", "orderDep"],
-        outputNames: ["out"],
-        source: """
+    private static let slcTouchSource = """
 (void)orderDep;
 const device uint4* src = (const device uint4*)buf;
 const uint gid = thread_position_in_grid.x;
@@ -1607,47 +1641,64 @@ const uint acc = simd_xor((acc0 ^ acc1) ^ (acc2 ^ acc3));
 if (thread_index_in_simdgroup == 0u) {
     out[threadgroup_position_in_grid.x * 8u + simdgroup_index_in_threadgroup] = acc;
 }
-""",
+"""
+
+    fileprivate static let slcTouchKernel = MLXFast.metalKernel(
+        name: "inkling2_bytes_slc_touch",
+        inputNames: ["buf", "orderDep"],
+        outputNames: ["out"],
+        source: slcTouchSource,
         ensureRowContiguous: false)
 
-    /// Support-ranked multi-row MoE expert SLC pre-load touch kernel: SIMD group 0 masks dead rows
-    /// via `predLiveRows`, ranks unique experts by distinct live-row support (router-rank + row-0
-    /// tiebreak), selects top `N_EXP` via `simd_max`, and streams all 256 threads at cache-line stride.
-    fileprivate static let slcTouchExpertsRankedKernel = MLXFast.metalKernel(
-        name: "inkling2_bytes_slc_touch_experts_ranked",
-        inputNames: ["weights", "predIds", "predLiveRows", "orderDep"],
-        outputNames: ["out"],
-        source: """
-(void)orderDep;
-const device uint4* base = (const device uint4*)weights + FIRST_V4;
-const uint tid = thread_index_in_threadgroup;
-const uint gid = thread_position_in_grid.x;
-const uint stride = threads_per_grid.x;
-const uint s2 = stride * 2u, s3 = stride * 3u, s4 = stride * 4u;
-threadgroup uint tg_eid[32];
-threadgroup uint tg_uniq[33];
-if (tid < 32u) {
+    // One SIMD group ranks the recorded live rows. The final word holds the valid prefix length.
+    private static let expertRankSource = """
     const uint activeLen = min(uint(PRED_LEN >> 3), uint(max(1, predLiveRows[0]))) * 8u;
     const uint my_eid = (tid < activeLen) ? min(uint(predIds[tid]), uint(NUM_EXPERTS - 1)) : 0xFFFFu;
-    tg_eid[tid] = my_eid;
-    simdgroup_barrier(mem_flags::mem_threadgroup);
     uint my_key = 0u;
-    if (tid < activeLen) {
-        uint rmask = 0u, best_k = 7u, rbonus = 0u, first_j = 32u, first_r = 3u;
-        for (uint j = 0u; j < activeLen; j++) {
-            if (tg_eid[j] == my_eid) {
-                const uint jr = j >> 3u, jk = j & 7u;
-                rmask |= (1u << jr);
-                if (jk < best_k) best_k = jk;
-                rbonus += (8u - jk);
-                if (first_j == 32u) { first_j = j; first_r = jr; }
-            }
+    if constexpr (NUM_EXPERTS > 0 && NUM_EXPERTS <= 128) {
+        // Seven bit planes resolve equal expert IDs in all active slots.
+        // Each live bit is initially present, including slot 31 when live.
+        uint matches = uint(simd_vote::vote_t(simd_ballot(tid < activeLen)));
+        #pragma unroll
+        for (uint j = 0u; j < 7u; j++) {
+            const bool set = ((my_eid >> j) & 1u) != 0u;
+            const uint bits = uint(simd_vote::vote_t(simd_ballot(set)));
+            matches &= set ? bits : ~bits;
         }
-        if (first_j == tid) {
-            const uint sup = uint(popcount(rmask));
+        if (tid < activeLen && ctz(matches) == tid) {
+            // Compress the four slot bytes to one bit per nonempty row.
+            const uint q = (matches | (matches >> 4u)) & 0x0f0f0f0fu;
+            const uint sup = uint(popcount((q + 0x0f0f0f0fu) & 0x10101010u));
+            const uint both = matches | (matches >> 16u);
+            const uint best_k = ctz(both | (both >> 8u));
+            const uint bonus = 8u * uint(popcount(matches))
+                - uint(popcount(matches & 0xaaaaaaaau))
+                - 2u * uint(popcount(matches & 0xccccccccu))
+                - 4u * uint(popcount(matches & 0xf0f0f0f0u));
             const uint score = (sup << 16u) | ((7u - best_k) << 8u)
-                | (min(rbonus, 31u) << 3u) | (3u - first_r);
+                | (min(bonus, 31u) << 3u) | (3u - (tid >> 3u));
             my_key = (score << 5u) | (31u - tid);
+        }
+    } else {
+        tg_eid[tid] = my_eid;
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < activeLen) {
+            uint rmask = 0u, best_k = 7u, rbonus = 0u, first_j = 32u, first_r = 3u;
+            for (uint j = 0u; j < activeLen; j++) {
+                if (tg_eid[j] == my_eid) {
+                    const uint jr = j >> 3u, jk = j & 7u;
+                    rmask |= (1u << jr);
+                    if (jk < best_k) best_k = jk;
+                    rbonus += (8u - jk);
+                    if (first_j == 32u) { first_j = j; first_r = jr; }
+                }
+            }
+            if (first_j == tid) {
+                const uint sup = uint(popcount(rmask));
+                const uint score = (sup << 16u) | ((7u - best_k) << 8u)
+                    | (min(rbonus, 31u) << 3u) | (3u - first_r);
+                my_key = (score << 5u) | (31u - tid);
+            }
         }
     }
     uint count = 0u;
@@ -1656,17 +1707,40 @@ if (tid < 32u) {
         if (top_key == 0u) break;
         const uint win_lane = 31u - (top_key & 31u);
         const uint win_eid = simd_shuffle(my_eid, ushort(win_lane));
-        if (tid == 0u) tg_uniq[sel] = win_eid;
+        if (tid == 0u) ranked[sel] = win_eid;
         if (tid == win_lane) my_key = 0u;
         count = sel + 1u;
     }
-    if (tid == 0u) tg_uniq[32] = count;
+    if (tid == 0u) ranked[N_EXP] = count;
+"""
+
+    // The first SIMD group also produces the ranking for all later expert touch waves.
+    fileprivate static let slcTouchAndRankKernel = MLXFast.metalKernel(
+        name: "inkling2_bytes_slc_touch_and_rank",
+        inputNames: ["buf", "orderDep", "predIds", "predLiveRows"],
+        outputNames: ["out"],
+        source: """
+threadgroup uint tg_eid[32];
+if (thread_position_in_grid.x < 32u) {
+    const uint tid = thread_index_in_threadgroup;
+    device uint* ranked = out + \(Inkling2BytesProjection.expertRankOffset);
+\(expertRankSource)
+    if (tid >= count && tid < uint(N_EXP)) ranked[tid] = 0u;
 }
-threadgroup_barrier(mem_flags::mem_threadgroup);
+\(slcTouchSource)
+""",
+        ensureRowContiguous: false)
+
+    private static let expertWalkSource = """
+(void)orderDep;
+const device uint4* base = (const device uint4*)weights + FIRST_V4;
+const uint gid = thread_position_in_grid.x;
+const uint stride = threads_per_grid.x;
+const uint s2 = stride * 2u, s3 = stride * 3u, s4 = stride * 4u;
 uint acc0 = 0u, acc1 = 0u, acc2 = 0u, acc3 = 0u;
-const uint count = tg_uniq[32];
+const uint count = ranked[N_EXP];
 for (uint e = 0u; e < count; e++) {
-    const device uint4* src = base + size_t(tg_uniq[e]) * size_t(EXP_V4);
+    const device uint4* src = base + size_t(ranked[e]) * size_t(EXP_V4);
     uint i = gid;
     for (; i + s3 < uint(STEPS_PER_EXP); i += s4) {
         const uint4 v0 = src[i * uint(STRIDE)];
@@ -1687,6 +1761,32 @@ const uint acc = simd_xor((acc0 ^ acc1) ^ (acc2 ^ acc3));
 if (thread_index_in_simdgroup == 0u) {
     out[threadgroup_position_in_grid.x * 8u + simdgroup_index_in_threadgroup] = acc;
 }
+"""
+
+    fileprivate static let slcTouchExpertsPlannedKernel = MLXFast.metalKernel(
+        name: "inkling2_bytes_slc_touch_experts_planned",
+        inputNames: ["weights", "projectionTouch", "orderDep"],
+        outputNames: ["out"],
+        source: """
+const device uint* ranked = projectionTouch + \(Inkling2BytesProjection.expertRankOffset);
+\(expertWalkSource)
+""",
+        ensureRowContiguous: false)
+
+    // Without an earlier producer, retain the per-threadgroup ranking and its local barrier.
+    fileprivate static let slcTouchExpertsRankedKernel = MLXFast.metalKernel(
+        name: "inkling2_bytes_slc_touch_experts_ranked",
+        inputNames: ["weights", "predIds", "predLiveRows", "orderDep"],
+        outputNames: ["out"],
+        source: """
+const uint tid = thread_index_in_threadgroup;
+threadgroup uint tg_eid[32];
+threadgroup uint ranked[N_EXP + 1];
+if (tid < 32u) {
+\(expertRankSource)
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+\(expertWalkSource)
 """,
         ensureRowContiguous: false)
 
@@ -1992,7 +2092,7 @@ if constexpr (PAREPI) {
 constexpr int NSB = K / 32;
 constexpr uint B2 = (uint(BASE) * 0x10001u) << 7;
 const uint lane = thread_index_in_simdgroup;
-const int ks = int(simdgroup_index_in_threadgroup), count = PREPACKED ? prod_shape[0] : att_shape[0];
+const int ks = int(simdgroup_index_in_threadgroup), count = O_COMPACT ? 3 : (PREPACKED ? prod_shape[0] : att_shape[0]);
 const int lr = min(count, max(1, liveRows[0]));
 const int gtile = int(threadgroup_position_in_grid.x);
 const int first0 = gtile * 16;
@@ -2009,14 +2109,25 @@ threadgroup float buf[SK * O_STRIDE];
 float4 oh_c4 = float4(0.0f);
 float oh_hv = 0.0f;
 bfloat oh_hh[3] = {bfloat(0), bfloat(0), bfloat(0)};
-if constexpr (PAREPI && OHOIST) {
+constexpr bool O_WAVE = O_COMPACT && OHOIST && PAREPI && SK == 8;
+const int outCh = int(lane & 7u);
+const int token = int(lane >> 3u);
+const int waveN = first0 + 8 * ks + outCh;
+if constexpr (O_WAVE) {
+    // All three history rows exist, even if only one new token is live.
+    if (ks < 2 && token < 3) {
+        oh_c4 = ((const device float4*)cw)[waveN];
+        oh_hh[0] = ap[int64_t(waveN) * ap_strides[2] + int64_t(token) * ap_strides[1]];
+        if (!BOUNDARY && token < lr) oh_hv = float(hid[size_t(token) * N + waveN]);
+    }
+} else if constexpr (PAREPI && OHOIST) {
     const int tid0 = int(thread_index_in_threadgroup);
     if (tid0 < 16 * lr) {
         const int r = tid0 / 16, n = first0 + (tid0 - r * 16);
-        const int L = LC > 0 ? LC : int(lp[0]);
+        const int L = O_COMPACT ? 3 : (LC > 0 ? LC : int(lp[0]));
         const bool sib = (L == 3) && (lp[1] != 0.0f);
-        const int b = LC == 1 ? r : (r / L);
-        const int t = LC == 1 ? 0 : (r % L);
+        const int b = O_COMPACT ? 0 : (LC == 1 ? r : (r / L));
+        const int t = O_COMPACT ? r : (LC == 1 ? 0 : (r % L));
         oh_c4 = ((const device float4*)cw)[n];
         oh_hv = BOUNDARY ? 0.0f : float(hid[size_t(r) * N + n]);
         const int64_t eb = b * ap_strides[0] + int64_t(n) * ap_strides[2];
@@ -2095,15 +2206,53 @@ if constexpr (O_COMPACT) {
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
 const int tid = int(thread_index_in_threadgroup);
-if constexpr (PAREPI) {
+if constexpr (O_WAVE) {
+    // Two SIMD groups own eight channels each. Each 8-lane row has one
+    // old value and one new value. Reduce the new value exactly once.
+    if (ks < 2) {
+        bfloat cur = bfloat(0);
+        if (token < lr) {
+            const int at = token * 16 + ks * 8 + outCh;
+            float v = buf[at];
+            #pragma unroll
+            for (int s = 1; s < SK; ++s) v += buf[s * O_STRIDE + at];
+            cur = static_cast<bfloat>(v);
+        }
+        const uint bits = as_type<uint>(bfloat2(oh_hh[0], cur));
+        const bfloat2 a = as_type<bfloat2>(simd_shuffle(bits, ushort(outCh)));
+        const bfloat2 b = as_type<bfloat2>(simd_shuffle(bits, ushort(outCh + 8)));
+        const bfloat2 c = as_type<bfloat2>(simd_shuffle(bits, ushort(outCh + 16)));
+        if (token < lr) {
+            const bool first = token == 0;
+            const bool third = token == 2 && lp[1] == 0.0f;
+            const bfloat h0 = first ? a.x : (third ? c.x : b.x);
+            const bfloat h1 = first ? b.x : (third ? a.y : c.x);
+            const bfloat h2 = first ? c.x : (third ? b.y : a.y);
+            float acc = fma(float(h0), oh_c4.x, 0.0f);
+            acc = fma(float(h1), oh_c4.y, acc);
+            acc = fma(float(h2), oh_c4.z, acc);
+            const float now = float(cur);
+            acc = fma(now, oh_c4.w, acc);
+            float y = (acc + now) * (1.0f / metal::precise::sqrt(5.0f));
+            if constexpr (RR) { y = float(static_cast<bfloat>(y)); }
+            res[size_t(token) * N + waveN] = BOUNDARY ? y : oh_hv + y;
+            if (CAP || token == 2) {
+                const size_t base = size_t(CAP ? token : 0) * 3;
+                an[(base + 0) * N + waveN] = h1;
+                an[(base + 1) * N + waveN] = h2;
+                an[(base + 2) * N + waveN] = cur;
+            }
+        }
+    }
+} else if constexpr (PAREPI) {
     constexpr int NC = 16;
     if (tid < NC * lr) {
         const int r = tid / NC, cl = tid - r * NC;
         const int h = cl >> 3, nl = cl & 7, n = first0 + cl;
-        const int L = LC > 0 ? LC : int(lp[0]);
+        const int L = O_COMPACT ? 3 : (LC > 0 ? LC : int(lp[0]));
         const bool sib = (L == 3) && (lp[1] != 0.0f);
-        const int b = LC == 1 ? r : (r / L);
-        const int t = LC == 1 ? 0 : (r % L);
+        const int b = O_COMPACT ? 0 : (LC == 1 ? r : (r / L));
+        const int t = O_COMPACT ? r : (LC == 1 ? 0 : (r % L));
         const int baseAt = O_COMPACT ? cl : h * 64 + nl * 8;
         const float4 c4 = OHOIST ? oh_c4 : ((const device float4*)cw)[n];
         const float norm = 1.0f / metal::precise::sqrt(5.0f);
@@ -2147,15 +2296,15 @@ if constexpr (PAREPI) {
     const int h = tid >> 3, nl = tid & 7, n = first0 + tid;
     const float4 c4 = ((const device float4*)cw)[n];
     const float norm = 1.0f / metal::precise::sqrt(5.0f);
-    const int L = LC > 0 ? LC : int(lp[0]);
+    const int L = O_COMPACT ? 3 : (LC > 0 ? LC : int(lp[0]));
     const bool sib = (L == 3) && (lp[1] != 0.0f);
     const int64_t aps0 = ap_strides[0], aps1 = ap_strides[1], aps2 = ap_strides[2];
     const int baseAt = h * 64 + nl * 8;
     bfloat h0 = bfloat(0), h1 = bfloat(0), h2 = bfloat(0);
     bfloat sh0 = bfloat(0), sh1 = bfloat(0), sh2 = bfloat(0);
     for (int r = 0; r < lr; r++) {
-        const int b = LC == 1 ? r : (r / L);
-        const int t = LC == 1 ? 0 : (r % L);
+        const int b = O_COMPACT ? 0 : (LC == 1 ? r : (r / L));
+        const int t = O_COMPACT ? r : (LC == 1 ? 0 : (r % L));
         if (t == 0) {
             const int64_t eb = b * aps0 + int64_t(n) * aps2;
             h0 = ap[eb]; h1 = ap[eb + aps1]; h2 = ap[eb + 2 * aps1];
@@ -2708,6 +2857,45 @@ public enum Inkling2BytesProjection {
         return launch([buffer, orderDep])[0]
     }
 
+    // Eight checksum words per projection group precede the IDs and count.
+    // Expert waves can have a different group count, so use the producer's fixed offset.
+    fileprivate static let expertRankOffset = slcTouchTGs * 8
+
+    struct ExpertTouchPlan {
+        let touch: MLXArray
+        fileprivate let predLen: Int
+    }
+
+    /// Reuse the existing projection touch dispatch and keep its checksum output intact.
+    static func slcTouchAndRank(
+        _ buffer: MLXArray, byteCount: Int, orderDep: MLXArray, experts: Int,
+        predIds: MLXArray, predLiveRows: MLXArray
+    ) -> ExpertTouchPlan? {
+        let predLen = predIds.size
+        let nExp = min(slcMoeExp, predLen)
+        let nVec4 = min(buffer.nbytes / 16, byteCount / 16)
+        // Keep larger rankings on the per-group path.
+        guard nVec4 > 0, nExp > 0, nExp <= 6, experts == 128,
+            predIds.dtype == .uint32, predLen <= 32, predLen % 8 == 0,
+            predLiveRows.dtype == .int32, predLiveRows.size == 1, predLiveRows.ndim > 0
+        else { return nil }
+        let tgs = slcTouchTGs
+        let key = LaunchKey(
+            kind: 23, k: nVec4, rows: tgs, total: predLen, base: nExp, sk: experts,
+            sizesHash: dtypeCode(buffer.dtype), sourcesHash: dtypeCode(orderDep.dtype), flags: 1)
+        let launch = launches.launch(key) {
+            Inkling2BytesRows.slcTouchAndRankKernel.prepare(
+                template: [
+                    ("NVEC4", nVec4), ("STRIDE", 1), ("PRED_LEN", predLen),
+                    ("NUM_EXPERTS", experts), ("N_EXP", nExp),
+                ],
+                grid: (tgs * 256, 1, 1), threadGroup: (256, 1, 1),
+                outputShapes: [[expertRankOffset + nExp + 1]], outputDTypes: [.uint32])
+        }
+        let touch = launch([buffer, orderDep, predIds, predLiveRows])[0]
+        return ExpertTouchPlan(touch: touch, predLen: predLen)
+    }
+
     // Three separate Metal barrier intervals are available on the two revisits.
     // 1 retains the original walk, 2 overlaps the mix and router, 3 adds the flat gate.
     static let expertTouchWaves: Int = {
@@ -2716,18 +2904,22 @@ public enum Inkling2BytesProjection {
         return n
     }()
 
-    /// Issues `slcTouchExpertsRankedKernel` (`1024 KB`/expert, `STRIDE=8`, `TGS=8`, live-row
-    /// support-ranked top-`slcMoeExp` experts) concurrently with the MLP router/mix stage (0-ULP).
+    /// Stream one span of the highest-ranked experts concurrently with the MLP router/mix stage.
     static func slcTouchExpertsRanked(
         _ weights: MLXArray, experts: Int, predIds: MLXArray, predLiveRows: MLXArray,
-        orderDep: MLXArray, startKB: Int = 0, spanKB: Int = 1024
+        orderDep: MLXArray, startKB: Int = 0, spanKB: Int = 1024, plan: ExpertTouchPlan? = nil
     ) -> MLXArray? {
-        let reqExp = slcMoeExp
-        let predLen = predIds.size
-        guard reqExp > 0, experts > 0, predIds.dtype == .uint32, predLiveRows.dtype == .int32,
-            predLen > 0, predLen <= 32, predLen % 8 == 0
-        else { return nil }
-        let nExp = min(reqExp, predLen)
+        let predLen: Int
+        if let plan {
+            guard experts == 128 else { return nil }
+            predLen = plan.predLen
+        } else {
+            predLen = predIds.size
+            guard slcMoeExp > 0, experts > 0, predIds.dtype == .uint32, predLiveRows.dtype == .int32,
+                predLen > 0, predLen <= 32, predLen % 8 == 0
+            else { return nil }
+        }
+        let nExp = min(slcMoeExp, predLen)
         let bytesPerExpert = weights.nbytes / experts
         guard bytesPerExpert >= 16, weights.nbytes % (experts * 16) == 0 else { return nil }
         let expV4 = bytesPerExpert / 16
@@ -2740,11 +2932,14 @@ public enum Inkling2BytesProjection {
         // One unrolled group of four strided loads per worker.
         let tgs = max(1, min(8, stepsPerExp / 1024))
         let key = LaunchKey(
-            kind: 22, k: stepsPerExp, rows: tgs, total: expV4, base: nExp, sk: experts,
+            kind: plan == nil ? 22 : 24, k: stepsPerExp, rows: tgs, total: expV4, base: nExp, sk: experts,
             sizesHash: dtypeCode(weights.dtype), sourcesHash: dtypeCode(orderDep.dtype),
             flags: effStride | (predLen << 5) | (startKB << 12))
         let launch = launches.launch(key) {
-            Inkling2BytesRows.slcTouchExpertsRankedKernel.prepare(
+            let kernel = plan == nil
+                ? Inkling2BytesRows.slcTouchExpertsRankedKernel
+                : Inkling2BytesRows.slcTouchExpertsPlannedKernel
+            return kernel.prepare(
                 template: [
                     ("FIRST_V4", firstV4), ("N_EXP", nExp), ("NUM_EXPERTS", experts), ("EXP_V4", expV4),
                     ("STEPS_PER_EXP", stepsPerExp), ("STRIDE", effStride), ("PRED_LEN", predLen),
@@ -2752,6 +2947,7 @@ public enum Inkling2BytesProjection {
                 grid: (tgs * 256, 1, 1), threadGroup: (256, 1, 1),
                 outputShapes: [[tgs * 8]], outputDTypes: [.uint32])
         }
+        if let plan { return launch([weights, plan.touch, orderDep])[0] }
         return launch([weights, predIds, predLiveRows, orderDep])[0]
     }
 
