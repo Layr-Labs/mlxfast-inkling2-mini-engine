@@ -30,7 +30,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
     let bound8: MLXArray
     /// NAX `BM=8, BN=32, BK=64` Hadamard + `4D-SignSym K=256` (`3.00 b/w`, `174.9 MB`) exact index.
     let nax4dPack: MLXArray?
-    private let naxPackedSigned: Bool
+    let naxPackedSigned: Bool
     private let naxSharedInput: Bool
     let naxRowScale: MLXArray?
     let naxRnorm4: MLXArray?
@@ -40,11 +40,17 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
     }()
     static let naxActive: Bool = naxEnabled && Inkling2PagedAttention.neuralAcceleratorsAvailable
+    /// Allow SIMT Stage-1 + shared-input fast path for `R == 4` (`DARKBLOOM_INKLING2_NAX_SIMT4=0` caps at 3; 0-ULP).
+    static let naxSimt4Enabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_NAX_SIMT4"]?.lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
     static let naxSimtMaxRows: Int = {
+        let cap = naxSimt4Enabled ? 4 : 3
         guard let raw = ProcessInfo.processInfo.environment["INKLING2_CERTIFIED_NAX_SIMT_MAX"],
             let v = Int(raw)
-        else { return 3 }
-        return max(0, min(v, 3))
+        else { return cap }
+        return max(0, min(v, 4))
     }()
     /// SIMT Stage-1 simdgroups/TG (`DARKBLOOM_INKLING2_CERT_S1_SG=1|2|4|8`, default `2` for `USE_SIMT`; 0-ULP).
     static let naxS1SimtSG: Int = {
@@ -2997,10 +3003,10 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         name: "inkling2_certified_select_counts", inputNames: ["logits", "table", "list", "count", "liveRows"], outputNames: ["token", "flag", "countsOut"],
         source: "if (threadgroup_position_in_grid.x == 0u && thread_index_in_threadgroup < 2u) countsOut[thread_index_in_threadgroup] = count[thread_index_in_threadgroup];\n" + selectBody)
 
-    private static let lut4DSS256Base64 =
+    static let lut4DSS256Base64 =
         "eDKiMUMzkzHqMFEyWDKuODY5NTK+MdswzjInOa0wIDIaMbA3YzfwM683zTMxMn03NTAgM/Q5jjP+NvgwVTnmM645gzhTMa4yWjirODI45jGqMYk4DjPwORoylzEFOak5lDomMzY4TTKoN/E5qjNiN7A3+TE+M0Q7hTlRMDY46zhgOyAzrjEiOF4yXzmfOeE3EzHYO5cyAzimN/M2IzliOQgzrztoOGQxCTGaMnsydjwEOVE4STF2OlY3YDhcO/UxVDFEM5k8rjFdNnI80DH8Mb48FTJdMx0yHTq2OwszbjEnOy04CTgsOQs7EjKmOxcynDF2Oh08vjGQPBw5bDL1Mvky+DOkPLQ4zzGROCo6YzttN5Y7MjKkOrQxPTsCOOs6BDwqOfk4XDKGO9EydTKBO3A57DEVPAI5ZTgJNPU8kTOLOSQ8TTm4MtgzkjLVOAM9zjMWOQwz+jwNOv04iDvTN4Axkj2MNNQyZzuOOxE0YziDOlQzADkQPH4zozy9OSw4jTglOT44bjwyOaA7gjmhOVYxpDFjPBU8hzwEM306mTj9Mxg6mDwQOVk9GDSLORoylDiYMqQ7OzwDOYQySjOaPfg4JT1QNNM4Xzy+Ocsy4TqTPdQ3XjJQOIM9OzEGNds5qTKvPCEzdTwAOac7qDw6MxY0Sz2OO6MxBzP4OAc+PzRYPL44czxxMnoz9T1LMqo51jycPBA1ozJNO/s4djIxPQQ6JTwiNHY8Tz0WORg58zioNBUysD4XNJU5TTkoPOs7ODIjOVE6kD0KM0s0nzLJPqQ6Cj4kMg00+jgRPsU40jInO1sy9z03NPAzkDgaPVA80DPLPHo6FTyyPFwyQjQ/PX4+zzmxM2ozVTxlPFY7CDQbP18z7TJoMzQ5ZDPbPU07bjqkONQ9xzgRPTg0CDpxPGQ6pjKWOSA++zJZPbU8bThCM7c79TNkPrc5uj2iOvY4XD2uPDoyaTlEM3c+3jhqOhk8LjvQOZU8vjx8OjQ82DmYPBA0MD2FOk4zuDPZPqQ6ajVDM5Q8Ez53NXM8PTmvPSc5+TiVNc8+izIYPwY6YDQFPns4JTRbPHU0nj9RM3o0PT5nO645SjMqP740wDk+NGQ0FjRqOUE/1T2ZMxk9ijQwOU48hT2GOXIzsTxPPhwzPjRbPB09PzzEPCA9KTkeOm05IzrjPj8z9TkUPlw0RTyMORs5ozsdPkc0IToQP785nz9lNNs07DmqPiM09DsdOuo5Jj7vPHkzkDyYO+s9DzVjOnc8yDOLPnY9aTyWNNY8LjqNP1c0gjk2PE80CD2fPZs0Zj5DNL89iTnwPcI6xDwePU0+Uzo5NPQ+xTrMORo6Yz3HPiU0UDWIPpQ63zxRNPg83jXCMiw/cj+UO40yLzo4NcI0WED9NBA9kjl6OUw+bTwbNa0/jDNUO6w7hj29POw+WTIRNJ89FTQXOws6sD9JPyo91DQ2NGk03jk/M0FA0zTGO/Q8fT77M3MzuD4HPjc8oz33PCc68TXYObw+Qj34OpMz8T+mORE6NDTPNEJAHz42OhQ81Dw+OgdArzrPNMU0Ez/VPB87QDQfQBY0OjwdNE4/7T0jNNY/fDgKOHs8mTSZPRQ/9TlvQCs6vTXVNLQ8qjOZOqw/PDTKNZ88J0DTO1xAqDRvNLs6Aj0AO7w+BjSDO21AYzQcNkFA9TkvOy80JDOWN8xAzEBVM6E2njVUQPw1dzxfNCQ/9zMTO9M9ujtPOrY/nDvsPGw/nTNpPO06uDR+P4c9gz5IOjA+hzqlOsA9dD8hNSk1rz3/NBJAKz8NNeQ+BzU1NfhA0DQhNiw0ET/ROok+wj6BPW88azoRP2k+YzYLO9A9Lz7xPUw0QD4wNB4/QDwkQOU80zsmNMs9qT3vOqg9uTSoNrFAMzzjNPY9WD64PTE6GTcvPrI/GTTLQAc8vDShOyo6iztDQOI9Fj2qNAc/rT3RO+M/MDW+PAZAgTqAO3g/BDpoNdI+iDoLQOk9DjiUPb86FD4pPjA8DzzUNItAAztsOthAjzWmO00/mzQSP6s7Bz+VPfY8YUCqND09xzunP/Y/3zUgNepAODR8Ngo9dDYcPNo5A0HkNsc8rED4O9s6QjQNPP5AazbDOxZArz6kQMA87jSJPM9AtjrYO+w60jzVPZk/CzwRPrA1ijXWQDE+7DXMQEQ3qDe3NKxBWjZ6O0o9bz5XP2U+ekALPJQ2yzhUQcI1jzz+PmI1jT3XPyJBxz1JNnU1SDVqPVw9k0D2Oz1AszqwPqA1JjhWNNpBlDYNP8VAkDWVO19BEzyfNfFB5zdzNX44szUfQag82zxfNc42IT5NQUI9jkHSNLI3UUC+PIk/OjaiNiVAB0CgPO0/OjyqPHU/VjalNppALkAWNuZAZjbBPwE7WDZ6QTw9gkCVNfM3b0D+P54/0zeKPuZBXTi9PCY2tz0FNzNABkAQPcM+rDuwQM5Axj5MPFw89D5fOfBAAj1lNX9BST8aN983KD/ONoRBm0DFP7k9ozZHPLE49TZAQhNBbDZNQNw3/T1SQeU1qj1EPa5ACUBPN5BBYjo/OOE+AT46PlJBIzgGOLBCwjjAN2w2eTyCQpg5Oj/NPv8/Iz6TPoc2mDzNQQBAhz2cNxZBzT0vN1hCUjiFOOg9VUE0PxY3sUBBPltADUEEPO0/Lz36QPlA9DanOZo8OjxVP2ZB0EEtNrw9Yz6OPWJBtz3JPQw3ETpQPA1D1kKiPYQ4lzo="
 
-    private static let naxRegularDecoder = """
+    static let naxRegularDecoder = """
 IA void ink2_u4d(uint W, uint S, thread half4& h0, thread half4& h1, thread half4& h2, thread half4& h3) {
 uchar4 ib=as_type<uchar4>(W); uint s=S&0xFFFFu;
 h0=as_type<half4>(as_type<uint2>(INK2_4D_LUT[ib.x])^uint2(((s&3u)*0x40008000u)&0x80008000u,((s>>2u)*0x40008000u)&0x80008000u));
@@ -3015,7 +3021,7 @@ h3=as_type<half4>(as_type<uint2>(INK2_4D_LUT[ib.w])^uint2(((s>>12u)*0x40008000u)
     // One direct lookup resolves each signed four-vector. Keep this table
     // local to the first pass so the exact and index-building kernels do
     // not inherit the extra constant data or source.
-    private static let naxSignedDecoder: String = {
+    static let naxSignedDecoder: String = {
         let data = Data(base64Encoded: lut4DSS256Base64)!
         let values = data.withUnsafeBytes { bytes -> String in
             let words = bytes.bindMemory(to: UInt64.self)
@@ -3053,15 +3059,19 @@ IA void ink2_u4d(uint W, uint S, thread half4& h0, thread half4& h1, thread half
         // Shuffle words only, preserving the original FP32 FMA sequence.
         let readInput = share ? """
         uint2 xa = uint2(0u);
+        uint2 xc = uint2(0u);
         uint xb = 0u;
         if constexpr (ACTIVE_R >= 2) {
             xa = as_type<uint2>(x4[(lane >> 4u) * uint(K/4) + g * 16u + (lane & 15u)]);
         }
-        if constexpr (ACTIVE_R != 2) {
+        if constexpr (ACTIVE_R >= 4) {
+            xc = as_type<uint2>(x4[(2u + (lane >> 4u)) * uint(K/4) + g * 16u + (lane & 15u)]);
+        }
+        if constexpr ((ACTIVE_R & 1) != 0) {
             xb = ((const device uint*)x4)[uint(ACTIVE_R-1) * uint(K/2) + g * 32u + lane];
         }
 """ : "        uint gb=g*16u+k0;"
-        let chooseInput = share ? "((ACTIVE_R >= 2 && r < 2) ? as_type<half4>(simd_shuffle(xa,ushort((OFF)+k0+16u*(uint(r)&1u)))) : as_type<half4>(uint2(simd_shuffle(xb,ushort(2u*((OFF)+k0))),simd_shuffle(xb,ushort(2u*((OFF)+k0)+1u)))))" : "x4[size_t(r)*(uint(K)>>2u)+gb+(OFF)]"
+        let chooseInput = share ? "((ACTIVE_R >= 2 && r < 2) ? as_type<half4>(simd_shuffle(xa,ushort((OFF)+k0+16u*(uint(r)&1u)))) : ((ACTIVE_R >= 4 && r < 4) ? as_type<half4>(simd_shuffle(xc,ushort((OFF)+k0+16u*(uint(r)&1u)))) : as_type<half4>(uint2(simd_shuffle(xb,ushort(2u*((OFF)+k0))),simd_shuffle(xb,ushort(2u*((OFF)+k0)+1u))))))" : "x4[size_t(r)*(uint(K)>>2u)+gb+(OFF)]"
         let steps = share ? """
         #pragma clang loop unroll(disable)
         for (uint part=0u;part<4u;++part) {
@@ -3376,6 +3386,7 @@ if constexpr (USE_SIMT) {
     const device half4* x4=(const device half4*)xHalf;
     const device uint4* rw=(const device uint4*)pack4d+ulong(n32)*(ulong(nblk)*48ul);
     if (!HAS_LIVE_ROWS || lr >= RC) { ink2_nax_s1_simt_kloop<RC, RC, K>(rw, x4, k0, lane, acc); }
+    else if (RC >= 4 && lr == 3) { ink2_nax_s1_simt_kloop<(RC >= 3 ? 3 : 1), RC, K>(rw, x4, k0, lane, acc); }
     else if (RC >= 3 && lr == 2) { ink2_nax_s1_simt_kloop<(RC >= 2 ? 2 : 1), RC, K>(rw, x4, k0, lane, acc); }
     else { ink2_nax_s1_simt_kloop<1, RC, K>(rw, x4, k0, lane, acc); }
     for (int t=0;t<4;++t) for (int r=0;r<RC;++r) if (!HAS_LIVE_ROWS || r<lr) { acc[t][r]+=SXX(acc[t][r],1u); acc[t][r]+=SXX(acc[t][r],8u); }
@@ -3549,7 +3560,7 @@ dst[lane]=iw;
         #if os(macOS)
         let n = weight.dim(0), k = weight.dim(1)
         let padded = (n + 31) & ~31, stride4 = (n + 3) & ~3
-        guard #available(macOS 26.2, *), naxActive, naxSimtMaxRows == 3,
+        guard #available(macOS 26.2, *), naxActive, (naxSimtMaxRows == 3 || naxSimtMaxRows == 4),
             Device.defaultDevice().deviceType == .gpu, k == 2304, n >= 8192, n <= 262144,
             original.shape == [padded / 32, k / 64, 192],
             original.dtype == .uint32, naxRc1Cap == 512, naxS1SimtSG == 2, naxS1CoalEpi,
@@ -3574,7 +3585,7 @@ dst[lane]=iw;
             _ r: Int, live: Int, cycles: Int, share: Bool = false, signedReference: Bool = false
         ) -> Bool {
             guard inBudget() else { return false }
-            let simt = r <= 3, sg = simt ? naxS1SimtSG : 8
+            let simt = r <= naxSimtMaxRows, sg = simt ? naxS1SimtSG : 8
             let prepTGs = simt ? r : 8, sk = Inkling2Kernels.splitK(k)
             let blocks = (padded + sg * 32 - 1) / (sg * 32)
             let lr = MLXArray([Int32(live)])
@@ -3582,7 +3593,7 @@ dst[lane]=iw;
             func makePass(_ kernel: MLXFast.MLXFastKernel) -> MLXFast.MLXFastKernel.Launch {
                 kernel.prepare(
                     template: [
-                        ("K", k), ("N", n), ("USE_SIMT", simt), ("RC", min(3, r)),
+                        ("K", k), ("N", n), ("USE_SIMT", simt), ("RC", min(4, r)),
                         ("HAS_LIVE_ROWS", true), ("SG", sg), ("COAL_EPI", simt), ("RC1_CAP", naxRc1Cap),
                     ],
                     grid: (blocks * sg * 32, 1, 1), threadGroup: (sg * 32, 1, 1),
@@ -3658,7 +3669,7 @@ dst[lane]=iw;
         }
         let useSigned = compare(3, live: 3, cycles: 5)
             && compare(3, live: 2, cycles: 5)
-            && compare(4, live: 4, cycles: 3)
+            && compare(naxSimtMaxRows + 1, live: naxSimtMaxRows + 1, cycles: 3)
         // Keep the selected packing fixed for the second comparison.
         // A timeout or inconclusive result leaves that decision intact.
         let share = compare(3, live: 3, cycles: 5, share: true, signedReference: useSigned)
@@ -4048,7 +4059,7 @@ for (int c=int(tid);c<lr;c+=NT) {
     private func warmNaxGreedy() {
         guard nax4dPack != nil else { return }
         let useL2R = Self.draftSeedNaxMode >= 2
-        for r in [1, 2, 3] {
+        for r in [1, 2, 3, 4] {
             let h = MLXArray.zeros([r, columns], dtype: .bfloat16)
             let g0 = greedy(h)
             if r > 1 {
@@ -4178,7 +4189,7 @@ for (int c=int(tid);c<lr;c+=NT) {
         let lrIn = liveRows ?? Self.emptyI32
         let sibIn = siblingFlag ?? Self.zeroI32
         let dSmall = (hasDraft && draftsIn.dim(0) < 8) ? 1 : 0
-        let useSimt = r <= Self.naxSimtMaxRows, rc = min(r, 3)
+        let useSimt = r <= Self.naxSimtMaxRows, rc = min(r, 4)
         let prepTGs = useSimt ? r : 8
         let prepSK = sk
         let prep = Self.launchCache.launch(
@@ -4201,7 +4212,7 @@ for (int c=int(tid);c<lr;c+=NT) {
         let rc1Cap = Self.naxRc1Cap
         let numBlks = (vPad32 + s1SG * 32 - 1) / (s1SG * 32)
         let signedPack = naxPackedSigned
-        let shareInput = naxSharedInput && r == 3 && hasLR && useSimt
+        let shareInput = naxSharedInput && (r == 3 || (r == 4 && Self.naxSimt4Enabled)) && hasLR && useSimt
         let s1 = Self.launchCache.launch(
             LaunchKey(
                 kind: shareInput ? (signedPack ? 29 : 28) : (signedPack ? 27 : 21), a: r, b: columns, c: rows,

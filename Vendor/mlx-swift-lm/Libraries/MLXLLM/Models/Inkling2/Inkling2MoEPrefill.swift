@@ -152,6 +152,11 @@ enum Inkling2PrefillOpt {
     static let preDnTune: Bool = envInt("DARKBLOOM_INKLING2_PF_DN_TUNE", default: 1) != 0
     /// `DARKBLOOM_INKLING2_PF_DN_TUNE_LOG=1` logs `prepareDownGrid` timing ratios to stderr.
     static let preDnTuneLog: Bool = envInt("DARKBLOOM_INKLING2_PF_DN_TUNE_LOG", default: 0) != 0
+    /// `DARKBLOOM_INKLING2_MOE_PLAN_TUNE=0` disables boot-time parity+timing gate for `planFastKernel` when `MOE_PLAN_PAR` is unset.
+    static let moePlanTune: Bool =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MOE_PLAN_PAR"] == nil
+        && ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_STARTUP_TRIAL"] != "0"
+        && envInt("DARKBLOOM_INKLING2_MOE_PLAN_TUNE", default: 1) != 0
 }
 
 enum Inkling2MoEPrefill {
@@ -2721,12 +2726,12 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                 grid: (1024, 1, 1), threadGroup: (1024, 1, 1),
                 outputShapes: [[s.topK * 4], [s.topK], [s.topK]],
                 outputDTypes: [.int32, .int32, .int32])
-            if Inkling2PrefillOpt.moePlanPar == 1, s.up.0.experts <= 128, s.up.0.experts % 32 == 0, s.topK % 4 == 0 {
+            if effectivePlanPar == 1, s.up.0.experts <= 128, s.up.0.experts % 32 == 0, s.topK % 4 == 0 {
                 let pf = runPlan(
                     flatIndices: dummyIdx, rows: 1, pairs: s.topK, experts: s.up.0.experts,
                     topK: s.topK, bm: 64, adaptMode: adaptMode, maximumTiles: s.topK, routerHist: nil)
                 eval(pf[0])
-            } else if Inkling2PrefillOpt.moePlanPar == 2, s.up.0.experts >= 32, s.up.0.experts <= 256, s.up.0.experts % 32 == 0 {
+            } else if effectivePlanPar == 2, s.up.0.experts >= 32, s.up.0.experts <= 256, s.up.0.experts % 32 == 0 {
                 let dBc = MLXArray.zeros([1, s.up.0.experts], dtype: .uint8)
                 let dLr = MLXArray.zeros([1, s.topK], dtype: .uint8)
                 let pp = runPlan(
@@ -2759,6 +2764,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                     allFitOverride: af, rankCBOverride: rc, directRankOverride: dr, caps: capsRaw))
             }
         }
+        if let s = sampleNV { preparePlanFast(experts: s.up.0.experts, topK: s.topK, adaptMode: adaptMode) }
         if let s = sampleNV { warmSample(s, variants: nvVariants) }
         if let s = sampleMX { warmSample(s, variants: mxVariants) }
         prepareGateUpGrid(model)
@@ -2797,6 +2803,78 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
     }
 
     private static let gateUpGridLock = NSLock()
+    nonisolated(unsafe) private static var autoPlanFast: Bool = false
+
+    private static var effectivePlanPar: Int {
+        Inkling2PrefillOpt.moePlanPar != 0 ? Inkling2PrefillOpt.moePlanPar : (autoPlanFast ? 1 : 0)
+    }
+
+    private static func preparePlanFast(experts: Int, topK: Int, adaptMode: Int) {
+        guard Inkling2PrefillOpt.moePlanTune, Device.defaultDevice().deviceType == .gpu,
+            experts <= 128, experts % 32 == 0, topK % 4 == 0
+        else { return }
+        let rows = 512, pairs = rows * topK
+        guard pairs % 4 == 0, pairs <= 8192 else { return }
+        var state: UInt32 = 919
+        func draw(_ bound: Int) -> Int {
+            state = state &* 1664525 &+ 1013904223
+            return Int((UInt64(state) * UInt64(bound)) >> 32)
+        }
+        var ids = [UInt32]()
+        ids.reserveCapacity(pairs)
+        for _ in 0 ..< rows {
+            var seen = Set<Int>()
+            while seen.count < topK {
+                let e = draw(draw(4) < 2 ? experts / 4 : experts)
+                if seen.insert(e).inserted { ids.append(UInt32(e)) }
+            }
+        }
+        let flatIdx = MLXArray(ids)
+        let iota = MLXArray(Array(0 ..< Int32(pairs)))
+        eval(flatIdx, iota)
+        func runOne(_ fast: Bool, bm: Int, adapt: Int) -> [MLXArray] {
+            let maxT = adapt > 0 ? (pairs / 32 + min(experts, pairs)) : (pairs / bm + min(experts, pairs))
+            if fast {
+                let nsg = 16, nt = nsg * 32, maxU4 = max(1, (pairs + nt * 4 - 1) / (nt * 4))
+                return planFastKernel(
+                    [flatIdx], template: [("E", experts), ("BM", bm), ("ADAPT", adapt), ("NSG", nsg), ("MAX_U4", maxU4)],
+                    grid: (nt, 1, 1), threadGroup: (nt, 1, 1),
+                    outputShapes: [[maxT * 4], [pairs], [pairs]], outputDTypes: [.int32, .int32, .int32])
+            }
+            return planKernel(
+                [flatIdx], template: [("E", experts), ("BM", bm), ("ADAPT", adapt)],
+                grid: (1024, 1, 1), threadGroup: (1024, 1, 1),
+                outputShapes: [[maxT * 4], [pairs], [pairs]], outputDTypes: [.int32, .int32, .int32])
+        }
+        for (bm, adapt) in [(80, 0), (64, adaptMode)] {
+            let a = runOne(false, bm: bm, adapt: adapt), b = runOne(true, bm: bm, adapt: adapt)
+            let eqT = all(a[0] .== b[0])
+            let eqE = all(take(flatIdx, a[1], axis: 0) .== take(flatIdx, b[1], axis: 0))
+            let eqBi = all(take(b[1], b[2], axis: 0) .== iota)
+            eval(eqT, eqE, eqBi)
+            guard eqT.item(Bool.self), eqE.item(Bool.self), eqBi.item(Bool.self) else { return }
+        }
+        func elapsed(_ fast: Bool) -> Double {
+            var outs = [MLXArray]()
+            for _ in 0 ..< 8 { outs.append(runOne(fast, bm: 80, adapt: 0)[0]) }
+            let t0 = DispatchTime.now().uptimeNanoseconds
+            eval(outs)
+            return Double(DispatchTime.now().uptimeNanoseconds - t0)
+        }
+        _ = elapsed(false); _ = elapsed(true)
+        var ratios = [Double]()
+        for i in 0 ..< 6 {
+            let first = i.isMultiple(of: 2)
+            let a = elapsed(first), b = elapsed(!first)
+            guard a > 0, b > 0 else { return }
+            ratios.append(first ? a / b : b / a)
+        }
+        ratios.sort()
+        let median = (ratios[2] + ratios[3]) * 0.5
+        if median <= 0.96 {
+            gateUpGridLock.withLock { autoPlanFast = true }
+        }
+    }
     /// Boot-time prefill gate/up grid traversal tune (ported from submission `e426eca7`):
     /// `columnsFirst` / `tilesFirst` / `bands16` / `colBand2` visit the same (tile, column-block) items in a
     /// different dispatch order. An alternative is kept only if it is bit-identical (`uint16`) to the
@@ -3485,7 +3563,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         bm: Int, adaptMode: Int, maximumTiles: Int,
         routerHist: (blkCnt: MLXArray, locRank: MLXArray)?
     ) -> [MLXArray] {
-        let parMode = Inkling2PrefillOpt.moePlanPar
+        let parMode = effectivePlanPar
         let baseTile = Tile(rows: bm, columns: 64, depth: 64, rowGroups: 4, columnGroups: 2, padding: 16)
         if parMode == 2, let hist = routerHist,
             experts >= 32, experts <= 256, experts % 32 == 0,

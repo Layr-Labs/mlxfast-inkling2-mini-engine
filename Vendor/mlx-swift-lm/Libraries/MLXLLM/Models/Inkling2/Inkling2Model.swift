@@ -108,6 +108,9 @@ public final class Inkling2TextModel: Module {
 
     /// Normed token embeddings in the model dtype.
     public func embed(_ tokens: MLXArray) -> MLXArray {
+        if let fused = Inkling2StageFusion.embedNormCast(embedding, embeddingNorm, tokens) {
+            return fused
+        }
         let raw = embedding(tokens)
         return Inkling2StageFusion.rmsNormCast(embeddingNorm, raw, dtype: raw.dtype)
     }

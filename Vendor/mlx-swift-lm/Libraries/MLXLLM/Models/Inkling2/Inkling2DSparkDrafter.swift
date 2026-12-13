@@ -335,7 +335,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                             let wv = (0 ..< 3).map { _ in MLXArray.zeros([1, c.numKeyValueHeads, 16, c.headDim], dtype: .bfloat16) }
                             eval(wk + wv)
                             let ep = target.dsparkEmbeddingParameters
-                            for kWarm in [2, 3, 4] where kWarm <= c.draftTokens {
+                            for kWarm in [1, 2, 3, 4] where kWarm <= c.draftTokens {
                                 let fs = model.fusedSpecPreambleAndContextKV(
                                     targets: MLXArray.zeros([1, kWarm + 1], dtype: .int32),
                                     drafts: MLXArray.zeros([1, kWarm], dtype: .int32),
@@ -1389,6 +1389,9 @@ extension Inkling2DSparkDrafter: CBv2MTPEarlyProjecting {
     }()
 
     static let earlyContextEnabled = environmentSwitchDefaultOn("DARKBLOOM_INKLING2_EARLY_CTX")
+    /// Route post-lookup speculation (`PL_SPEC=2`) through `fusedSpecPreambleAndContextKV`
+    /// (`DARKBLOOM_INKLING2_PL_SPEC_FUSED=0` restores unfused `exactSpeculationAfterLookup`).
+    static let fusedLookupSpecEnabled = environmentSwitchDefaultOn("DARKBLOOM_INKLING2_PL_SPEC_FUSED")
 
     public func projectVerifyFeatures(
         _ hidden: MLXArray, depth k: Int, requestState: any CBv2MTPRequestState
@@ -1495,7 +1498,8 @@ extension Inkling2DSparkDrafter: CBv2MTPEarlyProjecting {
                 let slot = start - contiguous.basePositions[layer]
                 guard slot >= 0, slot + n <= contiguous.keys[layer].dim(2) else { return [] }
             }
-            if CBv2MTPLookupSpeculation.exactAfterLookup {
+            let isLookupSpec = CBv2MTPLookupSpeculation.exactAfterLookup
+            if isLookupSpec && !Self.fusedLookupSpecEnabled {
                 return exactSpeculationAfterLookup(
                     s, contiguous: contiguous, targets: targets, drafts: drafts,
                     features: features, targetHidden: targetHidden, k: k, depth: depth,
@@ -1503,7 +1507,26 @@ extension Inkling2DSparkDrafter: CBv2MTPEarlyProjecting {
                     siblingFlag: { nextSiblingFlag })
             }
             if model.canUseFusedSpec3 && c.numHiddenLayers == 3 && features.dtype == .bfloat16 {
-                let curSib = (k == 2 && Inkling2SiblingVerify.enabled && Inkling2Kernels.fusedLayerActive)
+                func recordedLength(_ layer: Int, accepted: Int) -> Int {
+                    let written = start + accepted + 1
+                    let endSlot = written - contiguous.basePositions[layer]
+                    return min(endSlot, c.isLocal(layer: layer) ? c.slidingWindowSize : written)
+                }
+                if isLookupSpec {
+                    for layer in 0 ..< 3 {
+                        let first = model.contiguousSplitK(
+                            layer: layer, ctxLen: recordedLength(layer, accepted: 0), activeDepth: depth)
+                        for accepted in 1 ... k
+                        where model.contiguousSplitK(
+                            layer: layer, ctxLen: recordedLength(layer, accepted: accepted),
+                            activeDepth: depth) != first
+                        {
+                            return []
+                        }
+                    }
+                }
+                let curSib = (!isLookupSpec && k == 2
+                    && Inkling2SiblingVerify.enabled && Inkling2Kernels.fusedLayerActive)
                     ? s.siblingFlag : nil
                 let s0 = start - contiguous.basePositions[0], s1 = start - contiguous.basePositions[1], s2 = start - contiguous.basePositions[2]
                 let kBufs = contiguous.keys, vBufs = contiguous.values
@@ -1513,16 +1536,21 @@ extension Inkling2DSparkDrafter: CBv2MTPEarlyProjecting {
                     embedParams: target.dsparkEmbeddingParameters,
                     siblingFlag: curSib, earlyContext: earlyContext)
                 let anchor = fused.blockInit?.residual ?? target.dsparkNormedEmbedding(fused.seedToken).reshaped(1, c.hiddenSize)
-                let contexts = [(kBufs[0], vBufs[0], 0, s0 + 1), (kBufs[1], vBufs[1], 0, s1 + 1), (kBufs[2], vBufs[2], 0, s2 + 1)]
+                let c0 = isLookupSpec ? recordedLength(0, accepted: 0) : (s0 + 1)
+                let c1 = isLookupSpec ? recordedLength(1, accepted: 0) : (s1 + 1)
+                let c2 = isLookupSpec ? recordedLength(2, accepted: 0) : (s2 + 1)
+                let contexts = [(kBufs[0], vBufs[0], 0, c0), (kBufs[1], vBufs[1], 0, c1), (kBufs[2], vBufs[2], 0, c2)]
                 let rows = model.blockHiddenContiguous(
                     anchor: anchor, position: start + 1, contexts: contexts, activeDepth: depth,
                     devicePositions: fused.position, contextMetas: fused.metas,
                     preInit: fused.blockInit)
                 let ids = finishDraft(rows: rows, markovFeat: fused.markovFeat, seed: fused.seedToken)
-                s.speculation = State.Speculation(
+                var spec = State.Speculation(
                     verifyDepth: k, blockDepth: depth, startWritten: start, ids: ids,
                     rowCount: nextRowCount, siblingFlag: nextSiblingFlag, sibAware: curSib != nil,
                     projectedKV: nil, nextContiguousKeys: kBufs, nextContiguousValues: vBufs)
+                spec.afterLookup = isLookupSpec
+                s.speculation = spec
                 var roots: [MLXArray] = [ids]
                 roots.append(contentsOf: fused.metas)
                 if let nextRowCount { roots.append(nextRowCount) }
