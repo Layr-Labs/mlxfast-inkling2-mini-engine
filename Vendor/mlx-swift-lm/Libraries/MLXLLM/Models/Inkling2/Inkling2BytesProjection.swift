@@ -1618,11 +1618,32 @@ for (int e = int(thread_index_in_threadgroup); e < OUTPUTS; e += int(threads_per
         name: "inkling2_bytes_slc_touch",
         inputNames: ["buf", "orderDep"],
         outputNames: ["out"],
+        source: slcTouchSource(stride: "threads_per_grid.x"),
+        ensureRowContiguous: false)
+
+    // The first sixteen groups keep their original grid stride. Group 16 publishes
+    // a device result for subsequent dispatches, never for another group in this grid.
+    fileprivate static let slcTouchWithRanksKernel = MLXFast.metalKernel(
+        name: "inkling2_bytes_slc_touch_with_ranks",
+        inputNames: ["buf", "orderDep", "predIds", "predLiveRows"],
+        outputNames: ["out", "rankIds"],
         source: """
+threadgroup uint tg_eid[32];
+if (threadgroup_position_in_grid.x == 16u) {
+    const uint tid = thread_index_in_threadgroup;
+    \(expertRanking(output: "rankIds", countIndex: 6))
+    return;
+}
+\(slcTouchSource(stride: "4096u"))
+""",
+        ensureRowContiguous: false)
+
+    private static func slcTouchSource(stride: String) -> String {
+        """
 (void)orderDep;
 const device uint4* src = (const device uint4*)buf;
 const uint gid = thread_position_in_grid.x;
-const uint stride = threads_per_grid.x;
+const uint stride = \(stride);
 uint acc0 = 0u, acc1 = 0u, acc2 = 0u, acc3 = 0u;
 uint i = gid;
 const uint end = uint(NVEC4);
@@ -1645,25 +1666,12 @@ const uint acc = simd_xor((acc0 ^ acc1) ^ (acc2 ^ acc3));
 if (thread_index_in_simdgroup == 0u) {
     out[threadgroup_position_in_grid.x * 8u + simdgroup_index_in_threadgroup] = acc;
 }
-""",
-        ensureRowContiguous: false)
+"""
+    }
 
-    /// Support-ranked multi-row MoE expert SLC pre-load touch kernel: SIMD group 0 masks dead rows
-    /// via `predLiveRows`, ranks unique experts by distinct live-row support (router-rank + row-0
-    /// tiebreak), selects top `N_EXP` via `simd_max`, and streams all 256 threads at cache-line stride.
-    fileprivate static let slcTouchExpertsRankedKernel = MLXFast.metalKernel(
-        name: "inkling2_bytes_slc_touch_experts_ranked",
-        inputNames: ["weights", "predIds", "predLiveRows", "orderDep"],
-        outputNames: ["out"],
-        source: """
-(void)orderDep;
-const device uint4* base = (const device uint4*)weights + FIRST_V4;
-const uint tid = thread_index_in_threadgroup;
-const uint gid = thread_position_in_grid.x;
-const uint stride = threads_per_grid.x;
-const uint s2 = stride * 2u, s3 = stride * 3u, s4 = stride * 4u;
-threadgroup uint tg_eid[32];
-threadgroup uint tg_uniq[33];
+    // Use exactly the same support, bonus and first-slot order for both paths.
+    private static func expertRanking(output: String, countIndex: Int) -> String {
+        """
 if (tid < 32u) {
     const uint activeLen = min(uint(PRED_LEN >> 3), uint(max(1, predLiveRows[0]))) * 8u;
     const uint my_eid = (tid < activeLen) ? min(uint(predIds[tid]), uint(NUM_EXPERTS - 1)) : 0xFFFFu;
@@ -1720,12 +1728,32 @@ if (tid < 32u) {
         if (top_key == 0u) break;
         const uint win_lane = 31u - (top_key & 31u);
         const uint win_eid = simd_shuffle(my_eid, ushort(win_lane));
-        if (tid == 0u) tg_uniq[sel] = win_eid;
+        if (tid == 0u) \(output)[sel] = win_eid;
         if (tid == win_lane) my_key = 0u;
         count = sel + 1u;
     }
-    if (tid == 0u) tg_uniq[32] = count;
+    if (tid == 0u) \(output)[\(countIndex)] = count;
 }
+"""
+    }
+
+    /// Support-ranked multi-row MoE expert SLC pre-load touch kernel: SIMD group 0 masks dead rows
+    /// via `predLiveRows`, ranks unique experts by distinct live-row support (router-rank + row-0
+    /// tiebreak), selects top `N_EXP` via `simd_max`, and streams all 256 threads at cache-line stride.
+    fileprivate static let slcTouchExpertsRankedKernel = MLXFast.metalKernel(
+        name: "inkling2_bytes_slc_touch_experts_ranked",
+        inputNames: ["weights", "predIds", "predLiveRows", "orderDep"],
+        outputNames: ["out"],
+        source: """
+(void)orderDep;
+const device uint4* base = (const device uint4*)weights + FIRST_V4;
+const uint tid = thread_index_in_threadgroup;
+const uint gid = thread_position_in_grid.x;
+const uint stride = threads_per_grid.x;
+const uint s2 = stride * 2u, s3 = stride * 3u, s4 = stride * 4u;
+threadgroup uint tg_eid[32];
+threadgroup uint tg_uniq[33];
+\(expertRanking(output: "tg_uniq", countIndex: 32))
 threadgroup_barrier(mem_flags::mem_threadgroup);
 uint acc0 = 0u, acc1 = 0u, acc2 = 0u, acc3 = 0u;
 const uint count = tg_uniq[32];
@@ -2319,6 +2347,50 @@ if constexpr (O_WAVE) {
         header: transformedHeader,
         ensureRowContiguous: false)
 
+    fileprivate static let oProjPostAttnConvRankedKernel = MLXFast.metalKernel(
+        name: "inkling2_bytes_oproj_post_attn_conv_pre_ranked",
+        inputNames: ["att", "prod", "packed", "esc", "offs", "escMask", "ap", "cw", "hid", "lp",
+                     "liveRows", "slcDep", "expertBank", "rankIds"],
+        outputNames: ["res", "an", "touchSum"],
+        source: "(void)slcDep;\n" + expertReadSource(gate: false) + oProjPostAttnConvPreSource,
+        header: transformedHeader,
+        ensureRowContiguous: false)
+
+    // Six interleaved rank stripes. Run before any live-row return and finish
+    // the integer checksum here so no vector is live across the projection.
+    static func expertReadSource(gate: Bool) -> String {
+        let threads = gate ? 128 : 256
+        let step = (gate ? 36 : 144) / 6 * threads
+        let first = gate ? 6144 : 0
+        let limit = gate ? "6144" : "TOUCH_STEPS"
+        // Only the two-wave tiled NVFP4 layout reaches the gate.
+        let span = gate ? String(2304 * 1152 / 16) : "EXP_V4"
+        return """
+{
+    const uint groupId = threadgroup_position_in_grid.x;
+    const uint stripe = groupId % 6u;
+    uint folded = 0u;
+    if (stripe < rankIds[6]) {
+        const device uint4* src = (const device uint4*)expertBank
+            + size_t(rankIds[stripe]) * size_t(\(span)) + \(first)u * 8u;
+        const uint start = (groupId / 6u) * \(threads)u + thread_index_in_threadgroup;
+        #pragma unroll
+        for (uint block = 0u; block < uint(\(limit)); block += \(step)u) {
+            const uint i = start + block;
+            if (block + \(step)u <= uint(\(limit)) || i < uint(\(limit))) {
+                const uint4 v = src[i * 8u];
+                folded ^= (v.x ^ v.y) ^ (v.z ^ v.w);
+            }
+        }
+    }
+    const uint sum = simd_xor(folded);
+    if (thread_index_in_simdgroup == 0u)
+        touchSum[groupId * \(threads / 32)u + simdgroup_index_in_threadgroup] = sum;
+}
+
+"""
+    }
+
     /// One-row split-K segmented GEMV reading a concatenated interleaved coded bank: bit-identical
     /// to `Inkling2Kernels.segmentedGemvKernel` (SPLIT=true), reading 75 % of the weight bytes.
     fileprivate static let segmentedGemvKernel = MLXFast.metalKernel(
@@ -2829,6 +2901,52 @@ public enum Inkling2BytesProjection {
         return n
     }()
 
+    // Independent ablations of the projection and message-gate reads.
+    static let distributeOProj =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SLC_MOE_OPROJ"] != "0"
+    static let distributeGate =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SLC_MOE_GATE"] != "0"
+
+    struct RankedTouch {
+        let dependency: MLXArray
+        let ranks: MLXArray
+        let weights: MLXArray
+        let twoWaves: Bool
+        let vectorsPerExpert: Int
+    }
+
+    static func rankedOProjTouch(
+        bank: Inkling2BytesRows, byteCount: Int, orderDep: MLXArray,
+        predIds: MLXArray, predLiveRows: MLXArray, weights: MLXArray, twoWaves: Bool
+    ) -> RankedTouch? {
+        let predLen = predIds.size
+        guard distributeOProj || (twoWaves && distributeGate),
+            expertTouchWaves == 2, slcMoeExp == 6, slcTouchTGs == 16,
+            byteCount == 5 * 1024 * 1024, let buffer = bank.packedPreTile,
+            buffer.nbytes >= byteCount, bank.preTileSK == 8,
+            oProjPostAttnWillUsePre(bank: bank, k: 3072, n: 2304),
+            predIds.dtype == .uint32, predLiveRows.dtype == .int32, predLiveRows.size == 1,
+            predLen > 0, predLen <= 32, predLen % 8 == 0,
+            weights.dtype == .uint32, weights.ndim == 3,
+            weights.dim(0) == 128, weights.dim(1) == 2304,
+            weights.dim(2) == 288 || (!twoWaves && weights.dim(2) == 576)
+        else { return nil }
+        let nVec4 = byteCount / 16
+        let key = LaunchKey(
+            kind: 23, k: nVec4, rows: 17, total: predLen, base: 6, sk: 8,
+            sizesHash: dtypeCode(buffer.dtype), sourcesHash: dtypeCode(orderDep.dtype), flags: 1)
+        let launch = launches.launch(key) {
+            Inkling2BytesRows.slcTouchWithRanksKernel.prepare(
+                template: [("NVEC4", nVec4), ("STRIDE", 1), ("PRED_LEN", predLen),
+                           ("NUM_EXPERTS", 128), ("N_EXP", 6)],
+                grid: (17 * 256, 1, 1), threadGroup: (256, 1, 1),
+                outputShapes: [[16 * 8], [7]], outputDTypes: [.uint32, .uint32])
+        }
+        let result = launch([buffer, orderDep, predIds, predLiveRows])
+        return RankedTouch(dependency: result[0], ranks: result[1], weights: weights,
+                           twoWaves: twoWaves, vectorsPerExpert: weights.nbytes / (128 * 16))
+    }
+
     /// Issues `slcTouchExpertsRankedKernel` (`1024 KB`/expert, `STRIDE=8`, `TGS=8`, live-row
     /// support-ranked top-`slcMoeExp` experts) concurrently with the MLP router/mix stage (0-ULP).
     static func slcTouchExpertsRanked(
@@ -3282,7 +3400,8 @@ public enum Inkling2BytesProjection {
 
     /// Fused `outputGate` + coded BF16 `oProj` + 0-ULP `postAttnConv` (`KS = 4`) + residual add
     /// + conv-state capture for `1 ... 8` rows (`NR = 1, 2 PF=2, 3`, `liveRows`-aware).
-    /// Returns `(residual, convState)` or `nil` when disabled or unsupported. `pregated`: `attended` already
+    /// Returns the residual, convolution state and optional expert checksum when supported.
+    /// When pregated, the attended input already
     /// holds the gated BF16 values (attention epilogue), so the kernel skips the `prod` gate.
     /// `prepacked`: `attended` is in W3 pair layout `[4, k]` from `attendFusedPrep` (`PPACK`).
     static func oProjPostAttnConv(
@@ -3303,8 +3422,9 @@ public enum Inkling2BytesProjection {
         pregated: Bool = false,
         prepacked: Bool = false,
         preResolvedBank: Inkling2BytesRows? = nil,
-        slcDep: MLXArray? = nil
-    ) -> (residual: MLXArray, convState: MLXArray)? {
+        slcDep: MLXArray? = nil,
+        ranked: RankedTouch? = nil
+    ) -> (residual: MLXArray, convState: MLXArray, touchSum: MLXArray?)? {
         guard attended.ndim == 2, attended.dtype == .bfloat16, products.ndim == 2 else { return nil }
         let rows = products.dim(0)
         let k = attended.dim(1)
@@ -3326,6 +3446,7 @@ public enum Inkling2BytesProjection {
             let lc = tokens == 1 ? 1 : 0
             let parRows = oProjParallelRows && 16 * rows <= 32 * sk
             let hasTouch = slcDep != nil
+            let stripe = hasTouch && sk == 8 && tiles == 144 && k == 3072 ? ranked : nil
             let flags =
                 2
                 | (shuf ? 4 : 0)
@@ -3339,27 +3460,38 @@ public enum Inkling2BytesProjection {
                 | (prepacked ? 1 << 24 : 0)
                 | (oProjEpilogueHoist ? 1 << 25 : 0)
             let key = LaunchKey(
-                kind: hasTouch ? 18 : 11, k: k, rows: rows, total: n, base: bank.base, sk: sk,
-                sizesHash: pntot, sourcesHash: offset, flags: flags)
+                kind: stripe != nil ? 24 : (hasTouch ? 18 : 11),
+                k: k, rows: rows, total: n, base: bank.base, sk: sk,
+                sizesHash: pntot, sourcesHash: offset,
+                flags: flags | (stripe?.twoWaves == true ? 1 << 26 : 0)
+                    | (stripe?.vectorsPerExpert == 2304 * 2304 / 16 ? 1 << 27 : 0))
             let outStateRows = capture ? rows : rows / tokens
             let launch = launches.launch(key) {
-                let kernel = hasTouch
-                    ? Inkling2BytesRows.oProjPostAttnConvPreTouchKernel
-                    : Inkling2BytesRows.oProjPostAttnConvPreKernel
+                let kernel = stripe != nil ? Inkling2BytesRows.oProjPostAttnConvRankedKernel
+                    : (hasTouch ? Inkling2BytesRows.oProjPostAttnConvPreTouchKernel
+                                : Inkling2BytesRows.oProjPostAttnConvPreKernel)
                 let compact = rows == 3 && tokens == 3 && n == 2304 && k == 3072 && sk == 8
                     && parRows && pregated && prepacked && oProjCompact
+                var template: [(String, any KernelTemplateArg)] = [
+                    ("N", n), ("K", k), ("SK", sk), ("BASE", bank.base),
+                    ("PNTOT", pntot), ("GO", offset), ("SHUF", shuf),
+                    ("LC", lc), ("RR", referenceRounding), ("PAREPI", parRows),
+                    ("BOUNDARY", boundary), ("CAP", capture), ("PREGATED", pregated),
+                    ("PREPACKED", prepacked), ("OHOIST", oProjEpilogueHoist),
+                    ("O_COMPACT", compact),
+                ]
+                var shapes = [[rows, n], [outStateRows, 3, n]]
+                var types: [DType] = [.float32, .bfloat16]
+                if let stripe {
+                    template.append(("EXP_V4", stripe.vectorsPerExpert))
+                    template.append(("TOUCH_STEPS", stripe.twoWaves ? 6144 : 8192))
+                    shapes.append([tiles * sk])
+                    types.append(.uint32)
+                }
                 return kernel.prepare(
-                    template: [
-                        ("N", n), ("K", k), ("SK", sk), ("BASE", bank.base),
-                        ("PNTOT", pntot), ("GO", offset), ("SHUF", shuf),
-                        ("LC", lc), ("RR", referenceRounding), ("PAREPI", parRows),
-                        ("BOUNDARY", boundary), ("CAP", capture), ("PREGATED", pregated),
-                        ("PREPACKED", prepacked), ("OHOIST", oProjEpilogueHoist),
-                        ("O_COMPACT", compact),
-                    ],
+                    template: template,
                     grid: (tiles * 32 * sk, 1, 1), threadGroup: (32 * sk, 1, 1),
-                    outputShapes: [[rows, n], [outStateRows, 3, n]],
-                    outputDTypes: [.float32, .bfloat16])
+                    outputShapes: shapes, outputDTypes: types)
             }
             var args: [MLXArray] = [
                 attended, products, preTile, bank.escapes, bank.rowOffsets, escMask,
@@ -3367,8 +3499,12 @@ public enum Inkling2BytesProjection {
                 Inkling2Kernels.liveRowsScalar(allowSkip: allowLiveRowsSkip),
             ]
             if let slcDep { args.append(slcDep) }
+            if let stripe {
+                args.append(stripe.weights)
+                args.append(stripe.ranks)
+            }
             let res = launch(args)
-            return (res[0], res[1])
+            return (res[0], res[1], stripe == nil ? nil : res[2])
         }
         if prepacked { return nil }
         let reqNR = forceNR ?? oProjPostAttnNR
@@ -3408,7 +3544,7 @@ public enum Inkling2BytesProjection {
             convState, convWeight, hidden, tokensParams,
             Inkling2Kernels.liveRowsScalar(allowSkip: allowLiveRowsSkip),
         ])
-        return (res[0], res[1])
+        return (res[0], res[1], nil)
     }
 
     /// Coded replacement for `Inkling2Kernels.transformedProduct` (one-row BF16 gate tails /
