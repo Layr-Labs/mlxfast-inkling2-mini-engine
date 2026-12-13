@@ -4598,8 +4598,12 @@ extension Inkling2Kernels {
         {
             residual = fusedPost.residual
             postAttnState = fusedPost.convState
-            let prediction = moeSlcActive
+            let existingPrediction = moeSlcActive
                 ? prep.predictedExpertIds(slot: slot, preferPrevPass: msg != nil) : nil
+            // Keep routing history, but skip speculative reads on three-row core revisits.
+            let skipRevisitPrefetch = moeSlcActive && b == 1 && rows == 3 && slot >= 24 && slot < 48
+                && msg != nil && prep.gateUp.format == .nvfp4
+            let prediction = skipRevisitPrefetch ? nil : existingPrediction
             let moeTouchW = (prediction != nil && prep.gateUp.format == .nvfp4 && Inkling2ExpertWeightTiles.upEnabled)
                 ? (Inkling2ExpertWeightTiles.lookup(prep.gateUp.weight) ?? prep.gateUp.weight)
                 : prep.gateUp.weight
