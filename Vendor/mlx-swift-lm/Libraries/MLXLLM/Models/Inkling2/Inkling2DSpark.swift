@@ -3889,10 +3889,111 @@ public final class Inkling2DSparkModel: Module {
         """,
         header: metalHeader)
 
+    // A key is the Markov feature *before* its carry. Keep the BF16 mix as is
+    // and fuse L2 normalization into the dot, only for matching carries.
+    struct CarryHistory {
+        let keys: MLXArray
+        let tokens: MLXArray
+    }
+
+    private static let carryVoteKernel = MLXFast.metalKernel(
+        name: "inkling2_dspark_carry_vote",
+        inputNames: ["history", "keyRows", "queryRow", "carryID"],
+        outputNames: ["vote"],
+        source: """
+            const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+            const uint rows = uint(history_shape[0]) - 2u;
+            threadgroup float similarity[1024];
+            for (uint i = sg; i < rows; i += 16u) {
+                float cosine = 0.0f;
+                if (history[i + 1u] == carryID[0]) {
+                    const device uint4* k = (const device uint4*)keyRows + i * uint(D / 8);
+                    const device uint4* q = (const device uint4*)queryRow;
+                    float kk = 0.0f, qq = 0.0f, kq = 0.0f;
+                    for (uint j = lane; j < uint(D / 8); j += 32u) {
+                        float4 k0, k1, q0, q1;
+                        dspark_u4_bf16(k[j], k0, k1);
+                        dspark_u4_bf16(q[j], q0, q1);
+                        kk += dot(k0, k0) + dot(k1, k1);
+                        qq += dot(q0, q0) + dot(q1, q1);
+                        kq += dot(k0, q0) + dot(k1, q1);
+                    }
+                    const float norm2 = simd_sum(kk) * simd_sum(qq);
+                    const float product = simd_sum(kq);
+                    if (norm2 > 0.0f) cosine = product * rsqrt(norm2);
+                }
+                if (lane == 0u) similarity[i] = cosine;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg != 0u) return;
+
+            // Each rank owns one lane. The packed index breaks equal cosine
+            // scores in position order. No atomics or per-query scratch array.
+            ulong ceilingKey = ~0ul;
+            int label = -1;
+            float weight = 0.0f;
+            for (uint rank = 0u; rank < 8u; ++rank) {
+                ulong best = 0ul;
+                for (uint i = lane; i < rows; i += 32u) {
+                    const float v = similarity[i];
+                    if (v >= 0.5f && isfinite(v)) {
+                        const ulong key = dspark_pack_cand(v, i);
+                        if (key < ceilingKey) best = max(best, key);
+                    }
+                }
+                for (ushort d = 16; d > 0; d >>= 1) best = max(best, dspark_shuf_u64(best, d));
+                if (best == 0ul) break;
+                if (lane == rank) {
+                    label = history[dspark_unpack_idx(best) + 2u];
+                    weight = min(dspark_unpack_val(best), 1.0f);
+                }
+                ceilingKey = best;
+            }
+            float support = 0.0f, total = 0.0f;
+            for (ushort j = 0; j < 8; ++j) {
+                const float w = simd_shuffle(weight, j);
+                total += w;
+                if (label == simd_shuffle(label, j)) support += w;
+            }
+            // A strict weighted majority, discounted by the closest cosine.
+            const float peak = simd_shuffle(weight, ushort(0));
+            const float margin = 2.0f * support - total;
+            const float gain = (label >= 0 && margin > 0.25f * total)
+                ? 0.69314718f * peak * min(1.0f, margin / total) : 0.0f;
+            const int winner = simd_max(gain > 0.0f ? label : -1);
+            const float bonus = simd_max(gain);
+            if (lane == 0u) { vote[0] = winner; vote[1] = as_type<int>(bonus); }
+            """, header: metalHeader)
+
+    func carryVote(_ history: CarryHistory?, query: MLXArray, seed: MLXArray) -> MLXArray? {
+        let d = configuration.hiddenSize
+        guard let history, (3 ... 1024).contains(history.tokens.dim(0)),
+            query.dtype == .bfloat16, seed.dtype == .int32, d % 8 == 0
+        else { return nil }
+        return Self.runCached(420, d, 0, 0, 0, [history.tokens, history.keys, query, seed]) {
+            Self.carryVoteKernel.prepare(
+                template: [("D", d)], grid: (512, 1, 1), threadGroup: (512, 1, 1),
+                outputShapes: [[2]], outputDTypes: [.int32])
+        }[0]
+    }
+
     /// Fused Stage-2 exact BF16 top-K refinement (`512` threads = `16` SGs for `SMALL_M` (`M <= 512`) or
     /// `1024` threads = `32` SGs; `ulong`-packed order-preserving bitonic top-K; supports `APPEND_PREV ∈ 0...3`,
     /// `GATE_STEP` dead-step early-return, and optional `STEP ∈ 0...3` cumulative + marginal + tail-calibrated row-skip gate).
     private static func makeExactTopKSource(rowSkip: Bool) -> String {
+        // Before step zero there is no sibling. Its otherwise empty pair
+        // carries (vocabulary ID, FP32 bonus bits) for this one selection.
+        let rerank =
+            rowSkip
+            ? """
+                if constexpr (STEP == 0 && K_LIM == 16) {
+                    if (sibIn[0] >= 0) {
+                        const float first = simd_max(sc);
+                        const float adjusted = sc + as_type<float>(sibIn[1]);
+                        if (tk == uint(sibIn[0]) && sc < first && adjusted > first) sc = adjusted;
+                    }
+                }
+            """ : ""
         let gatePrefix = rowSkip ? """
         if constexpr (GATE_STEP > 0) {
             if (previousRowCount[b] <= GATE_STEP || previousProbability[b] < rowSkipParams[GATE_STEP + 1]) {
@@ -4260,9 +4361,10 @@ public final class Inkling2DSparkModel: Module {
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (sg == 0u) {
                 const uint tk = (lane < uint(K_LIM)) ? candTok[lane] : 0xFFFFFFFFu;
-                const float sc = (lane < uint(K_LIM) && tk != 0xFFFFFFFFu)
+                float sc = (lane < uint(K_LIM) && tk != 0xFFFFFFFFu)
                     ? (SMALL_M ? smScore[lane] : ((smScore[lane * 2u] + smScore[lane * 2u + 1u]) + float(foldBias[tk])))
                     : -INFINITY;
+                \(rerank)
                 ulong gk = dspark_pack_cand(sc, tk);
                 #pragma unroll
                 for (ushort d = 8; d > 0; d >>= 1) gk = max(gk, dspark_shuf_u64(gk, d));
@@ -6254,7 +6356,7 @@ public final class Inkling2DSparkModel: Module {
         plan: Inkling2DSparkMarkovPlan, step: Int, latent: MLXArray,
         head: Inkling2DSparkFoldedHead, previousProbability: MLXArray, previousRowCount: MLXArray,
         parameters: MLXArray, appendPrev: [MLXArray] = [], gateStep: Int = 0,
-        previousSiblingState: MLXArray? = nil
+        previousSiblingState: MLXArray? = nil, carryVote: MLXArray? = nil
     ) -> Inkling2DSparkRowSelection {
         let stepRange = step ..< (step + 1)
         if let certified = head.certified, let lower = plan.lower, let upper = plan.upper,
@@ -6277,7 +6379,7 @@ public final class Inkling2DSparkModel: Module {
                 hiddenRow: plan.rows.map { $0[0..., stepRange, 0...].squeezed(axis: 1) },
                 shortlist: shortlist, step: step, previousProbability: previousProbability,
                 previousRowCount: previousRowCount, parameters: parameters, appendPrev: appendPrev,
-                gateStep: gateStep, previousSiblingState: previousSiblingState)
+                gateStep: gateStep, previousSiblingState: step == 0 ? carryVote : previousSiblingState)
         }
         return .init(
             ids: draftTokens(plan: plan, step: step, latent: latent, head: head, appendPrev: appendPrev),

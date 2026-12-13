@@ -58,6 +58,8 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
     /// Flush queued prompt context rows during `observeCommittedTarget` when > 8 rows are queued
     /// (`INKLING2_DSPARK_PREFILL_FLUSH`, default ON), keeping Round 1 decode free of prompt-context work.
     static let prefillFlushEnabled = environmentSwitchDefaultOn("INKLING2_DSPARK_PREFILL_FLUSH")
+    static let carryNeighborsEnabled = environmentSwitchDefaultOn("INKLING2_DSPARK_CARRY_NEIGHBORS")
+        && Inkling2DSparkModel.fusedKernelsEnabled && Inkling2DSparkModel.topKRefine == 16
     /// Warm the drafter's per-layer context-K/V path for fewer than 32 rows at load
     /// (`DARKBLOOM_INKLING2_WARM_CTXKV`, default ON): `mix_features`, the context-K/V projection
     /// (sym-Q6 `NSG 1` / `SK 4`, or its Q8 form) and `ctx_kv_norm_rope`, which a decode window would
@@ -252,6 +254,16 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                     let ws0 = model.markovStep(state: wf, previous: MLXArray([Int32(0)]), context: wc[0..., 0, 0...], zeroState: true)
                     let ws = model.markovStep(state: ws0.state, previous: MLXArray([Int32(0)]), context: wc[0..., 0, 0...])
                     var warmStep: [MLXArray] = [wi.h, wi.residual, wc, wc3, wc4, ws0.state, ws0.latent, ws.state, ws.latent]
+                    // Eight tokens exercise MLX's device input specialization.
+                    if Self.carryNeighborsEnabled, rowSkipParameters != nil,
+                        let vote = model.carryVote(
+                            .init(
+                                keys: MLXArray.zeros([8, c.hiddenSize], dtype: .bfloat16),
+                                tokens: MLXArray.zeros([8], dtype: .int32)),
+                            query: wf, seed: MLXArray([Int32(0)]))
+                    {
+                        warmStep.append(vote)
+                    }
                     // TERMINAL plans (`draftBlock` / `finishDraft`): JIT the dead-tail variants up front.
                     for wk in [1, 2, 3, 4] {
                         warmStep.append(model.markovContext(
@@ -685,6 +697,8 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         /// True until the first round: only prompt history has been observed.
         var promptOnly = true
         var observedTokens: [MLXArray] = []
+        // Request-private. Never exported with the KV prefix checkpoint.
+        var carryHistory: Inkling2DSparkModel.CarryHistory?
 
         init(owner: ObjectIdentifier) { self.owner = owner }
 
@@ -698,6 +712,10 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             if let c = contiguous { out.append(contentsOf: c.evalTargets) }
             if !pending.isEmpty { out.append(contentsOf: pending) }
             if let f = frontier { out.append(f) }
+            if promptOnly, let carryHistory {
+                out.append(carryHistory.keys)
+                out.append(carryHistory.tokens)
+            }
             if let m = markovState { out.append(m) }
             if let h = blockHidden { out.append(h) }
             if !roots.isEmpty { out.append(contentsOf: roots) }
@@ -771,6 +789,36 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         preconditionFailure("Inkling2 DSpark requires request-owned state")
     }
 
+    // Keep the last two rows too: the next prompt chunk can supply their
+    // missing successors. Only rows with both successors are searchable.
+    private func appendCarryHistory(_ observation: CBv2MTPCommittedTargetObservation, to s: State) {
+        let c = configuration
+        let limit = min(1024, c.slidingWindowSize)
+        guard Self.carryNeighborsEnabled, rowSkipParameters != nil, limit >= 3,
+            head.approxBaseHead != nil, head.certified == nil,
+            s.restored == nil, s.committedInputCount == 0 || s.carryHistory != nil,
+            observation.hidden.dtype == .bfloat16, model.dtype == .bfloat16,
+            c.hiddenSize % 8 == 0
+        else {
+            s.carryHistory = nil
+            return
+        }
+        let n = observation.tokens.dim(1)
+        let start = max(0, n - limit)
+        let rows = observation.hidden[0, start ..< n, 0...]
+        let keys = model.markovFeatures(rows)
+        let tokens = observation.tokens[0, start ..< n].asType(.int32)
+        if let previous = s.carryHistory, n < limit {
+            let end = previous.tokens.dim(0)
+            let keepFrom = max(0, end + n - limit)
+            s.carryHistory = .init(
+                keys: concatenated([previous.keys[keepFrom ..< end, 0...], keys], axis: 0),
+                tokens: concatenated([previous.tokens[keepFrom ..< end], tokens], axis: 0))
+        } else {
+            s.carryHistory = .init(keys: keys, tokens: tokens)
+        }
+    }
+
     public func observeCommittedTarget(
         _ observation: CBv2MTPCommittedTargetObservation,
         requestState: any CBv2MTPRequestState
@@ -788,6 +836,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                 && observation.hidden.dim(2) == configuration.featureWidth,
             "Inkling2 DSpark observation \(observation.hidden.shape) is not [1, n, features]")
         guard n > 0 else { return }
+        if s.promptOnly { appendCarryHistory(observation, to: s) }
         s.committedInputCount += n
         if s.promptOnly {
             // Identity evidence matters only while a capture strictly inside
@@ -1147,9 +1196,10 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         // Every chain below (coupled selection, `compiledChain`, row-skip/greedy loop) discards
         // its Markov state after the last step, whose context row only feeds the latent bank,
         // so the plan's last row is TERMINAL. `needNextState` gating is unchanged.
+        let markovFeat = model.markovFeatures(hiddenFlat)
         let plan = model.markovPlan(
             rows: maskRows,
-            markovFeatures: model.markovFeatures(hiddenFlat),
+            markovFeatures: markovFeat,
             head: head, terminal: Inkling2DSparkModel.terminalContextEnabled)
         if Self.pipelinedSubmission {
             // The engine's round submission joins these; nothing waits here.
@@ -1203,6 +1253,9 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             var probability: MLXArray?
             var sibState: MLXArray?
             let useRowSkip = (batch == 1 && (depth == 2 || depth == 3 || depth == 4) && rowSkipParameters != nil)
+            let vote =
+                useRowSkip
+                ? model.carryVote(singleState?.carryHistory, query: markovFeat, seed: seeds) : nil
             for step in 0 ..< depth {
                 let gStep = (useRowSkip && Inkling2RowSkip.gateDeadSteps && step > 0) ? step : 0
                 let next = model.markovStep(
@@ -1220,7 +1273,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                         previousRowCount: rowCount ?? Inkling2RowSkip.oneRow,
                         parameters: rowSkipParameters,
                         appendPrev: isFinalAppend ? drafts : [], gateStep: gStep,
-                        previousSiblingState: depth == 2 ? sibState : nil)
+                        previousSiblingState: depth == 2 ? sibState : nil, carryVote: vote)
                     previous = selected.ids
                     probability = selected.probability
                     rowCount = selected.rowCount
@@ -1344,6 +1397,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         s.frontier = nil
         s.restored = nil
         s.observedTokens = []
+        s.carryHistory = nil
         s.prefixContext = nil
         s.committedInputCount = 0
         s.released = true
@@ -1444,6 +1498,10 @@ extension Inkling2DSparkDrafter: CBv2MTPEarlyProjecting {
             var probability: MLXArray?
             var sibState: MLXArray?
             let useRowSkip = ((depth == 2 || depth == 3 || depth == 4) && rowSkipParameters != nil)
+            // The preamble already chose the physical row (including sibling 2)
+            // and its target seed. No host-side acceptance read is needed.
+            let vote =
+                useRowSkip ? model.carryVote(s.carryHistory, query: markovFeat, seed: seed) : nil
             for step in 0 ..< depth {
                 let gStep = (useRowSkip && Inkling2RowSkip.gateDeadSteps && step > 0) ? step : 0
                 let next = model.markovStep(
@@ -1461,7 +1519,7 @@ extension Inkling2DSparkDrafter: CBv2MTPEarlyProjecting {
                         previousRowCount: nextRowCount ?? Inkling2RowSkip.oneRow,
                         parameters: rowSkipParameters,
                         appendPrev: isFinalAppend ? proposals : [], gateStep: gStep,
-                        previousSiblingState: depth == 2 ? sibState : nil)
+                        previousSiblingState: depth == 2 ? sibState : nil, carryVote: vote)
                     previous = selected.ids
                     probability = selected.probability
                     nextRowCount = selected.rowCount
