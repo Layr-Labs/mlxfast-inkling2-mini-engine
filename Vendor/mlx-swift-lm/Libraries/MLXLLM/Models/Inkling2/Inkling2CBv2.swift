@@ -104,7 +104,8 @@ enum Inkling2EarlySubmit {
     }
     private static let d74Enabled =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_D7_4"] != "0"
-    static let verifyStride = max(0, env("DARKBLOOM_INKLING2_LAYER_SUBMIT") ?? (d74Enabled ? 6 : 4))
+    private static let configuredStride = env("DARKBLOOM_INKLING2_LAYER_SUBMIT")
+    static let verifyStride = max(0, configuredStride ?? (d74Enabled ? 6 : 4))
     static let prefillStride = max(0, env("DARKBLOOM_INKLING2_LAYER_SUBMIT_PREFILL") ?? verifyStride)
     static let serialStride = max(0, env("DARKBLOOM_INKLING2_LAYER_SUBMIT_SERIAL") ?? 0)
     static let firstFlush: Int? = {
@@ -113,13 +114,17 @@ enum Inkling2EarlySubmit {
     }()
     @TaskLocal static var strideOverride: Int? = nil
 
-    static func plan(length: Int, prefill: Bool, rowExact: Bool) -> (first: Int, stride: Int)? {
+    static func plan(length: Int, prefill: Bool, rowExact: Bool) -> (first: Int, stride: Int, lateStride: Int)? {
         let s: Int
         if let o = strideOverride { s = max(0, o) }
         else if prefill { guard length > 16 else { return nil }; s = prefillStride }
         else if rowExact { s = length >= 2 ? verifyStride : serialStride }
         else { return nil }
-        return s > 0 ? (prefill ? s : (firstFlush ?? s), s) : nil
+        guard s > 0 else { return nil }
+        // Explicit strides stay uniform, including an explicit 6 for the control.
+        let mixed = !prefill && rowExact && length >= 2 && d74Enabled
+            && configuredStride == nil && strideOverride == nil
+        return (prefill ? s : (firstFlush ?? s), s, mixed ? 8 : s)
     }
 }
 
@@ -149,6 +154,7 @@ final class Inkling2EngineStepState: Inkling2StepState {
     private(set) var stagedRoots: [MLXArray] = []
     private(set) var flushedStagedRootCount = 0
     private var pendingFlushSlots: [Int] = []
+    private var flushScratch: [MLXArray] = []
     private var seenFlushIDs = Set<ObjectIdentifier>()
     var hasPendingFlushSlots: Bool { !pendingFlushSlots.isEmpty }
 
@@ -171,7 +177,6 @@ final class Inkling2EngineStepState: Inkling2StepState {
         self.gatheredSlots = Array(repeating: nil, count: caches.count)
         stagedRoots.reserveCapacity(caches.count * 2 * recurrentState.count)
         pendingFlushSlots.reserveCapacity(16)
-        seenFlushIDs.reserveCapacity(16)
         if let firstPaged = pagedCaches?.first, let off = firstPaged.singleRowAbsoluteOffset {
             rowOffsets = [off]
         } else {
@@ -390,19 +395,40 @@ final class Inkling2EngineStepState: Inkling2StepState {
         guard !hasPendingWriteFault() else { return }
         CBv2DeferredHostFill.resolveBeforeEvaluation()
         guard !hasPendingWriteFault() else { return }
+        // Borrow storage for this submission only. asyncEval copies the handles
+        // into an MLX vector; keep capacity, never references, between flushes.
         var roots: [MLXArray] = []
-        roots.reserveCapacity(1 + (stagedRoots.count - flushedStagedRootCount) + pendingFlushSlots.count)
+        swap(&roots, &flushScratch)
+        defer {
+            roots.removeAll(keepingCapacity: true)
+            swap(&roots, &flushScratch)
+        }
+        let needed = 1 + (stagedRoots.count - flushedStagedRootCount) + pendingFlushSlots.count
+        roots.reserveCapacity(max(25, needed)) // hidden + eight visits of (conv, SSM, fence)
         roots.append(hidden)
         if flushedStagedRootCount < stagedRoots.count {
             roots.append(contentsOf: stagedRoots[flushedStagedRootCount...])
             flushedStagedRootCount = stagedRoots.count
         }
         if !pendingFlushSlots.isEmpty {
-            seenFlushIDs.removeAll(keepingCapacity: true)
+            // Only cache roots are deduplicated. Scan the short suffix directly
+            // and build a set only for larger batches or caches with extra roots.
+            let cacheStart = roots.count
             for slot in pendingFlushSlots {
                 let inner = pagedCaches?[slot].innerState() ?? (slot < kvCaches.count ? kvCaches[slot].innerState() : [])
+                guard !inner.isEmpty else { continue }
+                if inner.count == 1, roots.count - cacheStart < 8, seenFlushIDs.isEmpty {
+                    let root = inner[0]
+                    if !roots[cacheStart...].contains(where: { $0 === root }) { roots.append(root) }
+                    continue
+                }
+                if seenFlushIDs.isEmpty {
+                    seenFlushIDs.reserveCapacity(16)
+                    for root in roots[cacheStart...] { seenFlushIDs.insert(ObjectIdentifier(root)) }
+                }
                 for arr in inner where seenFlushIDs.insert(ObjectIdentifier(arr)).inserted { roots.append(arr) }
             }
+            if !seenFlushIDs.isEmpty { seenFlushIDs.removeAll(keepingCapacity: true) }
             pendingFlushSlots.removeAll(keepingCapacity: true)
         }
         func submit() {
