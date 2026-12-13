@@ -104,22 +104,35 @@ enum Inkling2EarlySubmit {
     }
     private static let d74Enabled =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_D7_4"] != "0"
-    static let verifyStride = max(0, env("DARKBLOOM_INKLING2_LAYER_SUBMIT") ?? (d74Enabled ? 6 : 4))
+    private static let requestedStride = env("DARKBLOOM_INKLING2_LAYER_SUBMIT")
+    static let verifyStride = max(0, requestedStride ?? (d74Enabled ? 6 : 4))
     static let prefillStride = max(0, env("DARKBLOOM_INKLING2_LAYER_SUBMIT_PREFILL") ?? verifyStride)
     static let serialStride = max(0, env("DARKBLOOM_INKLING2_LAYER_SUBMIT_SERIAL") ?? 0)
+    /// `DARKBLOOM_INKLING2_LAYER_SUBMIT_LATE=N`: verify stride after the midpoint flush (default `24`: none in 48 visits;
+    /// `0` keeps the uniform pre-midpoint stride, i.e. the `717fe705` fixed-6 schedule).
+    private static let lateStride: Int? = {
+        guard let v = env("DARKBLOOM_INKLING2_LAYER_SUBMIT_LATE") else { return 24 }
+        return v > 0 ? v : nil
+    }()
     static let firstFlush: Int? = {
         guard let v = env("DARKBLOOM_INKLING2_LAYER_SUBMIT_FIRST") else { return 2 }
         return v > 0 ? v : nil
     }()
     @TaskLocal static var strideOverride: Int? = nil
 
-    static func plan(length: Int, prefill: Bool, rowExact: Bool) -> (first: Int, stride: Int)? {
+    static func plan(length: Int, prefill: Bool, rowExact: Bool)
+        -> (first: Int, stride: Int, lateStride: Int)?
+    {
         let s: Int
+        var useLate = false
         if let o = strideOverride { s = max(0, o) }
         else if prefill { guard length > 16 else { return nil }; s = prefillStride }
-        else if rowExact { s = length >= 2 ? verifyStride : serialStride }
-        else { return nil }
-        return s > 0 ? (prefill ? s : (firstFlush ?? s), s) : nil
+        else if rowExact {
+            s = length >= 2 ? verifyStride : serialStride
+            // Only default multi-token verification takes the longer late interval.
+            useLate = length >= 2 && d74Enabled && requestedStride == nil
+        } else { return nil }
+        return s > 0 ? (prefill ? s : (firstFlush ?? s), s, useLate ? (lateStride ?? s) : s) : nil
     }
 }
 
@@ -715,7 +728,7 @@ extension Inkling2Model: CBv2DecodeCommandBufferLimitsProviding {
     static let mtpCommandBufferOperations: Int? = {
         let d74 = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_D7_4"] != "0"
         guard let raw = ProcessInfo.processInfo.environment[mtpCommandBufferOperationsKey], let v = Int(raw) else {
-            return d74 ? 200 : 80
+            return d74 ? 400 : 80
         }
         return v > 0 ? v : nil
     }()
