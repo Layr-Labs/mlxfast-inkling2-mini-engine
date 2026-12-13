@@ -2123,6 +2123,13 @@ public final class Inkling2DSparkModel: Module {
         if constexpr (!SEPARATE_PROBABILITIES) {
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
+        [[maybe_unused]] bfloat2 qCache[NO_KV_STAGING ? 8 : 1];
+        if constexpr (NO_KV_STAGING) {
+            #pragma unroll
+            for (int c = 0; c < 8; c++) {
+                qCache[c] = *(const device bfloat2*)(qRowPtr + c * 8);
+            }
+        }
         for (int t0 = tStart; t0 < tEnd; t0 += BK) {
             const int tileLen = min(BK, tEnd - t0);
             [[maybe_unused]] bool second = false, direct = false, ctx0 = false, ctx1 = false;
@@ -2194,8 +2201,8 @@ public final class Inkling2DSparkModel: Module {
                 #pragma clang loop unroll(disable)
                 for (int c = 0; c < 8; c++) {
                     simdgroup_matrix<bfloat16_t, 8, 8> qm, k0, k1;
-                    qm.thread_elements()[0] = qRowPtr[c * 8];
-                    qm.thread_elements()[1] = qRowPtr[c * 8 + 1];
+                    qm.thread_elements()[0] = qCache[c].x;
+                    qm.thread_elements()[1] = qCache[c].y;
                     k0.thread_elements()[0] = (k00 != nullptr) ? k00[c * 8] : bfloat16_t(0);
                     k0.thread_elements()[1] = (k01 != nullptr) ? k01[c * 8] : bfloat16_t(0);
                     k1.thread_elements()[0] = (k10 != nullptr) ? k10[c * 8] : bfloat16_t(0);
