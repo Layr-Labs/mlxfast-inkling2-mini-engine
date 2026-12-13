@@ -1390,6 +1390,14 @@ extension EngineLoopV2 {
             let state = verify.rows[0].assistantState
         else { return }
         let k = verify.k
+        // Only a long history match can extend the burst plan. If copying lasts
+        // through the bonus, the same offset covers another full lookup. Mode 2
+        // discards that draft on a hit and can build it normally on a miss.
+        if verify.skippedDrafter, Self.mtpLookupSpecMode == 2, mtp.usesBurstDepth,
+            k > mtp.planDepth, k == mtp.config.maxDraftTokens, Self.mtpLookupAgreeActive == 0
+        {
+            return
+        }
         let draftTokens = verify.acceptancePacket[0 ..< k].reshaped([1, k])
         let targetTokens = verify.acceptancePacket[k ..< (2 * k + 1)].reshaped([1, k + 1])
         let nextDraftDepth = mtp.usesBurstDepth

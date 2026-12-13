@@ -1,4 +1,5 @@
-// Derived from submission 000e11c2-83bd-4beb-b8d7-83ff5fee56c9's EngineLoopV2+MTPExecution.swift (Apache 2.0). Changed for: none; taken unchanged into terrapinelf's union entry.
+// Derived from submission 000e11c2-83bd-4beb-b8d7-83ff5fee56c9's EngineLoopV2+MTPExecution.swift (Apache 2.0).
+// Modified to extend linear drafts supported by confirmed history.
 // EngineLoopV2+MTPExecution.swift
 //
 // MTP row classification and lazy MLX graph construction.
@@ -6,6 +7,29 @@
 import Foundation
 import MLX
 import MLXFast
+
+/// Only the first omitted proposal can become live. A gated second
+/// Markov step writes zero, so decline that value even on a history hit.
+private let cbv2MTPAgreementLimitKernel = MLXFast.metalKernel(
+    name: "cbv2_mtp_agreement_limit",
+    inputNames: ["drafts", "limit", "sibling", "hints"],
+    outputNames: ["out"],
+    source: """
+        const int live = limit[0];
+        const bool root = live == 1 && hints[0] >= 0 && drafts[0] == hints[0];
+        const bool pair = live == 2 && hints[1] >= 0 && drafts[0] == hints[1]
+            && drafts[1] > 0 && drafts[1] == hints[2];
+        out[0] = sibling[0] == 0 && (root || pair) ? live + 1 : live;
+        """)
+
+private func cbv2MTPAgreementLimit(
+    drafts: MLXArray, limit: MLXArray, sibling: MLXArray, hints: [Int32]
+) -> MLXArray {
+    cbv2MTPAgreementLimitKernel(
+        [drafts, limit, sibling, MLXArray(hints)],
+        grid: (1, 1, 1), threadGroup: (1, 1, 1),
+        outputShapes: [[1]], outputDTypes: [.int32])[0]
+}
 
 /// Fuses non-finite target invalidation (`flags[j] != 0 ? -1 : targets[j]`) and
 /// `[drafts, targets]` concatenation into one op so the acceptance packet rides
@@ -1377,7 +1401,7 @@ extension EngineLoopV2 {
             ? [seedColumn]
             : ([seedColumn] + (blockDraftColumns ?? draftSteps.map { $0.reshaped([batch, 1]) }))
 
-        let rowLimit: MLXArray?
+        let baseLimit: MLXArray?
         if batch == 1, (k == 2 || k == 3 || k == 4), mtp.config.acceptance == .exact,
             logitDiagnostic == nil, verifyRows[0].rec.request.sampling.topLogprobs == 0,
             let state = rowMetadata[0].assistantState,
@@ -1385,9 +1409,9 @@ extension EngineLoopV2 {
         {
             let drafterLimit = provider.verificationRowLimit(for: state)
             // The drafter's confidence says nothing about a lookup proposal.
-            rowLimit = lookupHit ? Self.mtpLookupRowLimit : drafterLimit
+            baseLimit = lookupHit ? Self.mtpLookupRowLimit : drafterLimit
         } else {
-            rowLimit = nil
+            baseLimit = nil
         }
         let siblingFlag: MLXArray?
         if batch == 1, k == 2, !lookupHit, mtp.config.acceptance == .exact,
@@ -1400,6 +1424,23 @@ extension EngineLoopV2 {
             siblingFlag = sibProvider.verificationSiblingFlag(for: state)
         } else {
             siblingFlag = nil
+        }
+        // A sibling-capable two-token block can extend its linear prefix on
+        // device. Bind the same limit to the full target and acceptance packet.
+        let rowLimit: MLXArray?
+        if let siblingFlag, let baseLimit, blockDraftIDs != nil, lookupProposal == nil,
+            nativeShutdownState == nil, mtp.usesBurstDepth,
+            Self.mtpPromptLookupEnabled, Self.mtpLookupMinN == 4, Self.mtpLookupAgreeActive == 0,
+            verifyRows[0].rec.request.stopStrings.isEmpty,
+            !CBv2MTPVerifyPenalties.appliesAny(verifyRows[0].rec.request.sampling),
+            verifyRows[0].rec.request.sampling.logitBias.isEmpty,
+            let carry = verifyRows[0].carry,
+            let hints = CBv2PromptAgreement.hints(verifyRows[0].rec.tokens, carry: carry.token)
+        {
+            rowLimit = cbv2MTPAgreementLimit(
+                drafts: draftIDs, limit: baseLimit, sibling: siblingFlag, hints: hints)
+        } else {
+            rowLimit = baseLimit
         }
         let target = try CBv2MTPSiblingVerifyFlag.$current.withValue(siblingFlag.map { .init($0) }) {
             try CBv2MTPVerificationRowLimit.$current.withValue(rowLimit.map { .init($0) }) {
@@ -1599,6 +1640,11 @@ extension EngineLoopV2 {
                         grid: (sibTot, 1, 1), threadGroup: (min(sibTot, 256), 1, 1),
                         outputShapes: [[sibTot]], outputDTypes: [.int32])[0]
                     targets.append(contentsOf: [pkt, rlPkt, sibPkt, sibZero.asType(.float32)])
+                    if supportsSibling, mtp.usesBurstDepth, depth == 2 {
+                        targets.append(cbv2MTPAgreementLimit(
+                            drafts: d0, limit: Self.mtpLookupRowLimit, sibling: sibZero,
+                            hints: [-1, -1, -1]))
+                    }
                     warmedPacketKernel = true
                 }
                 if let limits = (model as? any CBv2DecodeCommandBufferLimitsProviding)?

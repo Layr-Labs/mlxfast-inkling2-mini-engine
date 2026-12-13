@@ -26,6 +26,41 @@ public enum CBv2MTPSiblingVerifyFlag {
     @TaskLocal public static var current: Value? = nil
 }
 
+/// Complete a four-gram with either one or two learned tokens. A prefix
+/// with conflicting continuations supplies no evidence for that depth.
+enum CBv2PromptAgreement {
+    static func hints(_ confirmed: [Int], carry: Int) -> [Int32]? {
+        let end = confirmed.count
+        guard end >= 4, confirmed.last == carry else { return nil }
+        return confirmed.withUnsafeBufferPointer { tokens in
+            let prev = tokens[end - 2], before = tokens[end - 3]
+            var root: Int?
+            var pair: (Int, Int)?
+            var rootConflict = false, pairConflict = false
+            for i in 1 ..< (end - 1) where tokens[i] == carry && tokens[i - 1] == prev {
+                let next = tokens[i + 1]
+                if i >= 2, tokens[i - 2] == before {
+                    if let root, root != next { rootConflict = true }
+                    root = next
+                }
+                if i + 2 < end {
+                    let continuation = (next, tokens[i + 2])
+                    if let pair, pair != continuation { pairConflict = true }
+                    pair = continuation
+                }
+                if rootConflict && pairConflict { return nil }
+            }
+            let first = rootConflict ? -1 : root ?? -1
+            let (head, tail) = pairConflict ? (-1, -1) : pair ?? (-1, -1)
+            guard first >= 0 || (head >= 0 && tail >= 0),
+                let a = Int32(exactly: first), let b = Int32(exactly: head),
+                let c = Int32(exactly: tail)
+            else { return nil }
+            return [a, b, c]
+        }
+    }
+}
+
 /// Incremental per-request O(1) 4-gram & 8-gram Recency-Indexed Suffix Matcher.
 /// Lazily indexes 4-gram (`minN < 8`) and 8-gram (`minN >= 8`) endpoints into recency-ordered
 /// linked lists so any `minN >= 4` longest exact suffix match (`minN ... maxN`, tie-broken by
