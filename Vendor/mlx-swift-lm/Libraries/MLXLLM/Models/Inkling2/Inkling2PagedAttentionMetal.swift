@@ -3121,7 +3121,9 @@ enum Inkling2PagedAttentionMetal {
             threadgroup float tg_ps[8 * 8];
             threadgroup float tg_hm[16];
             threadgroup float tg_hl[16];
-            threadgroup int tg_page_id[8];
+            // Each K-page producer resolves the V head once. The four dimension
+            // groups in its half consume it after the existing threadgroup barrier.
+            const device T* threadgroup tg_vpage[8];
             threadgroup uchar tg_page_act[8];
 
             const short2 fc = ink2::frag_coord(lane);
@@ -3152,7 +3154,7 @@ enum Inkling2PagedAttentionMetal {
                     : 0;
                 if (lane == 0) {
                     tg_page_act[sg] = my_page_active ? (is_fast ? 1 : 2) : 0;
-                    tg_page_id[sg] = pg_entry;
+                    if (my_page_active) tg_vpage[sg] = pages.value_page(pg_entry) + head;
                 }
                 if (my_page_active) {
                     const threadgroup T* qptr = present ? (tg_q + fc.y * D + fc.x) : (tg_q + fc.x);
@@ -3207,7 +3209,7 @@ enum Inkling2PagedAttentionMetal {
                     ink2::frag pf0, pf1;
                     ink2::set_frag(pf0, pfv.x, pfv.y);
                     ink2::set_frag(pf1, pfv.z, pfv.w);
-                    const device T* vpage = pages.value_page(tg_page_id[pg_slot]) + head;
+                    const device T* vpage = tg_vpage[pg_slot];
                     _Pragma("clang loop unroll(full)")
                     for (int ci = 0; ci < C_PER_SG; ci++) {
                         o[ci].thread_elements()[0] *= corr;
