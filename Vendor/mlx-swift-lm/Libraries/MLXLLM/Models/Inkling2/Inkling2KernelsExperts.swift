@@ -789,8 +789,15 @@ extension Inkling2Kernels {
     /// once for all R rows, and the 32 FMAs per row in the tiles' k-slot
     /// order (`ink2_row_dot`). Operand casts are dropped: every weight and
     /// input value is exact in the operand type, so they are identities.
-    static let expertsGemvHeader =
-        header + (expertPairDecodeEnabled ? "\n#define INK2E_FAST_PAIR_DECODE 1\n" : "")
+    static let expertsGemvHeader = makeExpertsGemvHeader(selectScale: false)
+    private static let gateUpR3Header = makeExpertsGemvHeader(selectScale: true)
+
+    private static func makeExpertsGemvHeader(selectScale: Bool) -> String {
+        // The nine K steps consume three pairs from each of the three preloaded words.
+        let scaleReload = selectScale
+            ? "sw = select(select(sw, sc.sw2, it == 6u), sc.sw1, it == 3u);"
+            : "sw = (it == 3u) ? sc.sw1 : ((it == 6u) ? sc.sw2 : sw);"
+        return header + (expertPairDecodeEnabled ? "\n#define INK2E_FAST_PAIR_DECODE 1\n" : "")
         + (expertPlaneStream ? "\n#define INK2E_PLANE_STREAM 1\n" : "") + """
 
             #ifdef INK2E_FAST_PAIR_DECODE
@@ -2095,7 +2102,7 @@ extension Inkling2Kernels {
                             as_type<half>(ushort((baseP184 + ((pair >> 4) & 15u)) << 7)));
                     }
                     if constexpr (MODE == 1) {
-                        sw = (it == 3u) ? sc.sw1 : ((it == 6u) ? sc.sw2 : sw);
+                        \(scaleReload)
                     } else {
                         sw = (it == 3u) ? sc.sw1 : sw;
                     }
@@ -3445,6 +3452,7 @@ inline void ink2e_mxp6_dot_r1(
     acc[0] = a0; if constexpr (NP == 2) acc[1] = a1;
 }
 """
+    }
 
     /// Version-2 gate/up: SK adjacent lanes per (pair, gate/up row pair), each
     /// running one chain of both rows; the tiles' SwiGLU epilogue.
@@ -3658,7 +3666,9 @@ inline void ink2e_mxp6_dot_r1(
     /// NVFP4 planned grouped gate/up using preloaded 5-bit warp-coalesced scales (0 K-loop scale loads).
     private static let plannedGateUpGroupBlocksSc5Kernel = makePlannedGateUpSc5Kernel(withTouch: false)
     private static let plannedGateUpGroupBlocksSc5TouchKernel = makePlannedGateUpSc5Kernel(withTouch: true)
-    private static func makePlannedGateUpSc5Kernel(withTouch: Bool) -> MLXFast.MLXFastKernel {
+    private static let gateUpSc5R3Kernel = makePlannedGateUpSc5Kernel(withTouch: false, selectScale: true)
+    private static let gateUpSc5R3TouchKernel = makePlannedGateUpSc5Kernel(withTouch: true, selectScale: true)
+    private static func makePlannedGateUpSc5Kernel(withTouch: Bool, selectScale: Bool = false) -> MLXFast.MLXFastKernel {
         rowLimitedKernel(
             name: withTouch ? "inkling2_experts_gate_up_group_blocks_sc5_touch" : "inkling2_experts_gate_up_group_blocks_sc5",
             inputNames: (withTouch ? ["slcDep"] : []) + ["x", "items", "order", "w", "sc5", "sc", "gs", "caps"],
@@ -3711,7 +3721,7 @@ inline void ink2e_mxp6_dot_r1(
                 }
             }
             """,
-        header: expertsGemvHeader)
+            header: selectScale ? gateUpR3Header : expertsGemvHeader)
     }
 
     /// NVFP4 planned grouped down using preloaded 5-bit warp-coalesced scales (0 K-loop scale loads).
@@ -4887,7 +4897,9 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                         ? (hasTouch ? plannedGateUpGroupBlocksMxP6TouchKernel : plannedGateUpGroupBlocksMxP6Kernel)
                         : (isMx
                             ? (hasTouch ? plannedGateUpGroupBlocksMxSc3TouchKernel : plannedGateUpGroupBlocksMxSc3Kernel)
-                            : (hasTouch ? plannedGateUpGroupBlocksSc5TouchKernel : plannedGateUpGroupBlocksSc5Kernel))
+                            : (rows == 3 && maxPairs == 3 && ps.mode == 6 && hidden == 2304
+                                ? (hasTouch ? gateUpSc5R3TouchKernel : gateUpSc5R3Kernel)
+                                : (hasTouch ? plannedGateUpGroupBlocksSc5TouchKernel : plannedGateUpGroupBlocksSc5Kernel)))
                     return kern.prepare(template: template(gateUp, n: gateUp.outputs, k: hidden, pf: 1, shared: true) + extra,
                         grid: ((intermediate + upPerTile - 1) / upPerTile * upThreads, slots, 1),
                         threadGroup: (upThreads, 1, 1), outputShapes: [[pairs, intermediate]], outputDTypes: [x.dtype])
