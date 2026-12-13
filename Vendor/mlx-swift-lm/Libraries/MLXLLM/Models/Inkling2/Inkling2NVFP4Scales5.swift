@@ -14,6 +14,7 @@ import MLX
 enum Inkling2ExpertWeightTiles {
     static let downEnabled = enabled("DOWN", default: true)
     static let tileUpEnabled = enabled("UP", default: true)
+    static let jointDownEnabled = enabled("JOINT_DOWN", default: true)
     /// `0-ULP` NVFP4 `BITREV_PACK` (`DARKBLOOM_INKLING2_DEC_BITREV=0|1|2`, default `1`):
     /// - `0`: off (raw NVFP4 words).
     /// - `1`: bitrev-pack both `gateUp` (tiled unless `EXPERT_WTILE_UP=0`, auto `slcTouch` via `upEnabled`)
@@ -31,6 +32,7 @@ enum Inkling2ExpertWeightTiles {
         let packed: MLXArray
         let isTiled: Bool
         let isBitrev: Bool
+        let joint: Bool
     }
 
     private static func enabled(_ projection: String, default fallback: Bool) -> Bool {
@@ -45,6 +47,7 @@ enum Inkling2ExpertWeightTiles {
         let packed: MLXArray
         let isTiled: Bool
         let isBitrev: Bool
+        let headers: MLXArray?
     }
 
     private static let lock = NSLock()
@@ -60,18 +63,26 @@ enum Inkling2ExpertWeightTiles {
 
     static func lookup(_ weight: MLXArray) -> MLXArray? {
         guard let id = identity(weight) else { return nil }
-        return lock.withLock { entries[id]?.packed }
+        return lock.withLock {
+            guard let entry = entries[id], entry.headers == nil else { return nil }
+            return entry.packed
+        }
     }
 
-    static func lookupEntry(_ weight: MLXArray) -> WeightEntry? {
+    static func lookupEntry(_ weight: MLXArray, matching scales: MLXArray? = nil) -> WeightEntry? {
         guard let id = identity(weight) else { return nil }
         return lock.withLock {
-            entries[id].map { WeightEntry(packed: $0.packed, isTiled: $0.isTiled, isBitrev: $0.isBitrev) }
+            guard let entry = entries[id], entry.headers == nil || entry.headers === scales else { return nil }
+            return WeightEntry(packed: entry.packed, isTiled: entry.isTiled,
+                               isBitrev: entry.isBitrev, joint: entry.headers != nil)
         }
     }
 
     @discardableResult
-    static func warm(_ weight: MLXArray, tiled requestedTiling: Bool = true, bitrev: Bool = false) -> MLXArray? {
+    static func warm(
+        _ weight: MLXArray, tiled requestedTiling: Bool = true, bitrev: Bool = false,
+        downScales: Inkling2NVFP4Scales5Bank? = nil
+    ) -> MLXArray? {
         guard weight.ndim == 3 else { return nil }
         let tileRows = weight.dim(2) == 2304 / 8 ? 8 : 4
         let tiled = requestedTiling && weight.dim(1).isMultiple(of: tileRows)
@@ -81,6 +92,16 @@ enum Inkling2ExpertWeightTiles {
             weight.dim(2) > 0, weight.dim(2) % 4 == 0, weight.size / 4 <= Int(Int32.max)
         else { return nil }
 
+        // Mode 3 has no variable-length pool: four rows occupy 48 scale words
+        // followed by 4 * 144 weight words, including the compact final K step.
+        let headers: MLXArray?
+        if jointDownEnabled, tiled, weight.dim(2) == 144, let bank = downScales,
+            bank.mode == 3, bank.packed.shape == [weight.dim(0), weight.dim(1) / 4, 48]
+        {
+            headers = bank.packed
+        } else {
+            headers = nil
+        }
         // Module.update can replace the descriptor of the same Swift parameter wrapper.
         let source = weight.sharingArray()
         guard let id = identity(source) else { return nil }
@@ -88,24 +109,26 @@ enum Inkling2ExpertWeightTiles {
             entries = entries.filter { key, entry in
                 entry.owner != nil && (entry.owner !== weight || key == id)
             }
-            if let hit = entries[id], hit.isTiled == tiled, hit.isBitrev == bitrev {
+            if let hit = entries[id], hit.isTiled == tiled, hit.isBitrev == bitrev, hit.headers === headers {
                 return hit.packed
             }
 
             let template: [(String, any KernelTemplateArg)] = [
                 ("SB", source.dim(2) / 4), ("COUNT", source.size / 4),
                 ("TILED", tiled), ("BITREV", bitrev), ("TILE_ROWS", tileRows),
+                ("JOINT", headers != nil),
             ]
             let grid = (source.size / 4, 1, 1)
+            let shape = headers == nil ? source.shape : [source.dim(0), source.dim(1) / 4, 624]
             let packed = packKernel(
-                [source], template: template, grid: grid, threadGroup: (256, 1, 1),
-                outputShapes: [source.shape], outputDTypes: [.uint32])[0]
+                [source, headers ?? source], template: template, grid: grid, threadGroup: (256, 1, 1),
+                outputShapes: [shape], outputDTypes: [.uint32])[0]
             let errors = verifyKernel(
-                [source, packed], template: template, grid: grid, threadGroup: (256, 1, 1),
+                [source, packed, headers ?? source], template: template, grid: grid, threadGroup: (256, 1, 1),
                 outputShapes: [[1]], outputDTypes: [.uint32], initValue: 0)[0]
             guard errors.item(UInt32.self) == 0 else { return nil }
             entries[id] = Entry(
-                owner: weight, source: source, packed: packed, isTiled: tiled, isBitrev: bitrev)
+                owner: weight, source: source, packed: packed, isTiled: tiled, isBitrev: bitrev, headers: headers)
             return packed
         }
     }
@@ -114,7 +137,7 @@ enum Inkling2ExpertWeightTiles {
     // When BITREV is enabled, each uint32 word (8 E2M1 nibbles) is bijectively bitrev-packed
     // via E(t) | reverse_bits(E(t >> 4)) using reverse_bits(0x8E8E8E8Eu) == ~0x8E8E8E8Eu.
     private static let packKernel = MLXFast.metalKernel(
-        name: "inkling2_expert_wtile_pack", inputNames: ["raw"], outputNames: ["packed"],
+        name: "inkling2_expert_wtile_pack", inputNames: ["raw", "headers"], outputNames: ["packed"],
         source: """
             const uint i = thread_position_in_grid.x;
             if (i >= COUNT) return;
@@ -141,11 +164,20 @@ enum Inkling2ExpertWeightTiles {
                 const uint4 e_hi = ((hi & 0x07070707u) << 1u) | ((hi & 0x08080808u) << 4u);
                 v = e_lo | metal::reverse_bits(e_hi);
             }
-            ((device uint4*)packed)[i] = v;
+            uint dst = i;
+            if constexpr (JOINT) {
+                const uint tile = i / 144u, slot = i % 144u;
+                if (slot < 12u) {
+                    ((device uint4*)packed)[tile * 156u + slot] =
+                        ((const device uint4*)headers)[tile * 12u + slot];
+                }
+                dst = tile * 156u + 12u + slot;
+            }
+            ((device uint4*)packed)[dst] = v;
             """)
 
     private static let verifyKernel = MLXFast.metalKernel(
-        name: "inkling2_expert_wtile_verify", inputNames: ["raw", "packed"], outputNames: ["errors"],
+        name: "inkling2_expert_wtile_verify", inputNames: ["raw", "packed", "headers"], outputNames: ["errors"],
         source: """
             const uint i = thread_position_in_grid.x;
             if (i >= COUNT) return;
@@ -154,6 +186,13 @@ enum Inkling2ExpertWeightTiles {
                 const uint row = i / SB, s = i % SB;
                 const uint step = s / 8, width = min(8u, uint(SB) - step * 8);
                 offset = (row / TILE_ROWS) * (TILE_ROWS * SB) + step * (8 * TILE_ROWS) + (row % TILE_ROWS) * width + s % 8;
+            }
+            if constexpr (JOINT) {
+                const uint tile = (i / SB) / TILE_ROWS;
+                offset += (tile + 1u) * 12u;
+                if (i < COUNT / 3u && headers[i] != packed[(i / 48u) * 624u + i % 48u]) {
+                    atomic_fetch_or_explicit((device atomic_uint*)errors, 1u, memory_order_relaxed);
+                }
             }
             uint4 got = ((const device uint4*)packed)[offset];
             if constexpr (BITREV) {
@@ -312,37 +351,32 @@ enum Inkling2NVFP4Scales5 {
                 guard let q = bank as? Inkling2QuantizedExpertBank,
                     (q.format == .nvfp4 && enabled) || (q.format == .mxfp8 && mxSc3Enabled)
                 else { continue }
+                let built = warm(scales: q.scales, k: q.inputDimensions, format: q.format)
                 if q.format == .nvfp4 {
                     let doTile = bi == 0 ? tileUp : tileDown
                     let doBitrev = bi == 0 ? bitrevUp : bitrevDown
                     if doTile || doBitrev {
-                        if Inkling2ExpertWeightTiles.warm(q.weight, tiled: doTile, bitrev: doBitrev) != nil, doBitrev {
+                        if Inkling2ExpertWeightTiles.warm(q.weight, tiled: doTile, bitrev: doBitrev,
+                            downScales: bi == 1 ? built : nil) != nil, doBitrev {
                             bitrevCount += 1
                         }
                     }
                 }
-                let sc = q.scales.sharingArray()
-                guard let id = scaleIdentity(sc) else { continue }
-                if lock.withLock({ banks[id] != nil }) { continue }
-                let built = encodeAndVerify(sc, k: q.inputDimensions, format: q.format)
-                lock.withLock {
-                    if banks[id] == nil { banks[id] = (sc, built) }
-                }
                 if bi == 0, mode6Enabled || logEnabled {
                     // One line per gate/up bank, through the lookup the launch sites use
                     // (mode 0 = no packed bank: decode reads the raw scales).
-                    let seen = lookup(sc, format: q.format, k: q.inputDimensions)
+                    let seen = lookup(q.scales, format: q.format, k: q.inputDimensions)
                     let msg = "[ExpertSc] mode=\(seen?.mode ?? 0) pool=\(seen?.poolWords ?? 0)\n"
                     FileHandle.standardError.write(Data(msg.utf8))
                 }
                 if let built {
                     builtCount += 1
-                    totalRaw += sc.nbytes
+                    totalRaw += q.scales.nbytes
                     totalPack += built.packed.nbytes
                     if logEnabled && (li < 2 || q.format == .mxfp8) {
                         let name = bi == 0 ? "gateUp" : "down"
                         let msg = String(format: "[ExpertSc] L%02d %@ mode=%d allFit=%d %d->%d B ok\n",
-                            li, name, built.mode, built.allFit ? 1 : 0, sc.nbytes, built.packed.nbytes)
+                            li, name, built.mode, built.allFit ? 1 : 0, q.scales.nbytes, built.packed.nbytes)
                         FileHandle.standardError.write(Data(msg.utf8))
                     }
                 } else if logEnabled {
