@@ -3426,6 +3426,16 @@ extension Inkling2PagedAttentionMetal {
         b = b.replacingOccurrences(
             of: "table[(pos / S) % tlen]", with: "table[uint(pos) / S == uint(tlen) ? 0u : uint(pos) / S]")
         b = b.replacingOccurrences(of: "maxparts == 1", with: "false")
+        // row.base == 0 && qstart + L <= window guarantees lowest_key(...) == 0 for every query in the tile.
+        b = csOnce(b, "const int p_est = ink2::lowest_key(qstart, base, window) / PTOK + z;", "const int p_est = z;")
+        b = csOnce(b, "const int pfirst = ink2::lowest_key(qstart, base, window) / PTOK;", "constexpr int pfirst = 0;")
+        b = csOnce(b, "const int lo_min = ink2::lowest_key(q0, base, window);", "constexpr int lo_min = 0;")
+        b = csOnce(b, "const int klo = max(p * PTOK, lo_min), khi = min((p + 1) * PTOK - 1, q_max);",
+            "const int klo = p * PTOK, khi = min((p + 1) * PTOK - 1, q_max);")
+        b = csOnce(b, "const int lo_row = present ? ink2::lowest_key(qpos_row, base, window) : 0;", "constexpr int lo_row = 0;")
+        b = csOnce(b, "const int sg_lo = ink2::lowest_key(sg_qpos, base, window);", "constexpr int sg_lo = 0;")
+        b = csOnce(b, "const bool sg_valid = ((int)sg < pairs) && part_active && (sg_lo <= (p + 1) * PTOK - 1) && (sg_qpos_hi >= p * PTOK);",
+            "const bool sg_valid = ((int)sg < pairs) && part_active && (sg_qpos_hi >= p * PTOK);")
 
         // Each SIMD group owns one aligned page. Only pages containing old keys read the table.
         b = csOnce(b, "constexpr int HALF = PTOK / 2;", "")

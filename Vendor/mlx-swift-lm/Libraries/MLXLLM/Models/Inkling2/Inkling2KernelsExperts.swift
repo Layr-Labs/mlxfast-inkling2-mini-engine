@@ -2090,9 +2090,8 @@ extension Inkling2Kernels {
                         sw = (it == 4u) ? sc.sw1 : ((it == 8u) ? sc.sw2 : sw);
                         const uint pair = sw;
                         sw >>= 8u;
-                        return half2(
-                            as_type<half>(ushort((baseP184 + (pair & 15u)) << 7)),
-                            as_type<half>(ushort((baseP184 + ((pair >> 4) & 15u)) << 7)));
+                        const uint spread = ((pair & 255u) * 0x80080u) & 0x07800780u;
+                        return as_type<half2>(baseP184 * 0x800080u + spread);
                     }
                     if constexpr (MODE == 1) {
                         sw = (it == 3u) ? sc.sw1 : ((it == 6u) ? sc.sw2 : sw);
@@ -2101,9 +2100,8 @@ extension Inkling2Kernels {
                     }
                     const uint pair = sw;
                     sw >>= 10u;
-                    return half2(
-                        as_type<half>(ushort((baseP184 + (pair & 31u)) << 7)),
-                        as_type<half>(ushort((baseP184 + ((pair >> 5) & 31u)) << 7)));
+                    const uint spread = ((pair & 1023u) * 0x40080u) & 0x0F800F80u;
+                    return as_type<half2>(baseP184 * 0x800080u + spread);
                 }
                 (void)sw;
                 if constexpr (MODE == 2) {
@@ -3655,16 +3653,36 @@ inline void ink2e_mxp6_dot_r1(
         source: plannedGroupPreamble + downGroupBlocksBody,
         header: expertsGemvHeader)
 
+    private static let directUpEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SC5_DIRECT_UP"] != "0"
     /// NVFP4 planned grouped gate/up using preloaded 5-bit warp-coalesced scales (0 K-loop scale loads).
-    private static let plannedGateUpGroupBlocksSc5Kernel = makePlannedGateUpSc5Kernel(withTouch: false)
-    private static let plannedGateUpGroupBlocksSc5TouchKernel = makePlannedGateUpSc5Kernel(withTouch: true)
-    private static func makePlannedGateUpSc5Kernel(withTouch: Bool) -> MLXFast.MLXFastKernel {
-        rowLimitedKernel(
-            name: withTouch ? "inkling2_experts_gate_up_group_blocks_sc5_touch" : "inkling2_experts_gate_up_group_blocks_sc5",
-            inputNames: (withTouch ? ["slcDep"] : []) + ["x", "items", "order", "w", "sc5", "sc", "gs", "caps"],
-            outputNames: ["out"],
-            source: (withTouch ? "(void)slcDep;\n" : "") + plannedGroupPreamble + """
-
+    private static let plannedGateUpGroupBlocksSc5Kernel = makePlannedGateUpSc5Kernel(withTouch: false, direct: false)
+    private static let plannedGateUpGroupBlocksSc5TouchKernel = makePlannedGateUpSc5Kernel(withTouch: true, direct: false)
+    private static let plannedGateUpGroupBlocksSc5DirectKernel = makePlannedGateUpSc5Kernel(withTouch: false, direct: true)
+    private static let plannedGateUpGroupBlocksSc5DirectTouchKernel = makePlannedGateUpSc5Kernel(withTouch: true, direct: true)
+    private static func makePlannedGateUpSc5Kernel(withTouch: Bool, direct: Bool) -> MLXFast.MLXFastKernel {
+        let preamble: String
+        let rowPhase: String
+        if direct {
+            preamble = """
+            const uint sub = tid & 7u;
+            const uint local = tid >> 3u;
+            const uint hsel = local & 1u;
+            const uint group = threadgroup_position_in_grid.x;
+            const uint i = (group << 2) + (local >> 1);
+            constexpr bool valid = true;
+            const uint wTile = uint(expert) * uint(N / 8) + group;
+            const size_t r0 = size_t(wTile) * 8u + local;
+            const float inv = (gs[expert] / 2688.0f) * (NARROW_MUL ? 128.0f : 1.0f);
+            constexpr uint TILE_STRIDE = (MODE == 2 || MODE == 6) ? 80u : 96u;
+            const device uint* tileBase = sc5 + size_t((wTile << 1) + (local >> 2)) * TILE_STRIDE;
+            const device WT* wBase = w + size_t(wTile) * uint(8 * (K / 8)) + size_t(tid) * 4u;
+            const uint4 firstWeight = *((const device uint4*)wBase);
+            const ink2e_sc5_regs scRegs = ink2e_sc5_preload<MODE>(tileBase, local & 3u, sub);
+            """
+            rowPhase = "local"
+        } else {
+            preamble = """
             const int sub = int(tid) % SK;
             const int local = int(tid) / SK;
             const int hsel = local % 2;
@@ -3681,12 +3699,26 @@ inline void ink2e_mxp6_dot_r1(
             const uint4 firstWeight = WTILE && sub < K / 32
                 ? *((const device uint4*)wBase) : uint4(0);
             const ink2e_sc5_regs scRegs = ink2e_sc5_preload<MODE>(tileBase, row & 3u, uint(sub));
+            """
+            rowPhase = "row % (K == 2304 ? 8u : 4u)"
+        }
+        let kname: String
+        if direct {
+            kname = withTouch ? "inkling2_experts_gate_up_group_blocks_sc5_direct_touch" : "inkling2_experts_gate_up_group_blocks_sc5_direct"
+        } else {
+            kname = withTouch ? "inkling2_experts_gate_up_group_blocks_sc5_touch" : "inkling2_experts_gate_up_group_blocks_sc5"
+        }
+        return rowLimitedKernel(
+            name: kname,
+            inputNames: (withTouch ? ["slcDep"] : []) + ["x", "items", "order", "w", "sc5", "sc", "gs", "caps"],
+            outputNames: ["out"],
+            source: (withTouch ? "(void)slcDep;\n" : "") + plannedGroupPreamble + "\n" + preamble + """
             for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
                 const int nb = SINGLE ? pairs : min(MAXP, pairs - first);
                 float acc[MAXP];
                 ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, TOPK, (MODE == 6 ? 1 : MODE), PF1, MPOPT, ALL_FIT, SPLIT, NP4_OPT, WTILE, DEC_UNPACK, DEC_BITREV, SW_SHIFT, NARROW_MUL, UP_PLANE3>(
                     x, ink2_list + first, nb, wBase,
-                    sc + r0 * ink2_scale_stride<1, K>(), scRegs, sub, acc, 1, row % (K == 2304 ? 8u : 4u), firstWeight);
+                    sc + r0 * ink2_scale_stride<1, K>(), scRegs, sub, acc, 1, \(rowPhase), firstWeight);
                 if constexpr (PACK_PLAN && SINGLE && ACT_TABLE && SK == 8 && MAXP == 3) {
                     // The p-th ordered dot lands on sublane p in both halves.
                     float mine = ink2e_chain_total<SK>(acc[0]);
@@ -4939,8 +4971,11 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                 let usePlane3 = !isMx && rows == 3 && topK == 8 && hidden == 2304
                     && x.dtype == .bfloat16 && packedPlan
                     && (planeProbe?.enabled ?? (ps.plane3Enabled && ps.plane3Weight === gateUp.weight))
+                let directUp = directUpEnabled && !isMx && useWTile && upThreads == 64
+                    && (ps.mode == 1 || ps.mode == 2 || ps.mode == 6)
+                    && gateUp.outputs == 2304 && hidden == 2304 && experts == 128 && topK == 8
                 let upKey = LaunchKey(
-                    kernel: (p6 != nil ? (hasTouch ? 588 : 88) : (isMx ? (hasTouch ? 580 : 80) : (hasTouch ? 578 : 78))) + flags, dtype: x.dtype, weightType: gateUp.weight.dtype,
+                    kernel: (p6 != nil ? (hasTouch ? 588 : 88) : (isMx ? (hasTouch ? 580 : 80) : (directUp ? (hasTouch ? 778 : 278) : (hasTouch ? 578 : 78)))) + flags, dtype: x.dtype, weightType: gateUp.weight.dtype,
                     a: ps.mode + 10 * maxPairs + (singleBlock ? 100 : 0) + 1000 * pf + 10_000 * mpOpt
                         + (ps.allFit ? 100_000 : 0) + (!isMx && expertSc5Split ? 200_000 : 0)
                         + (actTable ? 400_000 : 0) + 1_000_000 * upThreads + 1_000_000_000 * p6B + (moeBit4 ? 4_000_000_000 : 0)
@@ -4962,7 +4997,9 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                         ? (hasTouch ? plannedGateUpGroupBlocksMxP6TouchKernel : plannedGateUpGroupBlocksMxP6Kernel)
                         : (isMx
                             ? (hasTouch ? plannedGateUpGroupBlocksMxSc3TouchKernel : plannedGateUpGroupBlocksMxSc3Kernel)
-                            : (hasTouch ? plannedGateUpGroupBlocksSc5TouchKernel : plannedGateUpGroupBlocksSc5Kernel))
+                            : (directUp
+                                ? (hasTouch ? plannedGateUpGroupBlocksSc5DirectTouchKernel : plannedGateUpGroupBlocksSc5DirectKernel)
+                                : (hasTouch ? plannedGateUpGroupBlocksSc5TouchKernel : plannedGateUpGroupBlocksSc5Kernel)))
                     return kern.prepare(template: template(gateUp, n: gateUp.outputs, k: hidden, pf: 1, shared: true) + extra,
                         grid: ((intermediate + upPerTile - 1) / upPerTile * upThreads, slots, 1),
                         threadGroup: (upThreads, 1, 1), outputShapes: [[pairs, intermediate]], outputDTypes: [x.dtype])
