@@ -255,14 +255,14 @@ extension EngineLoopV2 {
                     additionalTokens: rec.capacityTokensForChunk(
                         start: rec.numComputedTokens, count: 1 + extK)) ?? true
             {
-                let proposal = Self.mtpPromptLookup(
+                let match = Self.mtpPromptLookupMatch(
                     rec.tokens, carry: carry.token, minK: depth, maxK: extK,
                     requestID: rec.id.raw)
                 mtp.storePlannedLookup(
                     id: rec.id, tokensCount: rec.tokens.count, carryToken: carry.token,
-                    minK: depth, proposal: proposal)
-                if let proposal {
-                    return .round(k: proposal.count)
+                    minK: depth, match: match)
+                if let match {
+                    return .round(k: match.tokens.count)
                 }
             }
             return .round(k: depth)

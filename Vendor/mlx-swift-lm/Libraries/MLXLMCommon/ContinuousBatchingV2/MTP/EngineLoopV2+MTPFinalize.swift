@@ -1373,6 +1373,23 @@ extension EngineLoopV2 {
         return false
     }
 
+    static let mtpLookupRunwayEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_LOOKUP_RUNWAY"]?.lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+    static let mtpLookupRunwayMinExtra: Int = {
+        let v = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_LOOKUP_RUNWAY_EXTRA"].flatMap(Int.init) ?? 2
+        return max(1, v)
+    }()
+    static let mtpLookupRunwayMinLen: Int = {
+        let v = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_LOOKUP_RUNWAY_MIN_LEN"].flatMap(Int.init) ?? 4
+        return max(4, v)
+    }()
+    static let mtpTerminalSpecGuardEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_TERMINAL_SPEC_GUARD"]?.lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+
     func mtpSpeculateAfterVerify(
         _ verify: CBv2MTPRoundInFlight.Verify, driver mtp: CBv2MTPRoundDriver,
         earlyContext: MLXArray?
@@ -1386,10 +1403,25 @@ extension EngineLoopV2 {
             verify.shortlistIDs == nil,
             verify.constraintLogits == nil,
             verify.rows[0].freeSpan == nil,
+            (!Self.mtpTerminalSpecGuardEnabled
+                || (scheduler.record(for: verify.rows[0].id).map { $0.request.maxTokens - $0.generatedTokenCount > 2 } ?? false)),
             let speculator = mtp.drafter as? any CBv2MTPPostVerifySpeculating,
             let state = verify.rows[0].assistantState
         else { return }
         let k = verify.k
+        if Self.mtpTerminalSpecGuardEnabled, verify.skippedDrafter,
+            Self.mtpLookupSpecMode == 2, mtp.usesBurstDepth,
+            k > mtp.planDepth, k == mtp.config.maxDraftTokens, Self.mtpLookupAgreeActive == 0
+        {
+            return
+        }
+        if Self.mtpLookupRunwayEnabled, verify.skippedDrafter,
+            let lm = verify.lookupMatch,
+            lm.matchLen >= Self.mtpLookupRunwayMinLen,
+            lm.avail >= k + 1 + Self.mtpLookupRunwayMinExtra
+        {
+            return
+        }
         let draftTokens = verify.acceptancePacket[0 ..< k].reshaped([1, k])
         let targetTokens = verify.acceptancePacket[k ..< (2 * k + 1)].reshaped([1, k + 1])
         let nextDraftDepth = mtp.usesBurstDepth

@@ -26,6 +26,53 @@ public enum CBv2MTPSiblingVerifyFlag {
     @TaskLocal public static var current: Value? = nil
 }
 
+/// Metadata-carrying prompt lookup hit for runway-aware speculation.
+public struct CBv2PromptLookupMatch: Sendable {
+    public let tokens: [Int]
+    public let matchLen: Int
+    public let avail: Int
+    public init(tokens: [Int], matchLen: Int, avail: Int) {
+        self.tokens = tokens
+        self.matchLen = matchLen
+        self.avail = avail
+    }
+}
+
+/// Complete a four-gram with either one or two learned tokens. A prefix
+/// with conflicting continuations supplies no evidence for that depth.
+enum CBv2PromptAgreement {
+    static func hints(_ confirmed: [Int], carry: Int) -> [Int32]? {
+        let end = confirmed.count
+        guard end >= 4, confirmed.last == carry else { return nil }
+        return confirmed.withUnsafeBufferPointer { tokens in
+            let prev = tokens[end - 2], before = tokens[end - 3]
+            var root: Int?
+            var pair: (Int, Int)?
+            var rootConflict = false, pairConflict = false
+            for i in 1 ..< (end - 1) where tokens[i] == carry && tokens[i - 1] == prev {
+                let next = tokens[i + 1]
+                if i >= 2, tokens[i - 2] == before {
+                    if let root, root != next { rootConflict = true }
+                    root = next
+                }
+                if i + 2 < end {
+                    let continuation = (next, tokens[i + 2])
+                    if let pair, pair != continuation { pairConflict = true }
+                    pair = continuation
+                }
+                if rootConflict && pairConflict { return nil }
+            }
+            let first = rootConflict ? -1 : root ?? -1
+            let (head, tail) = pairConflict ? (-1, -1) : pair ?? (-1, -1)
+            guard first >= 0 || (head >= 0 && tail >= 0),
+                let a = Int32(exactly: first), let b = Int32(exactly: head),
+                let c = Int32(exactly: tail)
+            else { return nil }
+            return [a, b, c]
+        }
+    }
+}
+
 /// Incremental per-request O(1) 4-gram & 8-gram Recency-Indexed Suffix Matcher.
 /// Lazily indexes 4-gram (`minN < 8`) and 8-gram (`minN >= 8`) endpoints into recency-ordered
 /// linked lists so any `minN >= 4` longest exact suffix match (`minN ... maxN`, tie-broken by
@@ -160,6 +207,17 @@ final class CBv2PromptSuffixIndex {
         minN: Int, maxN: Int, extendMinN: Int,
         agreeMode: Int = 0, agreeMinUncheckedN: Int = 5
     ) -> [Int]? {
+        lookupMatch(
+            confirmed, carry: carry, minK: minK, maxK: maxK,
+            minN: minN, maxN: maxN, extendMinN: extendMinN,
+            agreeMode: agreeMode, agreeMinUncheckedN: agreeMinUncheckedN)?.tokens
+    }
+
+    func lookupMatch(
+        _ confirmed: [Int], carry: Int, minK: Int, maxK: Int,
+        minN: Int, maxN: Int, extendMinN: Int,
+        agreeMode: Int = 0, agreeMinUncheckedN: Int = 5
+    ) -> CBv2PromptLookupMatch? {
         let needsCarry = confirmed.last != carry
         let confirmedCount = confirmed.count
         let end = confirmedCount + (needsCarry ? 1 : 0)
@@ -283,7 +341,7 @@ final class CBv2PromptSuffixIndex {
             for i in 0 ..< take {
                 out.append(tokenAt(bestEndPos + 1 + i))
             }
-            return out
+            return CBv2PromptLookupMatch(tokens: out, matchLen: bestLen, avail: avail)
         }
     }
 }
@@ -300,6 +358,17 @@ final class CBv2PromptSuffixStore: @unchecked Sendable {
         minN: Int, maxN: Int, extendMinN: Int,
         agreeMode: Int = 0, agreeMinUncheckedN: Int = 5
     ) -> [Int]? {
+        lookupMatch(
+            requestID: requestID, confirmed: confirmed, carry: carry,
+            minK: minK, maxK: maxK, minN: minN, maxN: maxN, extendMinN: extendMinN,
+            agreeMode: agreeMode, agreeMinUncheckedN: agreeMinUncheckedN)?.tokens
+    }
+
+    func lookupMatch(
+        requestID: UInt64, confirmed: [Int], carry: Int, minK: Int, maxK: Int,
+        minN: Int, maxN: Int, extendMinN: Int,
+        agreeMode: Int = 0, agreeMinUncheckedN: Int = 5
+    ) -> CBv2PromptLookupMatch? {
         lock.withLock {
             let idx: CBv2PromptSuffixIndex
             if let existing = entries[requestID] {
@@ -313,7 +382,7 @@ final class CBv2PromptSuffixStore: @unchecked Sendable {
                 entries[requestID] = idx
                 order.append(requestID)
             }
-            return idx.lookup(
+            return idx.lookupMatch(
                 confirmed, carry: carry, minK: minK, maxK: maxK,
                 minN: minN, maxN: maxN, extendMinN: extendMinN,
                 agreeMode: agreeMode, agreeMinUncheckedN: agreeMinUncheckedN)

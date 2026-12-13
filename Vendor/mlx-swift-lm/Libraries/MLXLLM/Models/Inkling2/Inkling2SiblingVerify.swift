@@ -24,15 +24,26 @@ public enum Inkling2SiblingVerify {
     }()
 
     /// Minimum `p(d0_top2)` required to upgrade `rowCount = 2 -> 3` with `[t0, d0_top1, d0_top2]`
-    /// when `RowSkip` would otherwise drop row 2 (`cumP < threshold2`). Strictly above theoretical
-    /// break-even `0.181 * (1 + p1) ~ 0.26` while capturing single-step ties missed at `0.35`.
+    /// when `RowSkip` would otherwise drop row 2 (`cumP < threshold2`). Calibrated empirical win-rate
+    /// threshold preserving linear wins while rescuing high-yield row-2 alternatives.
     public static let upgradeThreshold: Float = {
         if let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SIBLING_UPGRADE_T2"],
            let v = Float(raw), v.isFinite
         {
             return v
         }
-        return 0.28
+        return 0.20
+    }()
+
+    /// Target-calibrated probability multiplier on `p(d0_top2)` vs `p(d0_top1) * p(d1)` (`DARKBLOOM_INKLING2_SIBLING_FORK_BIAS`,
+    /// default `1.20`) correcting DSpark `K_TOP=16` step-1 joint overconfidence vs second-root agreement.
+    public static let forkBias: Float = {
+        if let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SIBLING_FORK_BIAS"],
+           let v = Float(raw), v.isFinite, v > 0
+        {
+            return v
+        }
+        return 1.20
     }()
 
     /// Zero-overhead device-only `p1`-gated fork-vs-chain mode (`DARKBLOOM_INKLING2_P1_FORK=0..3`, default `1`):

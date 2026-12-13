@@ -173,6 +173,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                 siblingActive ? Inkling2SiblingVerify.minSecondProb : 2.0,
                 siblingActive ? Inkling2SiblingVerify.upgradeThreshold : 2.0,
                 siblingActive ? Inkling2SiblingVerify.p1ForkGate : 0.0,
+                siblingActive ? Inkling2SiblingVerify.forkBias : 1.0,
             ]
             let params = MLXArray(values)
             eval(params)

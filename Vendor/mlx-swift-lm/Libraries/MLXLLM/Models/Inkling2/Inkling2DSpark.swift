@@ -2434,9 +2434,7 @@ public final class Inkling2DSparkModel: Module {
         """)
 
     /// Cooperative 1-SG-per-`(tok, qh)` `float4` FlashDecoding merge (`19-20 GPR`, 0 B TG, 0 B spill).
-    private static let sdpaMergeKernel = MLXFast.metalKernel(
-        name: "inkling2_dspark_sdpa_merge", inputNames: ["pOut", "pMax", "pSum"], outputNames: ["out"],
-        source: """
+    private static let sdpaMergeSource = """
         const uint Q_ROWS = uint(pMax_shape[2]), idx = threadgroup_position_in_grid.x * 4u + simdgroup_index_in_threadgroup;
         if (idx >= Q_ROWS * uint(QH)) return;
         const uint lane = thread_index_in_simdgroup, qh = idx % uint(QH), tok = idx / uint(QH);
@@ -2449,7 +2447,30 @@ public final class Inkling2DSparkModel: Module {
             if (wsp != 0.0f) acc = fma(*((const device float4*)(pOut + (size_t(qh * uint(SPLIT_K) + uint(sp)) * Q_ROWS + tok) * 128u + lane * 4u)), float4(wsp), acc);
         }
         ((device uint2*)(out + size_t(tok * uint(QH) + qh) * 128u))[lane] = uint2(dspark_pack2(acc.x, acc.y), dspark_pack2(acc.z, acc.w));
-        """, header: metalHeader)
+        """
+
+    private static let sdpaMergeKernel = MLXFast.metalKernel(
+        name: "inkling2_dspark_sdpa_merge", inputNames: ["pOut", "pMax", "pSum"], outputNames: ["out"],
+        source: sdpaMergeSource, header: metalHeader)
+
+    // Both operations follow the split pass. Use disjoint groups so the projection
+    // depends on the merge output alone, with no ordering between the two regions.
+    private static let sdpaMergeTouchKernel = MLXFast.metalKernel(
+        name: "inkling2_dspark_sdpa_merge_touch", inputNames: ["pOut", "pMax", "pSum", "buf"],
+        outputNames: ["out", "touch"],
+        source: """
+        const uint mergeGroups = (uint(pMax_shape[2]) * uint(QH) + 3u) / 4u;
+        if (threadgroup_position_in_grid.x >= mergeGroups) {
+            // Same 4096 lanes and 128-byte stride as slcTouch(16 groups of 256).
+            const uint gid = thread_position_in_grid.x - mergeGroups * 128u;
+            const device uint4* src = (const device uint4*)buf;
+            uint4 bits = uint4(0);
+            for (uint i = gid; i < uint(NVEC4); i += 4096u) bits ^= src[i * 8u];
+            const uint checksum = simd_xor(bits.x ^ bits.y ^ bits.z ^ bits.w);
+            if (thread_index_in_simdgroup == 0u) touch[gid / 32u] = checksum;
+            return;
+        }
+        """ + "\n" + sdpaMergeSource, header: metalHeader, ensureRowContiguous: false)
 
     // Early context has already projected every unpermuted row. Run just
     // the Markov and embedding groups and pass the sibling choice to the
@@ -3515,7 +3536,8 @@ public final class Inkling2DSparkModel: Module {
                     } else if constexpr (STEP == 1 && APPEND_PREV == 1) {
                         const float sibMinP = lowP1 ? 0.12f : (rowSkipParams_shape[0] > 10 ? rowSkipParams[10] : 2.0f);
                         const float sibUpT = min(rowSkipParams[2], lowP1 ? 0.24f : (rowSkipParams_shape[0] > 11 ? rowSkipParams[11] : rowSkipParams[2]));
-                        const float forkBias = lowP1 ? 1.25f : 1.0f;
+                        const float baseForkBias = rowSkipParams_shape[0] > 13 ? rowSkipParams[13] : 1.0f;
+                        const float forkBias = lowP1 ? max(baseForkBias, 1.25f) : baseForkBias;
                         const int sibTok = sibIn[0];
                         const float sibP2 = as_type<float>(sibIn[1]);
                         const bool linKeep3 = (prevRows == 2 && cumP >= rowSkipParams[2] && p >= rowSkipParams[6]);
@@ -3598,7 +3620,8 @@ public final class Inkling2DSparkModel: Module {
                     } else if constexpr (STEP == 1 && APPEND_PREV == 1) {
                         const float sibMinP = lowP1 ? 0.12f : (rowSkipParams_shape[0] > 10 ? rowSkipParams[10] : 2.0f);
                         const float sibUpT = min(rowSkipParams[2], lowP1 ? 0.24f : (rowSkipParams_shape[0] > 11 ? rowSkipParams[11] : rowSkipParams[2]));
-                        const float forkBias = lowP1 ? 1.25f : 1.0f;
+                        const float baseForkBias = rowSkipParams_shape[0] > 13 ? rowSkipParams[13] : 1.0f;
+                        const float forkBias = lowP1 ? max(baseForkBias, 1.25f) : baseForkBias;
                         const int sibTok = sibIn[0];
                         const float sibP2 = as_type<float>(sibIn[1]);
                         const bool linKeep3 = (prevRows == 2 && cumP >= rowSkipParams[2] && p >= rowSkipParams[6]);
@@ -4882,18 +4905,32 @@ public final class Inkling2DSparkModel: Module {
                     outputDTypes: [.float32, .float32, .float32])
             }
             let mergeSG = qRows * c.numAttentionHeads
-            let attendedFlat = Self.runCached(9, qRows, c.numAttentionHeads, c.headDim, sk, part) {
-                Self.sdpaMergeKernel.prepare(
-                    template: [("QH", c.numAttentionHeads), ("SPLIT_K", sk)],
-                    grid: (((mergeSG + 3) / 4) * 128, 1, 1), threadGroup: (128, 1, 1),
-                    outputShapes: [[1, qRows, c.numAttentionHeads * c.headDim]],
-                    outputDTypes: [.bfloat16])
-            }[0]
-            var dsparkODep: MLXArray? = nil
-            if dsparkSlcBytes > 0, index < derivedLayers.count, let w = derivedLayers[index].o?.weight {
-                dsparkODep = Inkling2BytesProjection.slcTouch(
-                    w, byteCount: dsparkSlcBytes, orderDep: part[0],
-                    tgsOverride: 16, strideOverride: 8)
+            let o = index < derivedLayers.count ? derivedLayers[index].o : nil
+            let touchVectors = min(dsparkSlcBytes, o?.weight.nbytes ?? 0) / 128
+            let attendedFlat: MLXArray
+            var dsparkODep: MLXArray?
+            if touchVectors > 0, let o, o.fastKind == 7, c.headDim == 128 {
+                attendedFlat = Self.runCached(209, qRows, c.numAttentionHeads, touchVectors, sk,
+                    [part[0], part[1], part[2], o.weight]) {
+                    Self.sdpaMergeTouchKernel.prepare(
+                        template: [("QH", c.numAttentionHeads), ("SPLIT_K", sk), ("NVEC4", touchVectors)],
+                        grid: (((mergeSG + 3) / 4) * 128 + 4096, 1, 1), threadGroup: (128, 1, 1),
+                        outputShapes: [[1, qRows, c.numAttentionHeads * c.headDim], [128]],
+                        outputDTypes: [.bfloat16, .uint32])
+                }[0]
+            } else {
+                attendedFlat = Self.runCached(9, qRows, c.numAttentionHeads, c.headDim, sk, part) {
+                    Self.sdpaMergeKernel.prepare(
+                        template: [("QH", c.numAttentionHeads), ("SPLIT_K", sk)],
+                        grid: (((mergeSG + 3) / 4) * 128, 1, 1), threadGroup: (128, 1, 1),
+                        outputShapes: [[1, qRows, c.numAttentionHeads * c.headDim]],
+                        outputDTypes: [.bfloat16])
+                }[0]
+                if touchVectors > 0, let o {
+                    dsparkODep = Inkling2BytesProjection.slcTouch(
+                        o.weight, byteCount: dsparkSlcBytes, orderDep: part[0],
+                        tgsOverride: 16, strideOverride: 8)
+                }
             }
             let attended = projectO(layer: index, attendedFlat, slcDep: dsparkODep)
             let resCur = isTrim ? residual[0..., 1 ... qRows, 0...] : residual
