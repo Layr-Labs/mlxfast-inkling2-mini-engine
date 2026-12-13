@@ -2885,8 +2885,10 @@ enum Inkling2PagedAttentionMetal {
             const int maxparts = (int)threadgroups_per_grid.z;
             const int nrows = (int)threadgroups_per_grid.y;
             const int L = prod_shape[0] / nrows;
-            PAGES_DECL
             const int groups = (L + QPT - 1) / QPT;
+            const int att_tgs = KVH * groups;
+            OPROJ_TOUCH_PROLOGUE
+            PAGES_DECL
             const int kvh = (int)threadgroup_position_in_grid.x / groups;
             const int g = (int)threadgroup_position_in_grid.x % groups;
             const int i0 = g * QPT;
@@ -3304,9 +3306,47 @@ enum Inkling2PagedAttentionMetal {
                 const VecF h1v = reinterpret_cast<threadgroup const VecF*>(tg_o + (PAIRS_CAP + (int)sg) * D)[lane];
                 my_merged = fma(h1v, mw, h0v * ma);
             }
-        """# + "\n" + fused8Epilogue.replacingOccurrences(
-            of: "sinks[ink2::io_row<TM>(b, sg_h, sg_qi, QH, L)]", with: "tg_sk[sg]")
+        """# + "\n" + fused8Epilogue
+            .replacingOccurrences(of: "(int)threadgroups_per_grid.x", with: "att_tgs")
+            .replacingOccurrences(of: "sinks[ink2::io_row<TM>(b, sg_h, sg_qi, QH, L)]", with: "tg_sk[sg]")
             .replacingOccurrences(of: fused8OutStore, with: fusedPrepGatedOutStore)
+
+    /// Disjoint-TG `oProj` `packedPreTile` SLC-touch prologue for `fused8PrepBody`.
+    /// Runs on `TOUCH_TGS` extra x-threadgroups at `b == 0, z == 0`, 4x-unrolled coalesced `uint4`
+    /// reads up to `TOUCH_NVEC4` vectors; anti-DCE guarded write preserves `fence[0] == wfence[0] + 1`.
+    static let oProjTouchPrologue = #"""
+            if ((int)threadgroup_position_in_grid.x >= att_tgs) {
+                if (b == 0 && z == 0) {
+                    const uint tg = uint((int)threadgroup_position_in_grid.x - att_tgs);
+                    const device uint4* src = (const device uint4*)oProjW;
+                    constexpr uint stride = uint(TOUCH_TGS) * 256u;
+                    constexpr uint s2 = stride * 2u, s3 = stride * 3u, s4 = stride * 4u;
+                    const uint end = uint(TOUCH_NVEC4);
+                    uint acc0 = 0u, acc1 = 0u, acc2 = 0u, acc3 = 0u;
+                    uint i = tg * 256u + tid;
+                    for (; i + s3 < end; i += s4) {
+                        const uint4 v0 = src[i];
+                        const uint4 v1 = src[i + stride];
+                        const uint4 v2 = src[i + s2];
+                        const uint4 v3 = src[i + s3];
+                        acc0 ^= v0.x ^ v0.y ^ v0.z ^ v0.w;
+                        acc1 ^= v1.x ^ v1.y ^ v1.z ^ v1.w;
+                        acc2 ^= v2.x ^ v2.y ^ v2.z ^ v2.w;
+                        acc3 ^= v3.x ^ v3.y ^ v3.z ^ v3.w;
+                    }
+                    for (; i < end; i += stride) {
+                        const uint4 v = src[i];
+                        acc0 ^= v.x ^ v.y ^ v.z ^ v.w;
+                    }
+                    const uint a = simd_xor(acc0 ^ acc1);
+                    const uint bb = simd_xor(acc2 ^ acc3);
+                    if (a == 0x1337CAFEu && bb == 0xDEADBEEFu && lane == 0u) {
+                        fence[0] = wfence[0] + 1;
+                    }
+                }
+                return;
+            }
+        """#
 
     private static let fused8OutStore =
         "reinterpret_cast<device VecT*>(out + ((size_t)(b * L + sg_qi) * QH + sg_h) * D)[lane] = ov;"

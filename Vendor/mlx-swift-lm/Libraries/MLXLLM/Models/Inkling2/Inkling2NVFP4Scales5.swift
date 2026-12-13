@@ -13,6 +13,12 @@ import MLX
 
 enum Inkling2ExpertWeightTiles {
     static let downEnabled = enabled("DOWN", default: true)
+    /// `0-ULP` `down` (`K=1152`) `WTILE` `TILE_ROWS: 4 -> 2` (`DARKBLOOM_INKLING2_NV_DOWN_TILE2=0|1`, default `1`):
+    /// matches `fusedDownPostSc5` `DT=16, PT=2` 2-row tiles (256 B contiguous/step, eliminates 50% stride gap).
+    static let downTile2Enabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_NV_DOWN_TILE2"]?.lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
     static let tileUpEnabled = enabled("UP", default: true)
     /// `0-ULP` NVFP4 `BITREV_PACK` (`DARKBLOOM_INKLING2_DEC_BITREV=0|1|2`, default `1`):
     /// - `0`: off (raw NVFP4 words).
@@ -73,7 +79,7 @@ enum Inkling2ExpertWeightTiles {
     @discardableResult
     static func warm(_ weight: MLXArray, tiled requestedTiling: Bool = true, bitrev: Bool = false) -> MLXArray? {
         guard weight.ndim == 3 else { return nil }
-        let tileRows = weight.dim(2) == 2304 / 8 ? 8 : 4
+        let tileRows = weight.dim(2) == 2304 / 8 ? 8 : (downTile2Enabled ? 2 : 4)
         let tiled = requestedTiling && weight.dim(1).isMultiple(of: tileRows)
         guard tiled || bitrev,
             Device.defaultDevice().deviceType == .gpu, weight.dtype == .uint32,

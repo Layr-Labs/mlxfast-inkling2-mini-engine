@@ -4506,6 +4506,13 @@ extension Inkling2Kernels {
                 Inkling2BytesProjection.oProjPostAttnWillUsePre(
                     bank: $0, k: heads * headDim, n: attention.outputProjection.weight.dim(0))
             } ?? false)
+        let oProjSlcBytes = (rows >= 1 && rows <= 4 && engine != nil && Inkling2Diagnostics.section == nil
+            && Inkling2BytesProjection.slcTouchOProjMB > 0)
+            ? (Inkling2BytesProjection.slcTouchOProjMB * 1024 * 1024) : 0
+        let oProjTouchTile: MLXArray? = (oProjSlcBytes > 0 && Inkling2PagedAttention.attnTouchOProjEnabled)
+            ? cachedOProjBank?.packedPreTile : nil
+        var attTouchedOProj = false
+        var fusedPrepUsedFallback = false
         if Inkling2PagedAttention.fusedAttnPrepActive, let engine, let convSlot,
             convKernel == 4, l <= 4, rel <= Inkling2PagedAttention.maximumRelativeDim,
             Inkling2PagedAttention.supportedHeadDims.contains(headDim),
@@ -4523,9 +4530,15 @@ extension Inkling2Kernels {
                         referenceRounding: referenceRounding, capture: capture)
                     fp.gateOffset = pregateGO
                     fp.prepackOProj = oProjPrepack
+                    if let oProjTouchTile {
+                        fp.oProjTouch = oProjTouchTile
+                        fp.oProjTouchBytes = oProjSlcBytes
+                        fp.oProjTouchTGs = Inkling2BytesProjection.slcTouchTGs
+                    }
                     return fp
                 }(),
                 fallback: {
+                    fusedPrepUsedFallback = true
                     let prepared = runUnfusedPrep()
                     let relativeStates = prepared[3].reshaped(b, l, heads, rel)
                     let relativeLogits = step.needsRelativeLogits
@@ -4545,6 +4558,8 @@ extension Inkling2Kernels {
             convOut = fusedRes.convState
             attPregated = fusedRes.gated
             attPrepacked = fusedRes.prepacked
+            attTouchedOProj = !fusedPrepUsedFallback
+                && (oProjTouchTile.map { $0.size >= 8 && min($0.nbytes, oProjSlcBytes) >= 16 } ?? false)
         } else {
             let prepared = runUnfusedPrep()
             if engine == nil {
@@ -4575,10 +4590,7 @@ extension Inkling2Kernels {
         let canPackPlan = b == 1 && convKernel == 4
             && canUsePackedPlan(dtype: dtype, rows: rows, experts: prep.gateUp.experts, topK: router.topK,
                                 gateUp: prep.gateUp, down: prep.downBank)
-        let oProjSlcBytes = (rows >= 1 && rows <= 4 && engine != nil && Inkling2Diagnostics.section == nil
-            && Inkling2BytesProjection.slcTouchOProjMB > 0)
-            ? (Inkling2BytesProjection.slcTouchOProjMB * 1024 * 1024) : 0
-        let oProjSlcDep: MLXArray? = (oProjSlcBytes > 0)
+        let oProjSlcDep: MLXArray? = (oProjSlcBytes > 0 && !attTouchedOProj)
             ? cachedOProjBank?.packedPreTile.flatMap {
                 Inkling2BytesProjection.slcTouch($0, byteCount: oProjSlcBytes, orderDep: products)
             }

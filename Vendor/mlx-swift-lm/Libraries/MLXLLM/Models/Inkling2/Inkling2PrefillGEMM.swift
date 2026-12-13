@@ -29,6 +29,26 @@ enum Inkling2PrefillGEMM {
     static let gate1DownEnabled: Bool = envFlag("DARKBLOOM_INKLING2_PF_MLP_GATE1", default: true)
     /// `DARKBLOOM_INKLING2_PF_SPLIT2_REG=0|1`: zero-TG-SRAM, zero-barrier `32x64` `64t` in-register split-K (`PSZ+REM`, 0-ULP, default `1`).
     static let split2RegEnabled: Bool = envFlag("DARKBLOOM_INKLING2_PF_SPLIT2_REG", default: true)
+    /// `DARKBLOOM_INKLING2_PF_TALL_GEMM=0|1`: compete double-buffered `SM=64, SN=32` (`4x1`/SG)
+    /// weight-reusing `ppTall128x64` / `ppTall64x64` kernels in `FastResolver` (0-ULP boot-checked, default `1`).
+    static let tallGemmEnabled: Bool = envFlag("DARKBLOOM_INKLING2_PF_TALL_GEMM", default: true)
+    /// `DARKBLOOM_INKLING2_PF_REFILL=0|1`: compete double-buffered K16-refill 32-bit-indexed `refill_64x64_2x2`
+    /// inside `FastResolver` for `N=1088, K=2304` (full-attention K/V, 0-ULP boot-checked, default `1`).
+    private static let refillEnabled: Bool = envFlag("DARKBLOOM_INKLING2_PF_REFILL", default: true)
+    private enum Grouped3Mode { case auto, disabled, forced, forceTall, forcePP64 }
+    /// `DARKBLOOM_INKLING2_PF_GROUPED3=auto|0|1` (default `auto`): boot-verified & boot-autotuned
+    /// single-launch grouped Q/K/V GEMM (`ppTallGrouped3Kernel` 128x64 vs `ppGrouped3Kernel` 64x64 vs `3x fastMatmul`)
+    /// on sliding controller-bearing attention visits (`6592/1024/1024 x 2304`, 0-ULP).
+    private static let grouped3Mode: Grouped3Mode = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PF_GROUPED3"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !raw.isEmpty
+        else { return .auto }
+        if ["0", "false", "off", "no"].contains(raw) { return .disabled }
+        if ["1", "true", "on", "yes"].contains(raw) { return .forced }
+        if raw == "tall" { return .forceTall }
+        if raw == "64" || raw == "pp64" { return .forcePP64 }
+        return .auto
+    }()
     /// N-padding alignment step for `Inkling2Attention.concatPadded`: `64` when `pp_64x64_2x2` is active
     /// (`DARKBLOOM_INKLING2_PF_ALIGN64=0` keeps `128`), saving 64 wasted zero-padded rows on QKV projections.
     static let alignNPadStep: Int =
@@ -75,23 +95,29 @@ enum Inkling2PrefillGEMM {
     private static let pp32x64 = FastConfig(
         name: "pp_32x64_1x2", bm: 32, bn: 64, bk: 32, wm: 1, wn: 2, swizMax: 3)
 
+    // Double-buffered weight-reusing SM=64, SN=32 (4x1 per SG) tall tiles:
+    // 4 vertical 16x32 accumulators share 1 double-buffered B panel with a0/a1 ping-pong.
+    private static let ppTall128x64 = FastConfig(
+        name: "pp_tall_128x64_2x2", bm: 128, bn: 64, bk: 16, wm: 2, wn: 2, swizMax: 2)
+    private static let ppTall64x64 = FastConfig(
+        name: "pp_tall_64x64_1x2", bm: 64, bn: 64, bk: 16, wm: 1, wn: 2, swizMax: 2)
+    private static let refillConfig = FastConfig(
+        name: "refill_64x64_2x2", bm: 64, bn: 64, bk: 16, wm: 2, wn: 2, swizMax: 3)
+
     // Same external tile and swizzle. The alternate SIMD loop consumes K in 16-element steps.
     // Three 32-column panels share the two activation fragments.
     private static let wide96 = FastConfig(
         name: "wide_64x96", bm: 64, bn: 96, bk: 32, wm: 2, wn: 1, swizMax: 3)
 
     private static let paired64 = FastConfig(
-        name: "paired_64x64", bm: 64, bn: 64, bk: 32, wm: 2, wn: 1, swizMax: 3)
+        name: "paired_64x64", bm: 64, bn: 64, bk: 16, wm: 2, wn: 1, swizMax: 3)
     private static let paired32 = FastConfig(
-        name: "paired_32x64", bm: 32, bn: 64, bk: 32, wm: 1, wn: 1, swizMax: 3)
-
-    private static let compact64 = FastConfig(
-        name: "compact_64x64", bm: 64, bn: 64, bk: 32, wm: 2, wn: 2, swizMax: 3)
-    private static let compact32 = FastConfig(
-        name: "compact_32x64", bm: 32, bn: 64, bk: 32, wm: 1, wn: 2, swizMax: 3)
+        name: "paired_32x64", bm: 32, bn: 64, bk: 16, wm: 1, wn: 1, swizMax: 3)
 
     /// Proven zero-spill barrier-free ping-pong NAX configs (`pp_32x128_1x4` 4-SG default).
-    static let fastCandidates: [FastConfig] = [pp32x128, pp64x64, pp64x128]
+    static let fastCandidates: [FastConfig] = [
+        pp32x128, pp64x64, pp64x128, ppTall128x64, ppTall64x64, refillConfig,
+    ]
 
     private static let envFastConfig: (forced: Bool, config: FastConfig?) = {
         let env = ProcessInfo.processInfo.environment
@@ -132,21 +158,31 @@ enum Inkling2PrefillGEMM {
         } else {
             swiz = 0
         }
+        let effConfig: FastConfig =
+            (config == refillConfig
+                && (swiz == 0 || m < 256 || m % 64 != 0 || n % 64 != 0 || k > 4096 || m * k > Int(UInt32.max)))
+            ? pp64x64 : config
         let launch = fastLaunches.launch(
-            FastLaunchKey(config: config, m: m, n: n, k: k, swiz: swiz, dtype: xFlat.dtype)
+            FastLaunchKey(config: effConfig, m: m, n: n, k: k, swiz: swiz, dtype: xFlat.dtype)
         ) {
             let span = 1 << swiz
-            let gx = (tilesN * span) * config.threads, gy = (tilesM + span - 1) / span
-            let kernel = config == wide96 ? wideKernel
-                : (config == paired64 || config == paired32) ? pairedKernel
-                : ((config == compact64 || config == compact32) ? compactKernel : ppFastKernel)
+            let gx = (tilesN * span) * effConfig.threads, gy = (tilesM + span - 1) / span
+            if effConfig == refillConfig {
+                return refillKernel.prepare(
+                    template: [("T", xFlat.dtype), ("N", n), ("K", k), ("SWIZ", swiz)],
+                    grid: (gx, gy, 1), threadGroup: (effConfig.threads, 1, 1),
+                    outputShapes: [[m, n]], outputDTypes: [xFlat.dtype])
+            }
+            let kernel = (effConfig == ppTall128x64 || effConfig == ppTall64x64) ? ppTallKernel
+                : (effConfig == wide96 ? wideKernel
+                    : ((effConfig == paired64 || effConfig == paired32) ? pairedKernel : ppFastKernel))
             return kernel.prepare(
                 template: [
                     ("T", xFlat.dtype), ("N", n), ("K", k), ("SWIZ", swiz),
-                    ("WM", config.wm), ("WN", config.wn),
-                    ("ALIGN_M", m % config.bm == 0), ("ALIGN_N", n % config.bn == 0),
+                    ("WM", effConfig.wm), ("WN", effConfig.wn),
+                    ("ALIGN_M", m % effConfig.bm == 0), ("ALIGN_N", n % effConfig.bn == 0),
                 ],
-                grid: (gx, gy, 1), threadGroup: (config.threads, 1, 1),
+                grid: (gx, gy, 1), threadGroup: (effConfig.threads, 1, 1),
                 outputShapes: [[m, n]], outputDTypes: [xFlat.dtype])
         }
         return launch([xFlat, w])[0]
@@ -160,8 +196,20 @@ enum Inkling2PrefillGEMM {
             let dtype: DType
             let aligned: Bool
         }
+        struct Resolved: Sendable {
+            let primary: FastConfig
+            let fallback64: FastConfig
+        }
         private let lock = NSLock()
-        private var cache: [ShapeKey: FastConfig?] = [:]
+        private var cache: [ShapeKey: Resolved?] = [:]
+
+        private static func pick(_ resolved: Resolved?, m: Int) -> FastConfig? {
+            guard let resolved else { return nil }
+            if resolved.primary.bm == 128 && (m < 128 || m % 128 != 0) {
+                return resolved.fallback64
+            }
+            return resolved.primary
+        }
 
         func resolve(m: Int, weight w: MLXArray, dtype: DType) -> FastConfig? {
             // The alternate kernel is only for complete BF16 tiles. A partial shape must
@@ -169,17 +217,18 @@ enum Inkling2PrefillGEMM {
             let aligned = m % 64 == 0 && w.dim(0) % 64 == 0 && dtype == .bfloat16
                 && Inkling2PrefillGEMM.all64Enabled && !Inkling2PrefillGEMM.envFastConfig.forced
             let key = ShapeKey(n: w.dim(0), k: w.dim(1), dtype: dtype, aligned: aligned)
-            if let hit = lock.withLock({ cache[key] }) { return hit }
+            if let hit = lock.withLock({ cache[key] }) { return Self.pick(hit, m: m) }
             let chosen = verifyAndWarm(m: m, weight: w, dtype: dtype, aligned: aligned)
-            return lock.withLock {
+            let stored = lock.withLock { () -> Resolved? in
                 if let existing = cache[key] { return existing }
                 cache[key] = chosen; return chosen
             }
+            return Self.pick(stored, m: m)
         }
 
         private func verifyAndWarm(
             m: Int, weight w: MLXArray, dtype: DType, aligned: Bool
-        ) -> FastConfig? {
+        ) -> Resolved? {
             let n = w.dim(0), k = w.dim(1), max512 = max(512, n)
             let benchM = (k < 3 * max512) ? 512 : m
             let candidate: FastConfig? = Inkling2PrefillGEMM.envFastConfig.forced
@@ -209,17 +258,29 @@ enum Inkling2PrefillGEMM {
             }
             defer { Memory.clearCache() }
             guard ok else { return nil }
+            let baseResolved = Resolved(primary: original, fallback64: original)
             guard aligned, n >= 96, benchM % 64 == 0, GPU.deviceInfo().architecture.hasSuffix("17s"),
                 original == Inkling2PrefillGEMM.pp64x64 || original == Inkling2PrefillGEMM.pp32x64
-            else { return original }
+            else { return baseResolved }
 
-            // Reuse the same K order and the same weights. Shorter register lifetimes
-            // and fewer operand reads compete with the original ping-pong kernel.
-            let alternatives = original.bm == 64
-                ? [Inkling2PrefillGEMM.paired64, Inkling2PrefillGEMM.compact64, Inkling2PrefillGEMM.wide96]
-                : [Inkling2PrefillGEMM.paired32, Inkling2PrefillGEMM.compact32, Inkling2PrefillGEMM.wide96]
+            // Reuse the same K order and the same weights. Only full double-buffered
+            // B-panel kernels (plus zero-spill wide96) compete with the original ping-pong kernel.
+            var alternatives: [FastConfig] = []
+            if Inkling2PrefillGEMM.tallGemmEnabled {
+                if benchM >= 128 && benchM % 128 == 0 {
+                    alternatives.append(Inkling2PrefillGEMM.ppTall128x64)
+                }
+                alternatives.append(Inkling2PrefillGEMM.ppTall64x64)
+            }
+            if Inkling2PrefillGEMM.refillEnabled && n == 1088 && k == 2304 && benchM >= 256 {
+                alternatives.append(Inkling2PrefillGEMM.refillConfig)
+            }
+            alternatives.append(original.bm == 64 ? Inkling2PrefillGEMM.paired64 : Inkling2PrefillGEMM.paired32)
+            alternatives.append(Inkling2PrefillGEMM.wide96)
             var winner = original
             var best = 0.975
+            var winner64 = original
+            var best64 = 0.975
             func trial(_ c: FastConfig) -> MLXArray {
                 Inkling2PrefillGEMM.runFast(xSynth, weight: w, config: c)
             }
@@ -240,7 +301,7 @@ enum Inkling2PrefillGEMM {
                     let forward = (i & 1) == 0
                     let a = elapsed(forward ? original : alt)
                     let b = elapsed(forward ? alt : original)
-                    guard a > 0, b > 0 else { return original }
+                    guard a > 0, b > 0 else { return baseResolved }
                     ratios.append(forward ? b / a : a / b)
                 }
                 ratios.sort()
@@ -249,8 +310,15 @@ enum Inkling2PrefillGEMM {
                     best = mid
                     winner = alt
                 }
+                if alt.bm <= 64 && mid < best64 && ratios[4] < 1.0 {
+                    best64 = mid
+                    winner64 = alt
+                }
             }
-            return winner
+            if Inkling2PrefillGEMM.logEnabled {
+                fputs("[prefill-gemm] \(benchM)x\(n)x\(k) -> \(winner.name) (bm<=64: \(winner64.name), ratio=\(String(format: "%.3f", best)))\n", stderr)
+            }
+            return Resolved(primary: winner, fallback64: winner64)
         }
     }
 
@@ -289,6 +357,248 @@ enum Inkling2PrefillGEMM {
                 .reshaped(Array(shape.dropLast()) + [n])
         }
         return nil
+    }
+
+    // MARK: - Boot-verified & boot-autotuned 3-arm grouped Q/K/V GEMM
+
+    private enum Grouped3Variant: Int, Hashable, Sendable {
+        case none = 0
+        case pp64 = 1
+        case tall = 2
+        var name: String {
+            switch self {
+            case .none: return "3x_separate"
+            case .pp64: return "pp_grouped3_64x64"
+            case .tall: return "pp_tall_grouped3_128x64"
+            }
+        }
+    }
+
+    private struct Grouped3Key: Hashable {
+        let variant: Grouped3Variant
+        let m: Int; let nq: Int; let nk: Int; let nv: Int; let k: Int; let swiz: Int; let dtype: DType
+    }
+    private final class Grouped3LaunchCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cache: [Grouped3Key: MLXFast.MLXFastKernel.Launch] = [:]
+        func launch(_ key: Grouped3Key, _ make: () -> MLXFast.MLXFastKernel.Launch) -> MLXFast.MLXFastKernel.Launch {
+            lock.withLock {
+                if let hit = cache[key] { return hit }
+                if cache.count >= 256 { cache.removeAll() }
+                let built = make(); cache[key] = built; return built
+            }
+        }
+    }
+    private static let grouped3Launches = Grouped3LaunchCache()
+
+    private static func runGrouped3(
+        _ xQ: MLXArray, _ xK: MLXArray, _ xV: MLXArray,
+        wQ: MLXArray, wK: MLXArray, wV: MLXArray,
+        variant: Grouped3Variant
+    ) -> [MLXArray] {
+        let m = xQ.dim(0), k = xQ.dim(1), nq = wQ.dim(0), nk = wK.dim(0), nv = wV.dim(0)
+        let bm = variant == .tall ? 128 : 64
+        let tilesM = m / bm, tilesTot = (nq + nk + nv) / 64
+        let swiz: Int
+        if variant == .tall {
+            swiz = (tilesM >= 4 && tilesTot >= 4) ? 2 : 0
+        } else {
+            swiz = (tilesM >= 8 && tilesTot >= 2) ? 3 : ((tilesM >= 4 && tilesTot >= 4) ? 2 : 0)
+        }
+        let launch = grouped3Launches.launch(
+            Grouped3Key(variant: variant, m: m, nq: nq, nk: nk, nv: nv, k: k, swiz: swiz, dtype: xQ.dtype)
+        ) {
+            let span = 1 << swiz
+            let kernel = variant == .tall ? ppTallGrouped3Kernel : ppGrouped3Kernel
+            return kernel.prepare(
+                template: [("T", xQ.dtype), ("NQ", nq), ("NK", nk), ("NV", nv), ("K", k), ("SWIZ", swiz)],
+                grid: ((tilesTot * span) * 128, (tilesM + span - 1) / span, 1), threadGroup: (128, 1, 1),
+                outputShapes: [[m, nq], [m, nk], [m, nv]],
+                outputDTypes: [xQ.dtype, xQ.dtype, xQ.dtype])
+        }
+        return launch([xQ, xK, xV, wQ, wK, wV])
+    }
+
+    private final class Grouped3Resolver: @unchecked Sendable {
+        struct ShapeKey: Hashable {
+            let nq: Int; let nk: Int; let nv: Int; let k: Int; let dtype: DType
+        }
+        struct Resolved: Sendable {
+            let primary: Grouped3Variant
+            let fallback64: Grouped3Variant
+        }
+        private let lock = NSLock()
+        private var cache: [ShapeKey: Resolved] = [:]
+
+        private static func pick(_ resolved: Resolved, m: Int) -> Grouped3Variant {
+            if resolved.primary == .tall && (m < 128 || m % 128 != 0) {
+                return resolved.fallback64
+            }
+            return resolved.primary
+        }
+
+        func resolve(m: Int, wQ: MLXArray, wK: MLXArray, wV: MLXArray, dtype: DType) -> Grouped3Variant {
+            let key = ShapeKey(nq: wQ.dim(0), nk: wK.dim(0), nv: wV.dim(0), k: wQ.dim(1), dtype: dtype)
+            if let hit = lock.withLock({ cache[key] }) { return Self.pick(hit, m: m) }
+            let resolved = verifyAndTune(wQ: wQ, wK: wK, wV: wV, dtype: dtype)
+            let stored = lock.withLock { () -> Resolved in
+                if let existing = cache[key] { return existing }
+                cache[key] = resolved; return resolved
+            }
+            return Self.pick(stored, m: m)
+        }
+
+        private func verifyAndTune(
+            wQ: MLXArray, wK: MLXArray, wV: MLXArray, dtype: DType
+        ) -> Resolved {
+            let none = Resolved(primary: .none, fallback64: .none)
+            let mode = Inkling2PrefillGEMM.grouped3Mode
+            guard mode != .disabled else { return none }
+            let benchM = 512, nq = wQ.dim(0), nk = wK.dim(0), nv = wV.dim(0), k = wQ.dim(1)
+            guard let cfgQ = Inkling2PrefillGEMM.fastResolver.resolve(m: benchM, weight: wQ, dtype: dtype),
+                let cfgK = Inkling2PrefillGEMM.fastResolver.resolve(m: benchM, weight: wK, dtype: dtype),
+                let cfgV = Inkling2PrefillGEMM.fastResolver.resolve(m: benchM, weight: wV, dtype: dtype)
+            else { return none }
+            let base = MLXArray(0 ..< (benchM * k)).asType(.float32)
+            let xQ = sin(base * Float(0.0017) - Float(0.4)).asType(dtype).reshaped(benchM, k)
+            let xK = cos(base * Float(0.0013) + Float(0.2)).asType(dtype).reshaped(benchM, k)
+            let xV = sin(base * Float(0.0011) + Float(0.5)).asType(dtype).reshaped(benchM, k)
+            eval(xQ, xK, xV, wQ, wK, wV)
+            let refQ = Inkling2PrefillGEMM.runFast(xQ, weight: wQ, config: cfgQ)
+            let refK = Inkling2PrefillGEMM.runFast(xK, weight: wK, config: cfgK)
+            let refV = Inkling2PrefillGEMM.runFast(xV, weight: wV, config: cfgV)
+            eval(refQ, refK, refV)
+            defer { Memory.clearCache() }
+
+            let candidates: [Grouped3Variant]
+            switch mode {
+            case .disabled: return none
+            case .forceTall: candidates = [.tall]
+            case .forcePP64: candidates = [.pp64]
+            case .auto, .forced:
+                candidates = Inkling2PrefillGEMM.tallGemmEnabled ? [.tall, .pp64] : [.pp64]
+            }
+
+            var verified: [Grouped3Variant] = []
+            for cand in candidates {
+                let out = Inkling2PrefillGEMM.runGrouped3(
+                    xQ, xK, xV, wQ: wQ, wK: wK, wV: wV, variant: cand)
+                let eqQ = (out[0].view(dtype: .uint16) .== refQ.view(dtype: .uint16)).all()
+                let eqK = (out[1].view(dtype: .uint16) .== refK.view(dtype: .uint16)).all()
+                let eqV = (out[2].view(dtype: .uint16) .== refV.view(dtype: .uint16)).all()
+                let finQ = all(isFinite(out[0]))
+                let finK = all(isFinite(out[1]))
+                let finV = all(isFinite(out[2]))
+                eval(out[0], out[1], out[2], eqQ, eqK, eqV, finQ, finK, finV)
+                if finQ.item(Bool.self), finK.item(Bool.self), finV.item(Bool.self),
+                    eqQ.item(Bool.self), eqK.item(Bool.self), eqV.item(Bool.self)
+                {
+                    verified.append(cand)
+                }
+            }
+            guard !verified.isEmpty else { return none }
+            if mode == .forceTall {
+                return Resolved(primary: .tall, fallback64: .none)
+            }
+            if mode == .forcePP64 {
+                return Resolved(primary: .pp64, fallback64: .pp64)
+            }
+
+            func elapsed(_ v: Grouped3Variant) -> Double {
+                var outs: [MLXArray] = []
+                outs.reserveCapacity(9)
+                for _ in 0 ..< 3 {
+                    if v == .none {
+                        outs.append(Inkling2PrefillGEMM.runFast(xQ, weight: wQ, config: cfgQ))
+                        outs.append(Inkling2PrefillGEMM.runFast(xK, weight: wK, config: cfgK))
+                        outs.append(Inkling2PrefillGEMM.runFast(xV, weight: wV, config: cfgV))
+                    } else {
+                        outs.append(contentsOf: Inkling2PrefillGEMM.runGrouped3(
+                            xQ, xK, xV, wQ: wQ, wK: wK, wV: wV, variant: v))
+                    }
+                }
+                let start = DispatchTime.now().uptimeNanoseconds
+                eval(outs)
+                return Double(DispatchTime.now().uptimeNanoseconds - start)
+            }
+
+            let requireGain = (mode == .auto)
+            var winner: Grouped3Variant = .none
+            var best = requireGain ? 0.985 : Double.infinity
+            var winner64: Grouped3Variant = .none
+            var best64 = requireGain ? 0.985 : Double.infinity
+            for cand in verified {
+                var ratios = [Double]()
+                for i in 0 ..< 6 {
+                    let forward = (i & 1) == 0
+                    let a = elapsed(forward ? .none : cand)
+                    let b = elapsed(forward ? cand : .none)
+                    guard a > 0, b > 0 else { return none }
+                    ratios.append(forward ? b / a : a / b)
+                }
+                ratios.sort()
+                let mid = 0.5 * (ratios[2] + ratios[3])
+                let passes = !requireGain || ratios[4] < 1.0
+                if mid < best && passes {
+                    best = mid
+                    winner = cand
+                }
+                if cand == .pp64 && mid < best64 && passes {
+                    best64 = mid
+                    winner64 = cand
+                }
+            }
+            if Inkling2PrefillGEMM.logEnabled {
+                fputs("[prefill-gemm] grouped3 \(benchM)x(\(nq)+\(nk)+\(nv))x\(k) -> \(winner.name) (bm<=64: \(winner64.name), ratio=\(String(format: "%.3f", best)))\n", stderr)
+            }
+            return Resolved(primary: winner, fallback64: winner64)
+        }
+    }
+
+    private static let grouped3Resolver = Grouped3Resolver()
+
+    static func warmGrouped3(wQ: MLXArray, wK: MLXArray, wV: MLXArray) {
+        guard grouped3Mode != .disabled, fastActive, all64Enabled, !envFastConfig.forced,
+            wQ.ndim == 2, wK.ndim == 2, wV.ndim == 2,
+            wQ.dtype == .bfloat16, wK.dtype == .bfloat16, wV.dtype == .bfloat16
+        else { return }
+        let nq = wQ.dim(0), nk = wK.dim(0), nv = wV.dim(0), k = wQ.dim(1)
+        guard k == 2304, wK.dim(1) == k, wV.dim(1) == k,
+            nq >= 64, nk >= 64, nv >= 64, nq % 64 == 0, nk % 64 == 0, nv % 64 == 0,
+            matchesRegularNAX(rows: 512, n: nq, k: k),
+            matchesRegularNAX(rows: 512, n: nk, k: k),
+            matchesRegularNAX(rows: 512, n: nv, k: k)
+        else { return }
+        _ = grouped3Resolver.resolve(m: 512, wQ: wQ, wK: wK, wV: wV, dtype: .bfloat16)
+    }
+
+    static func fastMatmul3(
+        _ xQ: MLXArray, _ xK: MLXArray, _ xV: MLXArray,
+        wQ: MLXArray, pwQ: MLXArray?, wK: MLXArray, wV: MLXArray
+    ) -> (MLXArray, MLXArray, MLXArray)? {
+        guard grouped3Mode != .disabled, fastActive, !Inkling2RowExact.active, !Inkling2RowExact.invariantPrefill,
+            all64Enabled, !envFastConfig.forced,
+            xQ.ndim >= 2, xQ.shape == xK.shape, xQ.shape == xV.shape,
+            xQ.dtype == .bfloat16, xK.dtype == .bfloat16, xV.dtype == .bfloat16
+        else { return nil }
+        let shape = xQ.shape, k = shape.last!, m = xQ.size / max(k, 1)
+        let qw = pwQ ?? wQ
+        let nq = qw.dim(0), nk = wK.dim(0), nv = wV.dim(0)
+        guard k == 2304, m >= 128, m % 64 == 0, m <= Int(Int32.max) / max(k, nq),
+            nq >= 64, nk >= 64, nv >= 64, nq % 64 == 0, nk % 64 == 0, nv % 64 == 0,
+            qw.dim(1) == k, wK.dim(1) == k, wV.dim(1) == k,
+            qw.dtype == .bfloat16, wK.dtype == .bfloat16, wV.dtype == .bfloat16,
+            matchesRegularNAX(rows: m, n: nq, k: k),
+            matchesRegularNAX(rows: m, n: nk, k: k),
+            matchesRegularNAX(rows: m, n: nv, k: k)
+        else { return nil }
+        let variant = grouped3Resolver.resolve(m: m, wQ: qw, wK: wK, wV: wV, dtype: .bfloat16)
+        guard variant != .none else { return nil }
+        let out = runGrouped3(
+            xQ.reshaped(m, k), xK.reshaped(m, k), xV.reshaped(m, k),
+            wQ: qw, wK: wK, wV: wV, variant: variant)
+        let baseShape = Array(shape.dropLast())
+        return (out[0].reshaped(baseShape + [nq]), out[1].reshaped(baseShape + [nk]), out[2].reshaped(baseShape + [nv]))
     }
 
     // MARK: - Exact split-K (mirrors MLX steel_gemm_splitk_nax: bm64 bn64 bk256, 2x2 SGs)
@@ -1069,8 +1379,83 @@ dg::store_frag16x32<T, N, true, true>(y, M, r0 + 16, c0 + 64, fc, c12a, c12b);
 """#,
         header: header, ensureRowContiguous: true)
 
-    /// Each SIMD group loads one activation tile and reuses it across two adjacent column tiles.
-    /// Each accumulator receives the original 16-wide products in ascending K order.
+    /// Double-buffered weight-reusing SM=64, SN=32 (4x1 per SG) kernel:
+    /// 4 vertical 16x32 accumulators share 1 cross-K double-buffered B panel (`b0`/`b1`)
+    /// with `a0`/`a1` ping-pong across rows 0..3 (96 GPR, 0 B stack spill on g17s, exact ascending K).
+    private static let ppTallKernel = MLXFast.metalKernel(
+        name: "inkling2_prefill_tall_k16",
+        inputNames: ["x", "w"], outputNames: ["y"],
+        source: #"""
+const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+const int M = int(x_shape[0]);
+const int ty = (SWIZ > 0) ? ((int(threadgroup_position_in_grid.y) << SWIZ) + (int(threadgroup_position_in_grid.x) & ((1 << SWIZ) - 1))) : int(threadgroup_position_in_grid.y);
+const int tx = (SWIZ > 0) ? (int(threadgroup_position_in_grid.x) >> SWIZ) : int(threadgroup_position_in_grid.x);
+const int r0 = ty * (WM * 64) + (int(sg) / WN) * 64, c0 = tx * (WN * 32) + (int(sg) % WN) * 32;
+if (r0 >= M || c0 >= N) return;
+const short2 fc = dg::coord(lane);
+constexpr uint K4 = uint(K / 4);
+const device vec<T, 4>* xv = (const device vec<T, 4>*)x;
+const device vec<T, 4>* wv = (const device vec<T, 4>*)w;
+uint ai = uint(ALIGN_M ? (r0 + int(fc.y)) : r0) * K4 + uint(fc.x >> 2);
+const uint ao0 = ALIGN_M ? 0u * K4 : uint(min(r0 + int(fc.y) + 0, M - 1) - r0) * K4;
+const uint ao1 = ALIGN_M ? 8u * K4 : uint(min(r0 + int(fc.y) + 8, M - 1) - r0) * K4;
+const uint ao2 = ALIGN_M ? 16u * K4 : uint(min(r0 + int(fc.y) + 16, M - 1) - r0) * K4;
+const uint ao3 = ALIGN_M ? 24u * K4 : uint(min(r0 + int(fc.y) + 24, M - 1) - r0) * K4;
+const uint ao4 = ALIGN_M ? 32u * K4 : uint(min(r0 + int(fc.y) + 32, M - 1) - r0) * K4;
+const uint ao5 = ALIGN_M ? 40u * K4 : uint(min(r0 + int(fc.y) + 40, M - 1) - r0) * K4;
+const uint ao6 = ALIGN_M ? 48u * K4 : uint(min(r0 + int(fc.y) + 48, M - 1) - r0) * K4;
+const uint ao7 = ALIGN_M ? 56u * K4 : uint(min(r0 + int(fc.y) + 56, M - 1) - r0) * K4;
+uint bi = uint(ALIGN_N ? (c0 + int(fc.y)) : c0) * K4 + uint(fc.x >> 2);
+const uint bo0 = ALIGN_N ? 0u * K4 : uint(min(c0 + int(fc.y) + 0, N - 1) - c0) * K4;
+const uint bo1 = ALIGN_N ? 8u * K4 : uint(min(c0 + int(fc.y) + 8, N - 1) - c0) * K4;
+const uint bo2 = ALIGN_N ? 16u * K4 : uint(min(c0 + int(fc.y) + 16, N - 1) - c0) * K4;
+const uint bo3 = ALIGN_N ? 24u * K4 : uint(min(c0 + int(fc.y) + 24, N - 1) - c0) * K4;
+const uint yi4 = (ALIGN_M && ALIGN_N && (N % 4 == 0)) ? (uint(r0 + int(fc.y)) * uint(N / 4) + uint((c0 + int(fc.x)) >> 2)) : 0u;
+vec<float, 8> c00 = 0.0f, c01 = 0.0f, c10 = 0.0f, c11 = 0.0f;
+vec<float, 8> c20 = 0.0f, c21 = 0.0f, c30 = 0.0f, c31 = 0.0f;
+vec<T, 8> a0, a1, b0_0, b0_1, b1_0, b1_1;
+dg::load_pair_v4(b0_0, b0_1, wv, bi + bo0, bi + bo1, bi + bo2, bi + bo3);
+dg::load_frag_v4(a0, xv, ai + ao0, ai + ao1);
+_Pragma("clang loop unroll(disable)")
+for (int rem = K / 16 - 1; rem > 0; --rem) {
+    bi += 4u;
+    dg::load_pair_v4(b1_0, b1_1, wv, bi + bo0, bi + bo1, bi + bo2, bi + bo3);
+    dg::load_frag_v4(a1, xv, ai + ao2, ai + ao3);
+    dg::mma<T>(c00, c01, a0, b0_0, b0_1);
+    dg::load_frag_v4(a0, xv, ai + ao4, ai + ao5);
+    dg::mma<T>(c10, c11, a1, b0_0, b0_1);
+    dg::load_frag_v4(a1, xv, ai + ao6, ai + ao7);
+    ai += 4u;
+    dg::mma<T>(c20, c21, a0, b0_0, b0_1);
+    dg::load_frag_v4(a0, xv, ai + ao0, ai + ao1);
+    dg::mma<T>(c30, c31, a1, b0_0, b0_1);
+    b0_0 = b1_0; b0_1 = b1_1;
+}
+dg::load_frag_v4(a1, xv, ai + ao2, ai + ao3);
+dg::mma<T>(c00, c01, a0, b0_0, b0_1);
+dg::load_frag_v4(a0, xv, ai + ao4, ai + ao5);
+dg::mma<T>(c10, c11, a1, b0_0, b0_1);
+dg::load_frag_v4(a1, xv, ai + ao6, ai + ao7);
+dg::mma<T>(c20, c21, a0, b0_0, b0_1);
+dg::mma<T>(c30, c31, a1, b0_0, b0_1);
+if (ALIGN_M && ALIGN_N && (N % 4 == 0)) {
+    constexpr uint N4 = uint(N / 4);
+    device vec<T, 4>* yv = (device vec<T, 4>*)y;
+    dg::store_frag16x32_v4<T, N>(yv, yi4 + 0u * N4, c00, c01);
+    dg::store_frag16x32_v4<T, N>(yv, yi4 + 16u * N4, c10, c11);
+    dg::store_frag16x32_v4<T, N>(yv, yi4 + 32u * N4, c20, c21);
+    dg::store_frag16x32_v4<T, N>(yv, yi4 + 48u * N4, c30, c31);
+} else {
+    dg::store_frag16x32<T, N, ALIGN_M, ALIGN_N>(y, M, r0 + 0, c0, fc, c00, c01);
+    dg::store_frag16x32<T, N, ALIGN_M, ALIGN_N>(y, M, r0 + 16, c0, fc, c10, c11);
+    dg::store_frag16x32<T, N, ALIGN_M, ALIGN_N>(y, M, r0 + 32, c0, fc, c20, c21);
+    dg::store_frag16x32<T, N, ALIGN_M, ALIGN_N>(y, M, r0 + 48, c0, fc, c30, c31);
+}
+"""#,
+        header: header, ensureRowContiguous: true)
+
+    /// Each SIMD group loads one activation tile and reuses it across two adjacent column tiles,
+    /// with full cross-K `b0`/`b1` and `a0`/`a1` double-buffering (96 GPR, 0 B stack spill on g17s).
     private static let pairedKernel = MLXFast.metalKernel(
         name: "inkling2_prefill_paired_k16",
         inputNames: ["x", "w"], outputNames: ["y"],
@@ -1082,69 +1467,52 @@ const int tx = (SWIZ > 0) ? (int(threadgroup_position_in_grid.x) >> SWIZ) : int(
 const int r0 = ty * (WM * 32) + (int(sg) / WN) * 32, c0 = tx * (WN * 64) + (int(sg) % WN) * 64;
 if (r0 >= M || c0 >= N) return;
 const short2 fc = dg::coord(lane);
-const device T* ap = x + size_t(r0 + int(fc.y)) * K + int(fc.x);
-const device T* bp = w + size_t(c0 + int(fc.y)) * K + int(fc.x);
+constexpr uint K4 = uint(K / 4);
+const device vec<T, 4>* xv = (const device vec<T, 4>*)x;
+const device vec<T, 4>* wv = (const device vec<T, 4>*)w;
+uint ai = uint(r0 + int(fc.y)) * K4 + uint(fc.x >> 2);
+uint bi = uint(c0 + int(fc.y)) * K4 + uint(fc.x >> 2);
+const uint yi4 = (ALIGN_M && ALIGN_N && (N % 4 == 0)) ? (uint(r0 + int(fc.y)) * uint(N / 4) + uint((c0 + int(fc.x)) >> 2)) : 0u;
 vec<float, 8> c00a = 0.0f, c00b = 0.0f;
 vec<float, 8> c01a = 0.0f, c01b = 0.0f;
 vec<float, 8> c10a = 0.0f, c10b = 0.0f;
 vec<float, 8> c11a = 0.0f, c11b = 0.0f;
-vec<T, 8> a0;
-vec<T, 8> a1;
+vec<T, 8> a0, a1;
 vec<T, 8> b0a, b0b;
 vec<T, 8> b1a, b1b;
+dg::load_pair_v4(b0a, b0b, wv, bi + 0u * K4, bi + 8u * K4, bi + 16u * K4, bi + 24u * K4);
+dg::load_frag_v4(a0, xv, ai + 0u * K4, ai + 8u * K4);
+dg::load_frag_v4(a1, xv, ai + 16u * K4, ai + 24u * K4);
 _Pragma("clang loop unroll(disable)")
-for (int k = 0; k < K; k += 16) {
-    dg::load_pair(b0a, b0b, bp + 0, 0 * K, 8 * K, 16 * K, 24 * K);
-    dg::load_frag(a0, ap + 0, 0 * K, 8 * K);
+for (int rem = K / 16 - 1; rem > 0; --rem) {
+    dg::load_pair_v4(b1a, b1b, wv, bi + 32u * K4, bi + 40u * K4, bi + 48u * K4, bi + 56u * K4);
     dg::mma<T>(c00a, c00b, a0, b0a, b0b);
-    dg::load_frag(a1, ap + 0, 16 * K, 24 * K);
     dg::mma<T>(c10a, c10b, a1, b0a, b0b);
-    dg::load_pair(b1a, b1b, bp + 0, 32 * K, 40 * K, 48 * K, 56 * K);
+    ai += 4u; bi += 4u;
+    dg::load_pair_v4(b0a, b0b, wv, bi + 0u * K4, bi + 8u * K4, bi + 16u * K4, bi + 24u * K4);
     dg::mma<T>(c01a, c01b, a0, b1a, b1b);
+    dg::load_frag_v4(a0, xv, ai + 0u * K4, ai + 8u * K4);
     dg::mma<T>(c11a, c11b, a1, b1a, b1b);
-    ap += 16; bp += 16;
+    dg::load_frag_v4(a1, xv, ai + 16u * K4, ai + 24u * K4);
 }
-dg::store_frag16x32<T, N, ALIGN_M, ALIGN_N>(y, M, r0 + 0, c0 + 0, fc, c00a, c00b);
-dg::store_frag16x32<T, N, ALIGN_M, ALIGN_N>(y, M, r0 + 0, c0 + 32, fc, c01a, c01b);
-dg::store_frag16x32<T, N, ALIGN_M, ALIGN_N>(y, M, r0 + 16, c0 + 0, fc, c10a, c10b);
-dg::store_frag16x32<T, N, ALIGN_M, ALIGN_N>(y, M, r0 + 16, c0 + 32, fc, c11a, c11b);
-"""#,
-        header: header, ensureRowContiguous: true)
-
-    private static let compactKernel = MLXFast.metalKernel(
-        name: "inkling2_prefill_compact_k16",
-        inputNames: ["x", "w"], outputNames: ["y"],
-        source: #"""
-const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
-const int M = int(x_shape[0]);
-const int ty = (SWIZ > 0) ? ((int(threadgroup_position_in_grid.y) << SWIZ) + (int(threadgroup_position_in_grid.x) & ((1 << SWIZ) - 1))) : int(threadgroup_position_in_grid.y);
-const int tx = (SWIZ > 0) ? (int(threadgroup_position_in_grid.x) >> SWIZ) : int(threadgroup_position_in_grid.x);
-const int r0 = ty * (WM * 32) + (int(sg) / WN) * 32, c0 = tx * (WN * 32) + (int(sg) % WN) * 32;
-if (r0 >= M || c0 >= N) return;
-const short2 fc = dg::coord(lane);
-const device T* ap = x + size_t(r0 + int(fc.y)) * K + int(fc.x);
-const device T* bp = w + size_t(c0 + int(fc.y)) * K + int(fc.x);
-vec<float, 8> c00a = 0.0f, c00b = 0.0f;
-vec<float, 8> c10a = 0.0f, c10b = 0.0f;
-vec<T, 8> a0;
-vec<T, 8> a1;
-vec<T, 8> b0a, b0b;
-dg::load_pair(b0a, b0b, bp + 0, 0 * K, 8 * K, 16 * K, 24 * K);
-dg::load_frag(a0, ap + 0, 0 * K, 8 * K);
-dg::load_frag(a1, ap + 0, 16 * K, 24 * K);
-_Pragma("clang loop unroll(disable)")
-for (int k = 0; k < K - 16; k += 16) {
-    dg::mma<T>(c00a, c00b, a0, b0a, b0b);
-    dg::load_frag(a0, ap + 16, 0 * K, 8 * K);
-    dg::mma<T>(c10a, c10b, a1, b0a, b0b);
-    dg::load_frag(a1, ap + 16, 16 * K, 24 * K);
-    dg::load_pair(b0a, b0b, bp + 16, 0 * K, 8 * K, 16 * K, 24 * K);
-    ap += 16; bp += 16;
-}
+dg::load_pair_v4(b1a, b1b, wv, bi + 32u * K4, bi + 40u * K4, bi + 48u * K4, bi + 56u * K4);
 dg::mma<T>(c00a, c00b, a0, b0a, b0b);
 dg::mma<T>(c10a, c10b, a1, b0a, b0b);
-dg::store_frag16x32<T, N, ALIGN_M, ALIGN_N>(y, M, r0 + 0, c0 + 0, fc, c00a, c00b);
-dg::store_frag16x32<T, N, ALIGN_M, ALIGN_N>(y, M, r0 + 16, c0 + 0, fc, c10a, c10b);
+dg::mma<T>(c01a, c01b, a0, b1a, b1b);
+dg::mma<T>(c11a, c11b, a1, b1a, b1b);
+if (ALIGN_M && ALIGN_N && (N % 4 == 0)) {
+    constexpr uint N4 = uint(N / 4);
+    device vec<T, 4>* yv = (device vec<T, 4>*)y;
+    dg::store_frag16x32_v4<T, N>(yv, yi4 + 0u, c00a, c00b);
+    dg::store_frag16x32_v4<T, N>(yv, yi4 + 8u, c01a, c01b);
+    dg::store_frag16x32_v4<T, N>(yv, yi4 + 16u * N4, c10a, c10b);
+    dg::store_frag16x32_v4<T, N>(yv, yi4 + 16u * N4 + 8u, c11a, c11b);
+} else {
+    dg::store_frag16x32<T, N, ALIGN_M, ALIGN_N>(y, M, r0 + 0, c0 + 0, fc, c00a, c00b);
+    dg::store_frag16x32<T, N, ALIGN_M, ALIGN_N>(y, M, r0 + 0, c0 + 32, fc, c01a, c01b);
+    dg::store_frag16x32<T, N, ALIGN_M, ALIGN_N>(y, M, r0 + 16, c0 + 0, fc, c10a, c10b);
+    dg::store_frag16x32<T, N, ALIGN_M, ALIGN_N>(y, M, r0 + 16, c0 + 32, fc, c11a, c11b);
+}
 """#,
         header: header, ensureRowContiguous: true)
 
@@ -1199,6 +1567,130 @@ dg::store_frag16x32<T, N, ALIGN_M, ALIGN_N>(y, M, r0 + 16, c0, fc, c10, c11);
 """#,
         header: header, ensureRowContiguous: true)
 
+    /// Double-buffered K16-refill 32-bit-indexed 64x64 GEMM candidate (`N=1088, K=2304`, 0-ULP).
+    private static let refillKernel = MLXFast.metalKernel(
+        name: "inkling2_prefill_gemm_refill",
+        inputNames: ["x", "w"], outputNames: ["y"],
+        source: #"""
+const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+const int M = int(x_shape[0]);
+const int ty = (int(threadgroup_position_in_grid.y) << SWIZ) + (int(threadgroup_position_in_grid.x) & ((1 << SWIZ) - 1));
+const int tx = int(threadgroup_position_in_grid.x) >> SWIZ;
+const int r0 = ty * 64 + int(sg / 2) * 32, c0 = tx * 64 + int(sg % 2) * 32;
+if (r0 >= M || c0 >= N) return;
+const short2 fc = dg::coord(lane);
+const uint x0 = uint(r0 + int(fc.y)) * K + uint(fc.x);
+const uint w0 = uint(c0 + int(fc.y)) * K + uint(fc.x);
+vec<float, 8> c00 = 0.0f, c01 = 0.0f, c10 = 0.0f, c11 = 0.0f;
+vec<T, 8> a0, a1, b0, b1;
+dg::load_pair(b0, b1, w + w0, 0, 8 * K, 16 * K, 24 * K);
+dg::load_pair(a0, a1, x + x0, 0, 8 * K, 16 * K, 24 * K);
+_Pragma("clang loop unroll(disable)")
+for (ushort k0 = 16; k0 < K; k0 += 16) {
+    vec<T, 8> next0, next1;
+    dg::load_pair(next0, next1, w + (w0 + k0), 0, 8 * K, 16 * K, 24 * K);
+    dg::mma<T>(c00, c01, a0, b0, b1);
+    dg::load_frag(a0, x + (x0 + k0), 0, 8 * K);
+    dg::mma<T>(c10, c11, a1, b0, b1);
+    dg::load_frag(a1, x + (x0 + k0), 16 * K, 24 * K);
+    b0 = next0;
+    b1 = next1;
+}
+dg::mma<T>(c00, c01, a0, b0, b1);
+dg::mma<T>(c10, c11, a1, b0, b1);
+dg::store_frag16x32<T, N, true, true>(y, M, r0, c0, fc, c00, c01);
+dg::store_frag16x32<T, N, true, true>(y, M, r0 + 16, c0, fc, c10, c11);
+"""#,
+        header: header, ensureRowContiguous: true)
+
+    /// Single-dispatch 3-arm grouped tall-tile `128x64` (`SM=64, SN=32`, 4x1/SG) GEMM for sliding
+    /// controller Q/K/V (`6592 + 1024 + 1024`), full cross-K `b0`/`b1` double-buffering, 96 GPR, 0 B stack, 0-ULP.
+    private static let ppTallGrouped3Kernel = MLXFast.metalKernel(
+        name: "inkling2_prefill_tall_grouped3_k16",
+        inputNames: ["xq", "xk", "xv", "wq", "wk", "wv"], outputNames: ["yq", "yk", "yv"],
+        source: #"""
+const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+const int M = int(xq_shape[0]);
+const int ty = (SWIZ > 0) ? ((int(threadgroup_position_in_grid.y) << SWIZ) + (int(threadgroup_position_in_grid.x) & ((1 << SWIZ) - 1))) : int(threadgroup_position_in_grid.y);
+const int tx = (SWIZ > 0) ? (int(threadgroup_position_in_grid.x) >> SWIZ) : int(threadgroup_position_in_grid.x);
+constexpr int TQ = NQ / 64, TK = NK / 64, TV = NV / 64, TTOT = TQ + TK + TV;
+if (ty * 128 >= M || tx >= TTOT) return;
+const short2 fc = dg::coord(lane);
+const int r0 = ty * 128 + int(sg / 2) * 64, sgC = int(sg % 2) * 32;
+if (tx < TQ) {
+    dg::run_tall_arm<T, NQ, K>(xq, wq, yq, r0, tx * 64 + sgC, fc);
+    return;
+}
+if (tx < TQ + TK) {
+    dg::run_tall_arm<T, NK, K>(xk, wk, yk, r0, (tx - TQ) * 64 + sgC, fc);
+    return;
+}
+dg::run_tall_arm<T, NV, K>(xv, wv, yv, r0, (tx - TQ - TK) * 64 + sgC, fc);
+"""#,
+        header: header, ensureRowContiguous: true)
+
+    /// Single-dispatch grouped pp64x64 GEMM for sliding controller Q/K/V (`6592 + 1024 + 1024`), 0-ULP.
+    private static let ppGrouped3Kernel = MLXFast.metalKernel(
+        name: "inkling2_prefill_gemm_grouped3",
+        inputNames: ["xq", "xk", "xv", "wq", "wk", "wv"], outputNames: ["yq", "yk", "yv"],
+        source: #"""
+const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+const int M = int(xq_shape[0]);
+const int ty = (SWIZ > 0) ? ((int(threadgroup_position_in_grid.y) << SWIZ) + (int(threadgroup_position_in_grid.x) & ((1 << SWIZ) - 1))) : int(threadgroup_position_in_grid.y);
+const int tx = (SWIZ > 0) ? (int(threadgroup_position_in_grid.x) >> SWIZ) : int(threadgroup_position_in_grid.x);
+constexpr int TQ = NQ / 64, TK = NK / 64, TV = NV / 64, TTOT = TQ + TK + TV;
+if (ty * 64 >= M || tx >= TTOT) return;
+const int arm = (tx < TQ) ? 0 : ((tx < TQ + TK) ? 1 : 2);
+const int local_tx = (arm == 0) ? tx : ((arm == 1) ? (tx - TQ) : (tx - TQ - TK));
+const int N_use = (arm == 0) ? NQ : ((arm == 1) ? NK : NV);
+const device T* x = (arm == 0) ? xq : ((arm == 1) ? xk : xv);
+const device T* w = (arm == 0) ? wq : ((arm == 1) ? wk : wv);
+device T* y = (arm == 0) ? yq : ((arm == 1) ? yk : yv);
+const int r0 = ty * 64 + int(sg / 2) * 32, c0 = local_tx * 64 + int(sg % 2) * 32;
+if (r0 >= M || c0 >= N_use) return;
+const short2 fc = dg::coord(lane);
+const device T* ap = x + size_t(r0 + int(fc.y)) * K + int(fc.x);
+const device T* bp = w + size_t(c0 + int(fc.y)) * K + int(fc.x);
+const int ao0 = 0, ao1 = 8 * K, ao2 = 16 * K, ao3 = 24 * K;
+const int bo0 = 0, bo1 = 8 * K, bo2 = 16 * K, bo3 = 24 * K;
+vec<float, 8> c00 = 0.0f, c01 = 0.0f, c10 = 0.0f, c11 = 0.0f;
+vec<T, 8> a0, a1, b0_0, b0_1, b1_0, b1_1;
+dg::load_pair(a0, a1, ap, ao0, ao1, ao2, ao3);
+dg::load_pair(b0_0, b0_1, bp, bo0, bo1, bo2, bo3);
+_Pragma("clang loop unroll(disable)")
+for (int k0 = 0; k0 < K - 32; k0 += 32) {
+    dg::load_pair(b1_0, b1_1, bp + 16, bo0, bo1, bo2, bo3);
+    dg::mma<T>(c00, c01, a0, b0_0, b0_1);
+    dg::load_frag(a0, ap + 16, ao0, ao1);
+    dg::mma<T>(c10, c11, a1, b0_0, b0_1);
+    dg::load_frag(a1, ap + 16, ao2, ao3);
+    ap += 32; bp += 32;
+    dg::load_pair(b0_0, b0_1, bp, bo0, bo1, bo2, bo3);
+    dg::mma<T>(c00, c01, a0, b1_0, b1_1);
+    dg::load_frag(a0, ap, ao0, ao1);
+    dg::mma<T>(c10, c11, a1, b1_0, b1_1);
+    dg::load_frag(a1, ap, ao2, ao3);
+}
+dg::load_pair(b1_0, b1_1, bp + 16, bo0, bo1, bo2, bo3);
+dg::mma<T>(c00, c01, a0, b0_0, b0_1);
+dg::load_frag(a0, ap + 16, ao0, ao1);
+dg::mma<T>(c10, c11, a1, b0_0, b0_1);
+dg::load_frag(a1, ap + 16, ao2, ao3);
+dg::mma<T>(c00, c01, a0, b1_0, b1_1);
+dg::mma<T>(c10, c11, a1, b1_0, b1_1);
+if (arm == 0) {
+    dg::store_frag16x32<T, NQ, true, true>(y, M, r0, c0, fc, c00, c01);
+    dg::store_frag16x32<T, NQ, true, true>(y, M, r0 + 16, c0, fc, c10, c11);
+} else if (arm == 1) {
+    dg::store_frag16x32<T, NK, true, true>(y, M, r0, c0, fc, c00, c01);
+    dg::store_frag16x32<T, NK, true, true>(y, M, r0 + 16, c0, fc, c10, c11);
+} else {
+    dg::store_frag16x32<T, NV, true, true>(y, M, r0, c0, fc, c00, c01);
+    dg::store_frag16x32<T, NV, true, true>(y, M, r0 + 16, c0, fc, c10, c11);
+}
+"""#,
+        header: header, ensureRowContiguous: true)
+
     /// Ends with a newline: MLX appends the kernel signature right after it.
     static let header = #"""
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
@@ -1224,6 +1716,36 @@ inline void load_pair(
     load_frag(out0, base, o0, o1);
     load_frag(out1, base, o2, o3);
 }
+template <typename T>
+inline void load_frag_v4(thread vec<T, 8>& out, const device vec<T, 4>* base, uint o0, uint o1) {
+    const vec<T, 4> v0 = base[o0];
+    const vec<T, 4> v1 = base[o1];
+    _Pragma("clang loop unroll(full)")
+    for (int j = 0; j < 4; j++) { out[j] = v0[j]; out[4 + j] = v1[j]; }
+}
+template <typename T>
+inline void load_pair_v4(
+    thread vec<T, 8>& out0, thread vec<T, 8>& out1,
+    const device vec<T, 4>* base, uint o0, uint o1, uint o2, uint o3) {
+    load_frag_v4(out0, base, o0, o1);
+    load_frag_v4(out1, base, o2, o3);
+}
+template <typename T, int N>
+inline void store_frag16x32_v4(
+    device vec<T, 4>* yv, uint yi4,
+    thread const vec<float, 8>& c0f, thread const vec<float, 8>& c1f) {
+    constexpr uint N4 = uint(N / 4);
+    _Pragma("clang loop unroll(full)") for (int i = 0; i < 2; i++) {
+        const uint row = yi4 + uint(i * 8) * N4;
+        vec<T, 4> o0, o1;
+        _Pragma("clang loop unroll(full)") for (int j = 0; j < 4; j++) {
+            o0[j] = static_cast<T>(c0f[i * 4 + j]);
+            o1[j] = static_cast<T>(c1f[i * 4 + j]);
+        }
+        yv[row] = o0;
+        yv[row + 4u] = o1;
+    }
+}
 template <typename AT>
 inline void mma(thread vec<float, 8>& c0, thread vec<float, 8>& c1, thread const vec<AT, 8>& a,
                 thread const vec<AT, 8>& b0, thread const vec<AT, 8>& b1) {
@@ -1239,6 +1761,49 @@ inline void mma(thread vec<float, 8>& c0, thread vec<float, 8>& c1, thread const
     op.run(ta, tb, tc);
     _Pragma("clang loop unroll(full)")
     for (short i = 0; i < 8; i++) { c0[i] = tc[i]; c1[i] = tc[8 + i]; }
+}
+template <typename T, int N, int K>
+inline __attribute__((always_inline)) void run_tall_arm(
+    const device T* x, const device T* w, device T* y,
+    int r0, int c0, short2 fc) {
+    constexpr uint K4 = uint(K / 4), N4 = uint(N / 4);
+    const device vec<T, 4>* xv = (const device vec<T, 4>*)x;
+    const device vec<T, 4>* wv = (const device vec<T, 4>*)w;
+    uint ai = uint(r0 + int(fc.y)) * K4 + uint(fc.x >> 2);
+    uint bi = uint(c0 + int(fc.y)) * K4 + uint(fc.x >> 2);
+    const uint yi4 = uint(r0 + int(fc.y)) * N4 + uint((c0 + int(fc.x)) >> 2);
+    vec<float, 8> c00 = 0.0f, c01 = 0.0f, c10 = 0.0f, c11 = 0.0f;
+    vec<float, 8> c20 = 0.0f, c21 = 0.0f, c30 = 0.0f, c31 = 0.0f;
+    vec<T, 8> a0, a1, b0_0, b0_1, b1_0, b1_1;
+    load_pair_v4(b0_0, b0_1, wv, bi + 0u * K4, bi + 8u * K4, bi + 16u * K4, bi + 24u * K4);
+    load_frag_v4(a0, xv, ai + 0u * K4, ai + 8u * K4);
+    _Pragma("clang loop unroll(disable)")
+    for (int rem = K / 16 - 1; rem > 0; --rem) {
+        bi += 4u;
+        load_pair_v4(b1_0, b1_1, wv, bi + 0u * K4, bi + 8u * K4, bi + 16u * K4, bi + 24u * K4);
+        load_frag_v4(a1, xv, ai + 16u * K4, ai + 24u * K4);
+        mma<T>(c00, c01, a0, b0_0, b0_1);
+        load_frag_v4(a0, xv, ai + 32u * K4, ai + 40u * K4);
+        mma<T>(c10, c11, a1, b0_0, b0_1);
+        load_frag_v4(a1, xv, ai + 48u * K4, ai + 56u * K4);
+        ai += 4u;
+        mma<T>(c20, c21, a0, b0_0, b0_1);
+        load_frag_v4(a0, xv, ai + 0u * K4, ai + 8u * K4);
+        mma<T>(c30, c31, a1, b0_0, b0_1);
+        b0_0 = b1_0; b0_1 = b1_1;
+    }
+    load_frag_v4(a1, xv, ai + 16u * K4, ai + 24u * K4);
+    mma<T>(c00, c01, a0, b0_0, b0_1);
+    load_frag_v4(a0, xv, ai + 32u * K4, ai + 40u * K4);
+    mma<T>(c10, c11, a1, b0_0, b0_1);
+    load_frag_v4(a1, xv, ai + 48u * K4, ai + 56u * K4);
+    mma<T>(c20, c21, a0, b0_0, b0_1);
+    mma<T>(c30, c31, a1, b0_0, b0_1);
+    device vec<T, 4>* yv = (device vec<T, 4>*)y;
+    store_frag16x32_v4<T, N>(yv, yi4 + 0u * N4, c00, c01);
+    store_frag16x32_v4<T, N>(yv, yi4 + 16u * N4, c10, c11);
+    store_frag16x32_v4<T, N>(yv, yi4 + 32u * N4, c20, c21);
+    store_frag16x32_v4<T, N>(yv, yi4 + 48u * N4, c30, c31);
 }
 template <typename T, int N, bool ALIGN_M, bool ALIGN_N>
 inline void store_frag16x32(

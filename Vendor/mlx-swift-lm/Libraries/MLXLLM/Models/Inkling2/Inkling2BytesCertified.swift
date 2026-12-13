@@ -32,6 +32,8 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
     let nax4dPack: MLXArray?
     private let naxPackedSigned: Bool
     private let naxSharedInput: Bool
+    private let naxStaggered: Bool
+    private let naxShortLoop: Bool
     let naxRowScale: MLXArray?
     let naxRnorm4: MLXArray?
     let naxWBar: MLXArray?
@@ -74,6 +76,31 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         if s == "true" || s == "on" || s == "yes" { return 2 }
         if let v = Int(s), (0 ... 2).contains(v) { return v }
         return 2
+    }()
+    /// Startup-selected staggered Stage-1 SIMT/NAX kernel (`DARKBLOOM_INKLING2_NAX_S1_STAGGER=0` disables; 0-ULP).
+    static let naxS1Stagger: Bool = {
+        !["0", "false", "off", "no"].contains(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_NAX_S1_STAGGER"]?.lowercased() ?? "")
+    }()
+    /// 4-shuffle deferred panel reduction in `COAL_EPI` (`DARKBLOOM_INKLING2_CERT_COAL_EPI=0|1`, default `1`; 0-ULP).
+    static let naxCoalEpi4: Bool = {
+        !["0", "false", "off", "no"].contains(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_CERT_COAL_EPI"]?.lowercased() ?? "")
+    }()
+    private enum NaxShortLoopMode { case auto, disabled, forced }
+    /// Competing `INK2_PAIR_STEPS` Stage-1 SIMT kernel (`DARKBLOOM_INKLING2_NAX_SHORT_LOOP=auto|0|1`, default `auto`; 0-ULP).
+    private static let naxShortLoopMode: NaxShortLoopMode = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_NAX_SHORT_LOOP"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !raw.isEmpty
+        else { return .auto }
+        if ["0", "false", "off", "no"].contains(raw) { return .disabled }
+        if ["1", "true", "on", "yes"].contains(raw) { return .forced }
+        return .auto
+    }()
+    /// Idle-core `pack4d` SLC pre-touch inside `prepH256SeedNax` (`DARKBLOOM_INKLING2_NAX_PREP_TOUCH_MB=0..16`, default `6`; 0-ULP).
+    private static let naxPrepTouchMB: Int = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_NAX_PREP_TOUCH_MB"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty, let v = Int(raw)
+        else { return 6 }
+        return max(0, min(16, v))
     }()
     private struct ShortlistQ4 {
         let list: MLXArray
@@ -225,11 +252,15 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             nax4dPack = selected.0
             naxPackedSigned = selected.1
             naxSharedInput = selected.2
+            naxStaggered = selected.3
+            naxShortLoop = selected.4
             warmNaxGreedy()
         } else {
             nax4dPack = nil
             naxPackedSigned = false
             naxSharedInput = false
+            naxStaggered = false
+            naxShortLoop = false
             naxRowScale = nil
             naxRnorm4 = nil
             naxWBar = nil
@@ -601,6 +632,16 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             hi = half4(float4(as_type<float>(u.z << 16), as_type<float>(u.z & 0xFFFF0000u),
                               as_type<float>(u.w << 16), as_type<float>(u.w & 0xFFFF0000u)));
         }
+        template <bool P2>
+        static inline __attribute__((always_inline)) void ink2_lm8_h4(uint c, thread half4& h0, thread half4& h1) {
+            if constexpr (P2) {
+                h0 = half4(as_type<half2>(INK2_LM8_P2[c & 63u]), as_type<half2>(INK2_LM8_P2[(c >> 6) & 63u]));
+                h1 = half4(as_type<half2>(INK2_LM8_P2[(c >> 12) & 63u]), as_type<half2>(INK2_LM8_P2[(c >> 18) & 63u]));
+            } else {
+                h0 = half4(INK2_LM8_F16[c & 7u], INK2_LM8_F16[(c >> 3) & 7u], INK2_LM8_F16[(c >> 6) & 7u], INK2_LM8_F16[(c >> 9) & 7u]);
+                h1 = half4(INK2_LM8_F16[(c >> 12) & 7u], INK2_LM8_F16[(c >> 15) & 7u], INK2_LM8_F16[(c >> 18) & 7u], INK2_LM8_F16[(c >> 21) & 7u]);
+            }
+        }
         static inline __attribute__((always_inline)) uint ink2_lm8_idx(float ax) {
             if (ax < 0.4879150390625f) return ax < 0.23260498046875f ? 0u : 1u;
             return ax < 0.812255859375f ? 2u : 3u;
@@ -876,7 +917,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                 return dot(float4(as_type<char4>(b.x)), xv0) + dot(float4(as_type<char4>(b.y)), xv1);
             }
         }
-        """ + "\n"
+        """ + "\n" + (dsparkQ3Stagger ? "#define INK2_Q3_STAGGER 1\n" : "")
 
     private static let upperNormBody = """
         const uint r = threadgroup_position_in_grid.x, tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
@@ -1855,6 +1896,12 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         let raw = ProcessInfo.processInfo.environment["INKLING2_DSPARK_Q3_LOWREG"]?.lowercased()
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
     }()
+    /// `0-ULP` staggered in-place prefetch + quad-broadcast 1-GPR scales for `dsparkBaseQ3GemvKernel`
+    /// (`DARKBLOOM_INKLING2_DSPARK_Q3_STAGGER=0|1`, default ON; `=0` reverts cleanly to baseline).
+    private static let dsparkQ3Stagger: Bool = {
+        !["0", "false", "off", "no"].contains(
+            ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_Q3_STAGGER"]?.lowercased() ?? "")
+    }()
     /// Simdgroups per TG for `dsparkBaseQ3GemvKernel` (`DARKBLOOM_INKLING2_DSPARK_Q3_BM=1|2|4|8`, default `2`; 0-ULP).
     /// `BM=2` eliminates `BM=8` register-pressure occupancy collapse (`102 -> 261 GB/s`, `diffs=0`).
     private static let dsparkQ3BM: Int = {
@@ -1913,13 +1960,46 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
         const uint blk = threadgroup_position_in_grid.x * uint(BM) + sg, base = blk * 4u;
         if (base >= uint(N)) return;
-        const device uint* cBlk = codes3 + size_t(blk) * (NI * 96u) + lane;
-        const device uint4* sBlk = ((const device uint4*)scales3) + size_t(blk) * NI;
         const device uint4* x4 = (const device uint4*)x;
         const uint gShift = (lane >> 2) * 4u;
         float acc[4][R_CONST];
         #pragma unroll
         for (int t = 0; t < 4; t++) for (int r = 0; r < R_CONST; r++) acc[t][r] = 0.0f;
+        #ifdef INK2_Q3_STAGGER
+        constexpr bool U32 = (size_t((N + 3) / 4) * size_t(NI * 96) <= 0xFFFFFFFFull);
+        using Idx = conditional_t<U32, uint, size_t>;
+        const Idx cBase = Idx(blk) * Idx(NI * 96) + Idx(lane), sBase = Idx(blk) * Idx(NI * 4) + Idx(lane & 3u);
+        uint w0 = codes3[cBase], w1 = codes3[cBase + 32u], w2 = codes3[cBase + 64u], sw1 = scales3[sBase];
+        #pragma clang loop unroll(disable)
+        for (int i = 0; i < NI; i++) {
+          const uint idx = uint(i) * 32u + lane;
+          const float scLane = INK2_S4_LUT[(sw1 >> gShift) & 15u];
+          const Idx ni = Idx(min(i + 1, NI - 1)), cNext = cBase + ni * 96u;
+          sw1 = scales3[sBase + ni * 4u];
+          half4 x0[R_CONST], x1[R_CONST];
+          #pragma unroll
+          for (int r = 0; r < R_CONST; r++) {
+            const uint4 xv = x4[size_t(r) * CW + idx];
+            x0[r] = half4(as_type<bfloat4>(xv.xy)); x1[r] = half4(as_type<bfloat4>(xv.zw));
+          }
+          uint c3 = 0u;
+          #pragma unroll
+          for (int t = 0; t < 4; t++) {
+            const uint c = (t == 0) ? w0 : ((t == 1) ? w1 : ((t == 2) ? w2 : c3));
+            if (t == 0) c3 = w0 >> 24; else if (t == 1) c3 |= (w1 >> 16) & 0xFF00u; else if (t == 2) c3 |= (w2 >> 8) & 0xFF0000u;
+            half4 h0, h1; ink2_lm8_h4<P2_LUT>(c, h0, h1);
+            if (t == 0) w0 = codes3[cNext]; else if (t == 1) w1 = codes3[cNext + 32u]; else if (t == 2) w2 = codes3[cNext + 64u];
+            const float sc = quad_broadcast(scLane, ushort(t));
+            #pragma unroll
+            for (int r = 0; r < R_CONST; r++) {
+              half4 p = fma(h0, x0[r], h1 * x1[r]);
+              acc[t][r] = fma(sc, float(p.x + p.y) + float(p.z + p.w), acc[t][r]);
+            }
+          }
+        }
+        #else
+        const device uint* cBlk = codes3 + size_t(blk) * (NI * 96u) + lane;
+        const device uint4* sBlk = ((const device uint4*)scales3) + size_t(blk) * NI;
         uint w0 = LOWREG ? 0u : cBlk[0], w1 = LOWREG ? 0u : cBlk[32], w2 = LOWREG ? 0u : cBlk[64];
         uint4 sw = LOWREG ? uint4(0u) : sBlk[0];
         #pragma clang loop unroll(disable)
@@ -1949,16 +2029,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                 #pragma unroll
                 for (int t = 0; t < 4; t++) {
                     const uint c = cs[t];
-                    half4 h0, h1;
-                    if constexpr (P2_LUT) {
-                        h0 = half4(as_type<half2>(INK2_LM8_P2[c & 63u]), as_type<half2>(INK2_LM8_P2[(c >> 6) & 63u]));
-                        h1 = half4(as_type<half2>(INK2_LM8_P2[(c >> 12) & 63u]), as_type<half2>(INK2_LM8_P2[(c >> 18) & 63u]));
-                    } else {
-                        h0 = half4(INK2_LM8_F16[c & 7u], INK2_LM8_F16[(c >> 3) & 7u],
-                                   INK2_LM8_F16[(c >> 6) & 7u], INK2_LM8_F16[(c >> 9) & 7u]);
-                        h1 = half4(INK2_LM8_F16[(c >> 12) & 7u], INK2_LM8_F16[(c >> 15) & 7u],
-                                   INK2_LM8_F16[(c >> 18) & 7u], INK2_LM8_F16[(c >> 21) & 7u]);
-                    }
+                    half4 h0, h1; ink2_lm8_h4<P2_LUT>(c, h0, h1);
                     #pragma unroll
                     for (int r = 0; r < R_CONST; r++) {
                         half4 p = fma(h0, x0[r], h1 * x1[r]);
@@ -1969,16 +2040,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                 #pragma unroll
                 for (int t = 0; t < 4; t++) {
                     const uint c = cs[t];
-                    half4 h0, h1;
-                    if constexpr (P2_LUT) {
-                        h0 = half4(as_type<half2>(INK2_LM8_P2[c & 63u]), as_type<half2>(INK2_LM8_P2[(c >> 6) & 63u]));
-                        h1 = half4(as_type<half2>(INK2_LM8_P2[(c >> 12) & 63u]), as_type<half2>(INK2_LM8_P2[(c >> 18) & 63u]));
-                    } else {
-                        h0 = half4(INK2_LM8_F16[c & 7u], INK2_LM8_F16[(c >> 3) & 7u],
-                                   INK2_LM8_F16[(c >> 6) & 7u], INK2_LM8_F16[(c >> 9) & 7u]);
-                        h1 = half4(INK2_LM8_F16[(c >> 12) & 7u], INK2_LM8_F16[(c >> 15) & 7u],
-                                   INK2_LM8_F16[(c >> 18) & 7u], INK2_LM8_F16[(c >> 21) & 7u]);
-                    }
+                    half4 h0, h1; ink2_lm8_h4<P2_LUT>(c, h0, h1);
                     #pragma unroll
                     for (int r = 0; r < R_CONST; r++) {
                         half4 x0, x1; ink2_u4_f16(x4[size_t(r) * CW + idx], x0, x1);
@@ -1989,6 +2051,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             }
             if constexpr (!LOWREG) { w0 = nw0; w1 = nw1; w2 = nw2; sw = nsw; }
         }
+        #endif
         #pragma unroll
         for (int t = 0; t < 4; t++) for (int r = 0; r < R_CONST; r++) acc[t][r] = simd_sum(acc[t][r]);
         if (lane == 0u) {
@@ -3001,12 +3064,13 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         "eDKiMUMzkzHqMFEyWDKuODY5NTK+MdswzjInOa0wIDIaMbA3YzfwM683zTMxMn03NTAgM/Q5jjP+NvgwVTnmM645gzhTMa4yWjirODI45jGqMYk4DjPwORoylzEFOak5lDomMzY4TTKoN/E5qjNiN7A3+TE+M0Q7hTlRMDY46zhgOyAzrjEiOF4yXzmfOeE3EzHYO5cyAzimN/M2IzliOQgzrztoOGQxCTGaMnsydjwEOVE4STF2OlY3YDhcO/UxVDFEM5k8rjFdNnI80DH8Mb48FTJdMx0yHTq2OwszbjEnOy04CTgsOQs7EjKmOxcynDF2Oh08vjGQPBw5bDL1Mvky+DOkPLQ4zzGROCo6YzttN5Y7MjKkOrQxPTsCOOs6BDwqOfk4XDKGO9EydTKBO3A57DEVPAI5ZTgJNPU8kTOLOSQ8TTm4MtgzkjLVOAM9zjMWOQwz+jwNOv04iDvTN4Axkj2MNNQyZzuOOxE0YziDOlQzADkQPH4zozy9OSw4jTglOT44bjwyOaA7gjmhOVYxpDFjPBU8hzwEM306mTj9Mxg6mDwQOVk9GDSLORoylDiYMqQ7OzwDOYQySjOaPfg4JT1QNNM4Xzy+Ocsy4TqTPdQ3XjJQOIM9OzEGNds5qTKvPCEzdTwAOac7qDw6MxY0Sz2OO6MxBzP4OAc+PzRYPL44czxxMnoz9T1LMqo51jycPBA1ozJNO/s4djIxPQQ6JTwiNHY8Tz0WORg58zioNBUysD4XNJU5TTkoPOs7ODIjOVE6kD0KM0s0nzLJPqQ6Cj4kMg00+jgRPsU40jInO1sy9z03NPAzkDgaPVA80DPLPHo6FTyyPFwyQjQ/PX4+zzmxM2ozVTxlPFY7CDQbP18z7TJoMzQ5ZDPbPU07bjqkONQ9xzgRPTg0CDpxPGQ6pjKWOSA++zJZPbU8bThCM7c79TNkPrc5uj2iOvY4XD2uPDoyaTlEM3c+3jhqOhk8LjvQOZU8vjx8OjQ82DmYPBA0MD2FOk4zuDPZPqQ6ajVDM5Q8Ez53NXM8PTmvPSc5+TiVNc8+izIYPwY6YDQFPns4JTRbPHU0nj9RM3o0PT5nO645SjMqP740wDk+NGQ0FjRqOUE/1T2ZMxk9ijQwOU48hT2GOXIzsTxPPhwzPjRbPB09PzzEPCA9KTkeOm05IzrjPj8z9TkUPlw0RTyMORs5ozsdPkc0IToQP785nz9lNNs07DmqPiM09DsdOuo5Jj7vPHkzkDyYO+s9DzVjOnc8yDOLPnY9aTyWNNY8LjqNP1c0gjk2PE80CD2fPZs0Zj5DNL89iTnwPcI6xDwePU0+Uzo5NPQ+xTrMORo6Yz3HPiU0UDWIPpQ63zxRNPg83jXCMiw/cj+UO40yLzo4NcI0WED9NBA9kjl6OUw+bTwbNa0/jDNUO6w7hj29POw+WTIRNJ89FTQXOws6sD9JPyo91DQ2NGk03jk/M0FA0zTGO/Q8fT77M3MzuD4HPjc8oz33PCc68TXYObw+Qj34OpMz8T+mORE6NDTPNEJAHz42OhQ81Dw+OgdArzrPNMU0Ez/VPB87QDQfQBY0OjwdNE4/7T0jNNY/fDgKOHs8mTSZPRQ/9TlvQCs6vTXVNLQ8qjOZOqw/PDTKNZ88J0DTO1xAqDRvNLs6Aj0AO7w+BjSDO21AYzQcNkFA9TkvOy80JDOWN8xAzEBVM6E2njVUQPw1dzxfNCQ/9zMTO9M9ujtPOrY/nDvsPGw/nTNpPO06uDR+P4c9gz5IOjA+hzqlOsA9dD8hNSk1rz3/NBJAKz8NNeQ+BzU1NfhA0DQhNiw0ET/ROok+wj6BPW88azoRP2k+YzYLO9A9Lz7xPUw0QD4wNB4/QDwkQOU80zsmNMs9qT3vOqg9uTSoNrFAMzzjNPY9WD64PTE6GTcvPrI/GTTLQAc8vDShOyo6iztDQOI9Fj2qNAc/rT3RO+M/MDW+PAZAgTqAO3g/BDpoNdI+iDoLQOk9DjiUPb86FD4pPjA8DzzUNItAAztsOthAjzWmO00/mzQSP6s7Bz+VPfY8YUCqND09xzunP/Y/3zUgNepAODR8Ngo9dDYcPNo5A0HkNsc8rED4O9s6QjQNPP5AazbDOxZArz6kQMA87jSJPM9AtjrYO+w60jzVPZk/CzwRPrA1ijXWQDE+7DXMQEQ3qDe3NKxBWjZ6O0o9bz5XP2U+ekALPJQ2yzhUQcI1jzz+PmI1jT3XPyJBxz1JNnU1SDVqPVw9k0D2Oz1AszqwPqA1JjhWNNpBlDYNP8VAkDWVO19BEzyfNfFB5zdzNX44szUfQag82zxfNc42IT5NQUI9jkHSNLI3UUC+PIk/OjaiNiVAB0CgPO0/OjyqPHU/VjalNppALkAWNuZAZjbBPwE7WDZ6QTw9gkCVNfM3b0D+P54/0zeKPuZBXTi9PCY2tz0FNzNABkAQPcM+rDuwQM5Axj5MPFw89D5fOfBAAj1lNX9BST8aN983KD/ONoRBm0DFP7k9ozZHPLE49TZAQhNBbDZNQNw3/T1SQeU1qj1EPa5ACUBPN5BBYjo/OOE+AT46PlJBIzgGOLBCwjjAN2w2eTyCQpg5Oj/NPv8/Iz6TPoc2mDzNQQBAhz2cNxZBzT0vN1hCUjiFOOg9VUE0PxY3sUBBPltADUEEPO0/Lz36QPlA9DanOZo8OjxVP2ZB0EEtNrw9Yz6OPWJBtz3JPQw3ETpQPA1D1kKiPYQ4lzo="
 
     private static let naxRegularDecoder = """
+template <int T>
+IA half4 ink2_u4d_row(uint W, uint S) {
+const uint idx=(W>>(T*8u))&255u, s=S>>(T*4u);
+return as_type<half4>(as_type<uint2>(INK2_4D_LUT[idx])^uint2(((s&3u)*0x40008000u)&0x80008000u,(((s>>2u)&3u)*0x40008000u)&0x80008000u));
+}
 IA void ink2_u4d(uint W, uint S, thread half4& h0, thread half4& h1, thread half4& h2, thread half4& h3) {
-uchar4 ib=as_type<uchar4>(W); uint s=S&0xFFFFu;
-h0=as_type<half4>(as_type<uint2>(INK2_4D_LUT[ib.x])^uint2(((s&3u)*0x40008000u)&0x80008000u,((s>>2u)*0x40008000u)&0x80008000u));
-h1=as_type<half4>(as_type<uint2>(INK2_4D_LUT[ib.y])^uint2(((s>>4u)*0x40008000u)&0x80008000u,((s>>6u)*0x40008000u)&0x80008000u));
-h2=as_type<half4>(as_type<uint2>(INK2_4D_LUT[ib.z])^uint2(((s>>8u)*0x40008000u)&0x80008000u,((s>>10u)*0x40008000u)&0x80008000u));
-h3=as_type<half4>(as_type<uint2>(INK2_4D_LUT[ib.w])^uint2(((s>>12u)*0x40008000u)&0x80008000u,((s>>14u)*0x40008000u)&0x80008000u));
+h0=ink2_u4d_row<0>(W,S); h1=ink2_u4d_row<1>(W,S); h2=ink2_u4d_row<2>(W,S); h3=ink2_u4d_row<3>(W,S);
 }
 """
 
@@ -3035,19 +3099,26 @@ h3=as_type<half4>(as_type<uint2>(INK2_4D_LUT[ib.w])^uint2(((s>>12u)*0x40008000u)
         }
         return """
 static constant ulong INK2_SIGNED4D[4096] = { \(values) };
+template <int T>
+IA half4 ink2_u4d_row(uint W, uint S) {
+    uint idx;
+    if constexpr (T == 0) idx = W & 0xFFFu;
+    else if constexpr (T == 1) idx = (W >> 12u) & 0xFFFu;
+    else if constexpr (T == 2) idx = S & 0xFFFu;
+    else idx = (W >> 24u) | ((S >> 4u) & 0xF00u);
+    return as_type<half4>(INK2_SIGNED4D[idx]);
+}
 IA void ink2_u4d(uint W, uint S, thread half4& h0, thread half4& h1, thread half4& h2, thread half4& h3) {
-    // All four indices contain eight bits of magnitude and four sign bits.
-    h0 = as_type<half4>(INK2_SIGNED4D[W & 0xFFFu]);
-    h1 = as_type<half4>(INK2_SIGNED4D[(W >> 12u) & 0xFFFu]);
-    h2 = as_type<half4>(INK2_SIGNED4D[S & 0xFFFu]);
-    h3 = as_type<half4>(INK2_SIGNED4D[(W >> 24u) | ((S >> 4u) & 0xF00u)]);
+    h0 = ink2_u4d_row<0>(W, S); h1 = ink2_u4d_row<1>(W, S); h2 = ink2_u4d_row<2>(W, S); h3 = ink2_u4d_row<3>(W, S);
 }
 """
     }()
 
     private static let naxSignedStageHeader = makeNaxHeader(naxSignedDecoder)
 
-    private static func makeNaxHeader(_ decoder: String, share: Bool = false) -> String {
+    private static func makeNaxHeader(
+        _ decoder: String, share: Bool = false, stagger: Bool = false, shortLoop: Bool = false
+    ) -> String {
         // A 64-column step needs 16 half4 values per active input. Two
         // rows fill one half4 per lane. An odd row fills one uint per lane.
         // Shuffle words only, preserving the original FP32 FMA sequence.
@@ -3069,12 +3140,18 @@ IA void ink2_u4d(uint W, uint S, thread half4& h0, thread half4& h1, thread half
             S1S(word,signs,part*4u);
         }
 """ : "        S1S(idx4.x,sgn2.x,0u); S1S(idx4.y,sgn2.x>>16u,4u); S1S(idx4.z,sgn2.y,8u); S1S(idx4.w,sgn2.y>>16u,12u);"
+        let staggerX = share
+            ? "const uint rr=lane>>2u; const uint2 xa=(rr<uint(ACTIVE_R))?as_type<uint2>(x4[rr*(uint(K)>>2u)+p*4u+(lane&3u)]):uint2(0u); half4 xh[ACTIVE_R]; for (int r=0;r<ACTIVE_R;++r) xh[r]=as_type<half4>(simd_shuffle(xa,ushort(uint(r)*4u+k0)));"
+            : "const uint pb=p*4u+k0; half4 xh[ACTIVE_R]; for (int r=0;r<ACTIVE_R;++r) xh[r]=x4[uint(r)*(uint(K)>>2u)+pb];"
+        let coalDef = naxCoalEpi4 ? "#define INK2_COAL_EPI4 1\n" : ""
+        let modeDef = shortLoop ? "#define INK2_PAIR_STEPS 1\n"
+            : (stagger ? "#define INK2_NAX_S1_STAGGER 1\n" : "")
         let raw = Data(base64Encoded: lut4DSS256Base64)!
         let lutEntries = raw.withUnsafeBytes { buf -> String in
             let p = buf.bindMemory(to: UInt64.self)
             return (0 ..< 256).map { String(format: "0x%016llxull", p[$0]) }.joined(separator: ",")
         }
-        return """
+        return coalDef + modeDef + """
 #include <metal_tensor>
 #include <metal_cooperative_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
@@ -3185,15 +3262,42 @@ uint mx=ml!=0u?ink2_float_to_ord(lf):0u;
 if (mx>atomic_load_explicit(A32(meta)+lane,MOR)) atomic_fetch_max_explicit(A32(meta)+lane,mx,MOR);
 if (bp>reinterpret_cast<const device ulong*>(meta+48u)[lane]) atomic_max_explicit(A64(meta+48u)+lane,bp,MOR);
 }
+template <int T, int ACTIVE_R, int RC>
+IA void ink2_nax_s1_r(uint W, uint S, thread const half4 (&xh)[ACTIVE_R], thread float (&acc)[4][RC]) {
+const half4 h=ink2_u4d_row<T>(W,S);
+#pragma unroll
+for (int r=0;r<ACTIVE_R;++r) acc[T][r]=fma(float(h.x),float(xh[r].x),fma(float(h.y),float(xh[r].y),fma(float(h.z),float(xh[r].z),fma(float(h.w),float(xh[r].w),acc[T][r]))));
+}
 template <int ACTIVE_R, int RC, int K>
 IA void ink2_nax_s1_simt_kloop(
     const device uint4* rw, const device half4* x4, uint k0, uint lane, thread float (&acc)[4][RC]) {
     constexpr uint nblk=uint(K)>>6u;
+#ifdef INK2_NAX_S1_STAGGER
+    constexpr uint npart=uint(K)>>4u;
+    const device uint* rw1=(const device uint*)rw; const device ushort* rs0=(const device ushort*)(rw+32u);
+    const uint4 wi=rw[lane]; const uint2 si=((const device uint2*)(rw+32u))[lane];
+    uint w0=wi.x, w1=wi.y, w2=wi.z, w3=wi.w; ushort s0=ushort(si.x), s1=ushort(si.x>>16u), s2=ushort(si.y), s3=ushort(si.y>>16u);
+    #pragma clang loop unroll(disable)
+    for (uint p=0u;p<npart;++p) {
+        \(staggerX)
+        ink2_nax_s1_r<0,ACTIVE_R,RC>(w0,uint(s0),xh,acc); ink2_nax_s1_r<1,ACTIVE_R,RC>(w0,uint(s0),xh,acc);
+        ink2_nax_s1_r<2,ACTIVE_R,RC>(w0,uint(s0),xh,acc); ink2_nax_s1_r<3,ACTIVE_R,RC>(w0,uint(s0),xh,acc);
+        const uint ng=min((p>>2u)+1u,nblk-1u), ns=p&3u;
+        w0=w1; w1=w2; w2=w3; s0=s1; s1=s2; s2=s3; w3=rw1[ng*192u+lane*4u+ns]; s3=rs0[ng*384u+lane*4u+ns];
+    }
+#else
+#ifndef INK2_PAIR_STEPS
     uint4 idx4=rw[lane]; uint2 sgn2=((const device uint2*)(rw+32u))[lane];
+#endif
     #pragma clang loop unroll(disable)
     for (uint g=0u;g<nblk;++g) {
+#ifdef INK2_PAIR_STEPS
+        const device uint4* pack=rw+g*48u;
+        uint4 idx4=pack[lane]; uint2 sgn2=((const device uint2*)(pack+32u))[lane];
+#else
         uint4 ni; uint2 ns;
         if (g+1u<nblk) { const device uint4* nrg=rw+(g+1u)*48u; ni=nrg[lane]; ns=((const device uint2*)(nrg+32u))[lane]; }
+#endif
 \(readInput)
         #define S1S(W,S,OFF) { half4 h0,h1,h2,h3; ink2_u4d((W),(S),h0,h1,h2,h3); \
             float4 f0=float4(h0),f1=float4(h1),f2=float4(h2),f3=float4(h3); \
@@ -3202,10 +3306,23 @@ IA void ink2_nax_s1_simt_kloop(
                 acc[1][r]=fma(f1.x,xv.x,fma(f1.y,xv.y,fma(f1.z,xv.z,fma(f1.w,xv.w,acc[1][r])))); \
                 acc[2][r]=fma(f2.x,xv.x,fma(f2.y,xv.y,fma(f2.z,xv.z,fma(f2.w,xv.w,acc[2][r])))); \
                 acc[3][r]=fma(f3.x,xv.x,fma(f3.y,xv.y,fma(f3.z,xv.z,fma(f3.w,xv.w,acc[3][r])))); } }
+#ifdef INK2_PAIR_STEPS
+        uint2 terms=idx4.xy;
+        uint signs=sgn2.x;
+        #pragma clang loop unroll(disable)
+        for (uint part=0u;part<4u;part+=2u) {
+            S1S(terms.x,signs,part*4u);
+            S1S(terms.y,signs>>16u,part*4u+4u);
+            terms=idx4.zw;
+            signs=sgn2.y;
+        }
+#else
 \(steps)
-        #undef S1S
         if (g+1u<nblk) { idx4=ni; sgn2=ns; }
+#endif
+        #undef S1S
     }
+#endif
 }
 """
     }
@@ -3291,19 +3408,14 @@ if (tid<32u) {
 }
 """, header: naxH256Header)
 
-    private static let prepH256SeedNaxKernel = MLXFast.metalKernel(
-        name: "inkling2_certified_prep_h256_nax",
-        inputNames: ["x", "w", "wBar", "table", "upper", "draftTokens", "liveRows", "disableL2R"],
-        outputNames: ["xHalf", "xMeta", "meta"],
-        source: """
-const uint r=threadgroup_position_in_grid.x, tid=thread_index_in_threadgroup, sg=simdgroup_index_in_threadgroup, lane=thread_index_in_simdgroup;
-const int R=int(x_shape[0]), lr=HAS_LIVE_ROWS?min(max(liveRows[0],1),R):R;
+    private static let prepH256SeedNaxBody = """
+const int lr=HAS_LIVE_ROWS?min(max(liveRows[0],1),R):R;
 const bool isSib=(disableL2R[0]!=0);
 const int kdRaw=HAS_DRAFT?int(draftTokens_shape[0]):0, kd=isSib?min(kdRaw,1):kdRaw;
 if (r==0u && ((tid>=68u&&tid<72u)||(tid>=80u&&tid<84u)||tid>=116u)) meta[tid]=0u;
 if (r==0u && tid==0u) { meta[64u]=uint(R); meta[65u]=uint(kd); meta[66u]=(!ALLOW_L2R||isSib)?1u:0u; meta[67u]=8u; }
 if (tid==0u) { meta[r]=0u; meta[8u+r]=0x10000u; meta[16u+r]=0u; meta[24u+r]=0xFFFFFFFFu; meta[32u+r]=0u; meta[40u+r]=0u; meta[48u+2u*r]=0u; meta[48u+2u*r+1u]=0u; meta[72u+r]=0u; meta[84u+2u*r]=0u; meta[84u+2u*r+1u]=0u; meta[100u+r]=0u; meta[108u+r]=0u; }
-if (r==0u && tid>=threadgroups_per_grid.x && tid<8u) { meta[tid]=0u; meta[8u+tid]=0x10000u; meta[16u+tid]=0u; meta[24u+tid]=0xFFFFFFFFu; meta[32u+tid]=0u; meta[40u+tid]=0u; meta[48u+2u*tid]=0u; meta[48u+2u*tid+1u]=0u; meta[72u+tid]=0u; meta[84u+2u*tid]=0u; meta[84u+2u*tid+1u]=0u; meta[100u+tid]=0u; meta[108u+tid]=0u; }
+if (r==0u && tid>=uint(PREP_TGS) && tid<8u) { meta[tid]=0u; meta[8u+tid]=0x10000u; meta[16u+tid]=0u; meta[24u+tid]=0xFFFFFFFFu; meta[32u+tid]=0u; meta[40u+tid]=0u; meta[48u+2u*tid]=0u; meta[48u+2u*tid+1u]=0u; meta[72u+tid]=0u; meta[84u+2u*tid]=0u; meta[84u+2u*tid+1u]=0u; meta[100u+tid]=0u; meta[108u+tid]=0u; }
 device half4* xhOut=(device half4*)(xHalf+size_t(r)*uint(K));
 if (int(r)>=lr) { for (uint i=tid;i<uint(K/4);i+=256u) xhOut[i]=half4(0.0h); if (tid<8u) xMeta[r*8u+tid]=0.0f; return; }
 threadgroup float tgX[K], smP[8], smW[8], smQ[8][5]; threadgroup uint smB[8];
@@ -3357,7 +3469,41 @@ if (tid==0u) {
 TGB;
 if (isnan(tgTau[0])) return;
 uint mh=ink2_nax_minhb(tgTau[0],upper,tgMin,tid,sg,lane); if (tid==0u) meta[8u+r]=mh;
-""", header: naxH256Header)
+"""
+
+    private static let prepH256SeedNaxKernel = MLXFast.metalKernel(
+        name: "inkling2_certified_prep_h256_nax",
+        inputNames: ["x", "w", "wBar", "table", "upper", "draftTokens", "liveRows", "disableL2R"],
+        outputNames: ["xHalf", "xMeta", "meta"],
+        source: """
+const uint r=threadgroup_position_in_grid.x, tid=thread_index_in_threadgroup, sg=simdgroup_index_in_threadgroup, lane=thread_index_in_simdgroup;
+const int R=int(x_shape[0]);
+const uint PREP_TGS=threadgroups_per_grid.x;
+""" + "\n" + prepH256SeedNaxBody, header: naxH256Header)
+
+    private static let prepH256SeedNaxTouchKernel = MLXFast.metalKernel(
+        name: "inkling2_certified_prep_h256_nax_touch",
+        inputNames: ["x", "w", "wBar", "table", "upper", "draftTokens", "liveRows", "disableL2R", "pack4d"],
+        outputNames: ["xHalf", "xMeta", "meta"],
+        source: """
+const uint r=threadgroup_position_in_grid.x, tid=thread_index_in_threadgroup, sg=simdgroup_index_in_threadgroup, lane=thread_index_in_simdgroup;
+const int R=int(x_shape[0]);
+if (r >= uint(PREP_TGS)) {
+  const uint tIdx = r - uint(PREP_TGS);
+  const device uint4* src = (const device uint4*)pack4d;
+  uint i = tIdx * 256u + tid;
+  constexpr uint stride = uint(TOUCH_TGS) * 256u;
+  uint4 a0 = uint4(0), a1 = uint4(0), a2 = uint4(0), a3 = uint4(0);
+  for (; i + 3u * stride < uint(TOUCH_NVEC4); i += 4u * stride) {
+    a0 ^= src[i]; a1 ^= src[i + stride]; a2 ^= src[i + 2u * stride]; a3 ^= src[i + 3u * stride];
+  }
+  for (; i < uint(TOUCH_NVEC4); i += stride) { a0 ^= src[i]; }
+  const uint u = simd_xor((a0.x ^ a0.y ^ a0.z ^ a0.w) ^ (a1.x ^ a1.y ^ a1.z ^ a1.w));
+  const uint v = simd_xor((a2.x ^ a2.y ^ a2.z ^ a2.w) ^ (a3.x ^ a3.y ^ a3.z ^ a3.w));
+  if (u == 0x1337CAFEu && v == 0xDEADBEEFu && lane == 0u) { meta[64u] = uint(R); }
+  return;
+}
+""" + "\n" + prepH256SeedNaxBody, header: naxH256Header)
 
     /// Stage 1 `H256 + 4D-SignSym K=256` (`SG=8`, 0 B TG SRAM in K-loop):
     /// `USE_SIMT=true` (`M=1..3`, dynamic `lr` specialization) and `USE_SIMT=false` (`M=4..8` NAX).
@@ -3367,6 +3513,12 @@ const int R_raw=int(meta[64u]), lr=HAS_LIVE_ROWS?min(max(liveRows[0],1),R_raw):R
 constexpr uint nblk=uint(K)>>6u, vPad32=(uint(N)+31u)&~31u, totalN32=vPad32>>5u, nStride=(uint(N)+3u)&~3u;
 const uint n32=blk*uint(SG)+sgid, row0=n32*32u;
 const device half4* rn4=(const device half4*)rnorm4;
+#ifdef INK2_NAX_S1_STAGGER
+constexpr bool U32P=(size_t(totalN32)*size_t(nblk)*48ull<=0xFFFFFFFFull);
+const device uint4* rw=(const device uint4*)pack4d+conditional_t<U32P,uint,ulong>(n32)*conditional_t<U32P,uint,ulong>(nblk*48u);
+#else
+const device uint4* rw=(const device uint4*)pack4d+ulong(n32)*(ulong(nblk)*48ul);
+#endif
 if constexpr (USE_SIMT) {
   const uint wNb=((lane>>1u)&3u)|((lane>>2u)&4u), k0=(lane&1u)|((lane>>2u)&2u);
   float acc[4][RC];
@@ -3374,16 +3526,37 @@ if constexpr (USE_SIMT) {
   for (int t=0;t<4;++t) for (int r=0;r<RC;++r) acc[t][r]=0.0f;
   if (n32<totalN32) {
     const device half4* x4=(const device half4*)xHalf;
-    const device uint4* rw=(const device uint4*)pack4d+ulong(n32)*(ulong(nblk)*48ul);
     if (!HAS_LIVE_ROWS || lr >= RC) { ink2_nax_s1_simt_kloop<RC, RC, K>(rw, x4, k0, lane, acc); }
     else if (RC >= 3 && lr == 2) { ink2_nax_s1_simt_kloop<(RC >= 2 ? 2 : 1), RC, K>(rw, x4, k0, lane, acc); }
     else { ink2_nax_s1_simt_kloop<1, RC, K>(rw, x4, k0, lane, acc); }
+#ifdef INK2_COAL_EPI4
+    if constexpr (!COAL_EPI) {
+      for (int t=0;t<4;++t) for (int r=0;r<RC;++r) if (!HAS_LIVE_ROWS || r<lr) { acc[t][r]+=SXX(acc[t][r],1u); acc[t][r]+=SXX(acc[t][r],8u); }
+    }
+#else
     for (int t=0;t<4;++t) for (int r=0;r<RC;++r) if (!HAS_LIVE_ROWS || r<lr) { acc[t][r]+=SXX(acc[t][r],1u); acc[t][r]+=SXX(acc[t][r],8u); }
+#endif
   }
   threadgroup uint tgLb[SG][RC]; threadgroup ulong tgBp[SG][RC];
   if constexpr (COAL_EPI) {
     const uint myT=lane>>3u, myW=lane&7u, ri=row0+lane;
+#ifdef INK2_COAL_EPI4
+    // Deferred 4-shuffle panel reduction: each lane owns 1 panel selected by bits 0 and 3,
+    // preserving exact 0-ULP FP32 addition order (low+high at both levels).
+    const bool odd=(lane&1u)!=0u, high=(lane&8u)!=0u;
+    const ushort srcLane=ushort(((myW&3u)<<1u)|((myW&4u)<<2u)|(myT&1u)|((myT&2u)<<2u));
+    #pragma clang loop unroll(full)
+    for (int r=0;r<RC;++r) {
+      const float own0=odd?acc[1][r]:acc[0][r], own1=odd?acc[3][r]:acc[2][r];
+      const float cross0=SXX(odd?acc[0][r]:acc[1][r],1u);
+      const float cross1=SXX(odd?acc[2][r]:acc[3][r],1u);
+      const float y0=odd?cross0+own0:own0+cross0, y1=odd?cross1+own1:own1+cross1;
+      const float other=SXX(high?y0:y1,8u);
+      acc[0][r]=simd_shuffle(high?other+y1:y0+other,srcLane);
+    }
+#else
     const ushort srcLane=ushort(((myW&3u)<<1u)|((myW&4u)<<2u));
+#endif
     const bool validRow=(n32<totalN32)&&(ri<uint(N));
     const float rsc=validRow?float(rowScale[ri]):0.0f;
     const half4 rn=validRow?rn4[ri]:half4(0.0h);
@@ -3391,10 +3564,15 @@ if constexpr (USE_SIMT) {
     const float4 rnf=float4(rn);
     for (int r=0;r<RC;++r) {
       uint bl=0u; ulong bp=0ull;
+#ifdef INK2_COAL_EPI4
+      const float dotVal=acc[0][r];
+      if (validRow && (!HAS_LIVE_ROWS||r<lr)) {
+#else
       const float d0=simd_shuffle(acc[0][r],srcLane), d1=simd_shuffle(acc[1][r],srcLane);
       const float d2=simd_shuffle(acc[2][r],srcLane), d3=simd_shuffle(acc[3][r],srcLane);
       if (validRow && (!HAS_LIVE_ROWS||r<lr)) {
         const float dotVal=(myT==0u)?d0:((myT==1u)?d1:((myT==2u)?d2:d3));
+#endif
         float4 xq(xMeta[r*8],xMeta[r*8+1],xMeta[r*8+2],xMeta[r*8+3]);
         float xN=xMeta[r*8+4], xS=xMeta[r*8+5], wb=xMeta[r*8+6], xf=xMeta[r*8+7];
         bool hs=(meta[16u+uint(r)]!=0u)&&(atomic_load_explicit(A32(meta+40u+uint(r)),MOR)==0u);
@@ -3411,7 +3589,9 @@ if constexpr (USE_SIMT) {
         hi4[size_t(r)*nStride+ri]=ushort(ho);
       }
       bl=simd_max(bl);
-      for (ushort d=16u;d>0u;d>>=1u) bp=max(bp,as_type<ulong>(SXX(as_type<uint2>(bp),d)));
+      const uint bestScore=simd_max(uint(bp>>32));
+      const uint bestId=simd_max(uint(bp>>32)==bestScore?uint(bp):0u);
+      bp=(ulong(bestScore)<<32)|ulong(bestId);
       if (lane==0u) { tgLb[sgid][r]=bl; tgBp[sgid][r]=bp; }
     }
   } else {
@@ -3445,17 +3625,23 @@ if constexpr (USE_SIMT) {
   const bool mValid=int(myM)<lr; uint bestLb=0u; ulong bestPair=0ull;
   if (n32<totalN32) {
     for (ushort i=0;i<cT.get_capacity();++i) if (cT.is_valid_element(i)) cT[i]=0.0f;
-    const device uint4* rw=(const device uint4*)pack4d+ulong(n32)*(ulong(nblk)*48ul);
     uint4 idx4=rw[lane]; uint2 sgn2=((const device uint2*)(rw+32u))[lane];
     for (uint g=0u;g<nblk;++g) {
+#ifndef INK2_NAX_S1_STAGGER
       uint4 ni; uint2 ns; if (g+1u<nblk) { const device uint4* nrg=rw+(g+1u)*48u; ni=nrg[lane]; ns=((const device uint2*)(nrg+32u))[lane]; }
+#endif
       #define U4D_CT(W,S,B) { half4 h0,h1,h2,h3; ink2_u4d((W),(S),h0,h1,h2,h3); \
         wCT[(B)+0]=h0.x; wCT[(B)+1]=h0.y; wCT[(B)+2]=h0.z; wCT[(B)+3]=h0.w; wCT[(B)+4]=h1.x; wCT[(B)+5]=h1.y; wCT[(B)+6]=h1.z; wCT[(B)+7]=h1.w; \
         wCT[(B)+8]=h2.x; wCT[(B)+9]=h2.y; wCT[(B)+10]=h2.z; wCT[(B)+11]=h2.w; wCT[(B)+12]=h3.x; wCT[(B)+13]=h3.y; wCT[(B)+14]=h3.z; wCT[(B)+15]=h3.w; }
       U4D_CT(idx4.x,sgn2.x,0); U4D_CT(idx4.y,sgn2.x>>16u,16); U4D_CT(idx4.z,sgn2.y,32); U4D_CT(idx4.w,sgn2.y>>16u,48);
       #undef U4D_CT
+#ifdef INK2_NAX_S1_STAGGER
+      const device uint4* nrg=rw+min(g+1u,nblk-1u)*48u; idx4=nrg[lane]; sgn2=((const device uint2*)(nrg+32u))[lane];
+#endif
       auto sX=tX.slice<64,8>(int(g*64u),0); op.run(sX,wCT,cT);
+#ifndef INK2_NAX_S1_STAGGER
       if (g+1u<nblk) { idx4=ni; sgn2=ns; }
+#endif
     }
     if (mValid) {
       float4 xq(xMeta[myM*8u],xMeta[myM*8u+1u],xMeta[myM*8u+2u],xMeta[myM*8u+3u]);
@@ -3508,7 +3694,50 @@ if constexpr (USE_SIMT) {
         outputNames: ["hi4", "rowCand1"],
         source: nax4dStage1Body, header: makeNaxHeader(naxSignedDecoder, share: true), mutableInputs: ["meta"])
 
-    private static func naxStage1(signed: Bool, shared: Bool) -> MLXFast.MLXFastKernel {
+    private static let naxStaggerStage1Kernel = MLXFast.metalKernel(
+        name: "inkling2_certified_nax_4d_stage1_stag",
+        inputNames: ["pack4d", "rowScale", "rnorm4", "xHalf", "xMeta", "lower", "liveRows", "meta"],
+        outputNames: ["hi4", "rowCand1"],
+        source: nax4dStage1Body, header: makeNaxHeader(naxRegularDecoder, stagger: true), mutableInputs: ["meta"])
+
+    private static let naxStaggerSignedStage1Kernel = MLXFast.metalKernel(
+        name: "inkling2_certified_nax_4d_stage1_stag_s12",
+        inputNames: ["pack4d", "rowScale", "rnorm4", "xHalf", "xMeta", "lower", "liveRows", "meta"],
+        outputNames: ["hi4", "rowCand1"],
+        source: nax4dStage1Body, header: makeNaxHeader(naxSignedDecoder, stagger: true), mutableInputs: ["meta"])
+
+    private static let naxStaggerSharedStage1Kernel = MLXFast.metalKernel(
+        name: "inkling2_certified_nax_4d_stage1_stag_share",
+        inputNames: ["pack4d", "rowScale", "rnorm4", "xHalf", "xMeta", "lower", "liveRows", "meta"],
+        outputNames: ["hi4", "rowCand1"],
+        source: nax4dStage1Body, header: makeNaxHeader(naxRegularDecoder, share: true, stagger: true), mutableInputs: ["meta"])
+
+    private static let naxStaggerSharedSignedStage1Kernel = MLXFast.metalKernel(
+        name: "inkling2_certified_nax_4d_stage1_stag_share_s12",
+        inputNames: ["pack4d", "rowScale", "rnorm4", "xHalf", "xMeta", "lower", "liveRows", "meta"],
+        outputNames: ["hi4", "rowCand1"],
+        source: nax4dStage1Body, header: makeNaxHeader(naxSignedDecoder, share: true, stagger: true), mutableInputs: ["meta"])
+
+    private static let naxShortStage1Kernel = MLXFast.metalKernel(
+        name: "inkling2_certified_nax_4d_stage1_steps",
+        inputNames: ["pack4d", "rowScale", "rnorm4", "xHalf", "xMeta", "lower", "liveRows", "meta"],
+        outputNames: ["hi4", "rowCand1"],
+        source: nax4dStage1Body, header: makeNaxHeader(naxRegularDecoder, shortLoop: true), mutableInputs: ["meta"])
+
+    private static let naxShortSignedStage1Kernel = MLXFast.metalKernel(
+        name: "inkling2_certified_nax_4d_stage1_steps_s12",
+        inputNames: ["pack4d", "rowScale", "rnorm4", "xHalf", "xMeta", "lower", "liveRows", "meta"],
+        outputNames: ["hi4", "rowCand1"],
+        source: nax4dStage1Body, header: makeNaxHeader(naxSignedDecoder, shortLoop: true), mutableInputs: ["meta"])
+
+    private static func naxStage1(
+        signed: Bool, shared: Bool, stagger: Bool = false, shortLoop: Bool = false
+    ) -> MLXFast.MLXFastKernel {
+        if shortLoop { return signed ? naxShortSignedStage1Kernel : naxShortStage1Kernel }
+        if stagger {
+            if shared { return signed ? naxStaggerSharedSignedStage1Kernel : naxStaggerSharedStage1Kernel }
+            return signed ? naxStaggerSignedStage1Kernel : naxStaggerStage1Kernel
+        }
         if shared { return signed ? naxSharedSignedStage1Kernel : naxSharedStage1Kernel }
         return signed ? naxSignedStage1Kernel : nax4dStage1Kernel
     }
@@ -3544,8 +3773,8 @@ dst[lane]=iw;
     private static func chooseNaxPacking(
         original: MLXArray, rowScale: MLXArray, rnorm4: MLXArray,
         wBar: MLXArray, weight: MLXArray, envelope: Envelope
-    ) -> (MLXArray, Bool, Bool) {
-        let fallback = (original, false, false)
+    ) -> (MLXArray, Bool, Bool, Bool, Bool) {
+        let fallback = (original, false, false, false, Self.naxShortLoopMode == .forced)
         #if os(macOS)
         let n = weight.dim(0), k = weight.dim(1)
         let padded = (n + 31) & ~31, stride4 = (n + 3) & ~3
@@ -3563,7 +3792,7 @@ dst[lane]=iw;
 
         func now() -> UInt64 { DispatchTime.now().uptimeNanoseconds }
         let start = now()
-        func inBudget() -> Bool { now() - start < 2_000_000_000 }
+        func inBudget() -> Bool { now() - start < 4_000_000_000 }
         let signed = naxRepackKernel(
             [original], grid: (padded * (k / 64), 1, 1), threadGroup: (128, 1, 1),
             outputShapes: [original.shape], outputDTypes: [.uint32])[0]
@@ -3571,7 +3800,9 @@ dst[lane]=iw;
         guard inBudget(), signed.shape == original.shape, signed.dtype == original.dtype else { return fallback }
 
         func compare(
-            _ r: Int, live: Int, cycles: Int, share: Bool = false, signedReference: Bool = false
+            _ r: Int, live: Int, cycles: Int, share: Bool = false, signedReference: Bool = false,
+            stagger: Bool = false, sharedReference: Bool = false,
+            shortLoop: Bool = false, staggerReference: Bool = false, requireGain: Bool = true
         ) -> Bool {
             guard inBudget() else { return false }
             let simt = r <= 3, sg = simt ? naxS1SimtSG : 8
@@ -3589,9 +3820,12 @@ dst[lane]=iw;
                     outputShapes: [[r, stride4], [8, 512]], outputDTypes: [.uint16, .uint32])
             }
             let referenceBank = signedReference ? signed : original
-            let candidateBank = share ? referenceBank : signed
-            let stock = makePass(naxStage1(signed: signedReference, shared: false))
-            let candidate = makePass(naxStage1(signed: share ? signedReference : true, shared: share))
+            let candidateBank = (share || stagger || shortLoop) ? referenceBank : signed
+            let stock = makePass(naxStage1(
+                signed: signedReference, shared: sharedReference, stagger: staggerReference))
+            let candidate = makePass(naxStage1(
+                signed: (share || stagger || shortLoop) ? signedReference : true,
+                shared: share, stagger: stagger, shortLoop: shortLoop))
             let prep = prepH256SeedNaxKernel.prepare(
                 template: [
                     ("K", k), ("N", n), ("SK", sk), ("HAS_DRAFT", true),
@@ -3637,6 +3871,7 @@ dst[lane]=iw;
                     guard x.sorted() == y.sorted() else { return false }
                 }
             }
+            if !requireGain { return true }
 
             var savings = [Double]()
             for turn in 0 ..< cycles {
@@ -3653,7 +3888,7 @@ dst[lane]=iw;
             guard inBudget() else { return false }
             // Require a repeatable gain with three and two live rows. Also
             // reject a material slowdown in the separate matrix kernel.
-            if simt && live >= 2 { return sorted[1] > 0 && sorted[cycles / 2] > 0.02 }
+            if simt && live >= 2 { return sorted[1] > 0 && sorted[cycles / 2] > ((stagger || shortLoop) ? 0.005 : 0.02) }
             return sorted[cycles / 2] >= -0.02
         }
         let useSigned = compare(3, live: 3, cycles: 5)
@@ -3664,7 +3899,32 @@ dst[lane]=iw;
         let share = compare(3, live: 3, cycles: 5, share: true, signedReference: useSigned)
             && compare(3, live: 2, cycles: 5, share: true, signedReference: useSigned)
             && compare(3, live: 1, cycles: 3, share: true, signedReference: useSigned)
-        return (useSigned ? signed : original, useSigned, share)
+        let stagger = Self.naxS1Stagger
+            && compare(3, live: 3, cycles: 5, share: share, signedReference: useSigned, stagger: true, sharedReference: share)
+            && compare(3, live: 2, cycles: 5, share: share, signedReference: useSigned, stagger: true, sharedReference: share)
+            && (!share || compare(3, live: 2, cycles: 3, share: false, signedReference: useSigned, stagger: true, sharedReference: false))
+            && compare(4, live: 4, cycles: 3, share: false, signedReference: useSigned, stagger: true, sharedReference: false)
+        // Compete `INK2_PAIR_STEPS` (`naxShortLoop`) head-to-head against the current SIMT winner
+        // (including `naxS1Stagger` when selected), sharing the same 0-ULP parity checks and budget.
+        let shortLoop: Bool
+        switch Self.naxShortLoopMode {
+        case .disabled:
+            shortLoop = false
+        case .forced:
+            shortLoop = compare(3, live: 3, cycles: 1, signedReference: useSigned,
+                sharedReference: share, shortLoop: true, staggerReference: stagger, requireGain: false)
+                && compare(3, live: 2, cycles: 1, signedReference: useSigned,
+                sharedReference: share, shortLoop: true, staggerReference: stagger, requireGain: false)
+                && compare(3, live: 1, cycles: 1, signedReference: useSigned,
+                sharedReference: share, shortLoop: true, staggerReference: stagger, requireGain: false)
+        case .auto:
+            func quicker(_ live: Int) -> Bool {
+                compare(3, live: live, cycles: live == 1 ? 3 : 5, signedReference: useSigned,
+                    sharedReference: share, shortLoop: true, staggerReference: stagger)
+            }
+            shortLoop = quicker(3) && quicker(2) && quicker(1)
+        }
+        return (useSigned ? signed : original, useSigned, share, stagger, shortLoop)
         #else
         return fallback
         #endif
@@ -4181,19 +4441,42 @@ for (int c=int(tid);c<lr;c+=NT) {
         let useSimt = r <= Self.naxSimtMaxRows, rc = min(r, 3)
         let prepTGs = useSimt ? r : 8
         let prepSK = sk
-        let prep = Self.launchCache.launch(
-            LaunchKey(
-                kind: 20, a: r, b: columns, c: rows,
-                d: (prepSK << 4) | (prepTGs << 8) | (allowL2RAbort ? 8 : 0) | (hasLR ? 4 : 0) | (hasDraft ? 2 : 0) | dSmall)
-        ) {
-            Self.prepH256SeedNaxKernel.prepare(
-                template: [
-                    ("K", columns), ("N", rows), ("SK", prepSK), ("HAS_DRAFT", hasDraft),
-                    ("HAS_LIVE_ROWS", hasLR), ("ALLOW_L2R", allowL2RAbort),
-                ],
-                grid: (prepTGs * 256, 1, 1), threadGroup: (256, 1, 1),
-                outputShapes: [[8, columns], [8, 8], [256]], outputDTypes: [.float16, .float32, .uint32])
-        }([hidden, weight, wBar, softcapTable, upperEnvelope, draftsIn, lrIn, sibIn])
+        let prepTouchBytes = (Self.naxPrepTouchMB > 0 && useSimt && r <= 4 && !Inkling2PrefillStep.active
+            && pack4d.nbytes >= 16 && pack4d.size >= 8)
+            ? min(pack4d.nbytes, Self.naxPrepTouchMB * 1024 * 1024) : 0
+        let prepTouchNVec4 = prepTouchBytes / 16
+        let prep: [MLXArray]
+        if prepTouchNVec4 > 0 {
+            let touchTGs = 24
+            prep = Self.launchCache.launch(
+                LaunchKey(
+                    kind: 32, a: r, b: columns, c: rows,
+                    d: (prepSK << 4) | (prepTGs << 8) | (prepTouchNVec4 << 12) | (allowL2RAbort ? 8 : 0) | (hasLR ? 4 : 0) | (hasDraft ? 2 : 0) | dSmall)
+            ) {
+                Self.prepH256SeedNaxTouchKernel.prepare(
+                    template: [
+                        ("K", columns), ("N", rows), ("SK", prepSK), ("HAS_DRAFT", hasDraft),
+                        ("HAS_LIVE_ROWS", hasLR), ("ALLOW_L2R", allowL2RAbort),
+                        ("PREP_TGS", prepTGs), ("TOUCH_TGS", touchTGs), ("TOUCH_NVEC4", prepTouchNVec4),
+                    ],
+                    grid: ((prepTGs + touchTGs) * 256, 1, 1), threadGroup: (256, 1, 1),
+                    outputShapes: [[8, columns], [8, 8], [256]], outputDTypes: [.float16, .float32, .uint32])
+            }([hidden, weight, wBar, softcapTable, upperEnvelope, draftsIn, lrIn, sibIn, pack4d])
+        } else {
+            prep = Self.launchCache.launch(
+                LaunchKey(
+                    kind: 20, a: r, b: columns, c: rows,
+                    d: (prepSK << 4) | (prepTGs << 8) | (allowL2RAbort ? 8 : 0) | (hasLR ? 4 : 0) | (hasDraft ? 2 : 0) | dSmall)
+            ) {
+                Self.prepH256SeedNaxKernel.prepare(
+                    template: [
+                        ("K", columns), ("N", rows), ("SK", prepSK), ("HAS_DRAFT", hasDraft),
+                        ("HAS_LIVE_ROWS", hasLR), ("ALLOW_L2R", allowL2RAbort),
+                    ],
+                    grid: (prepTGs * 256, 1, 1), threadGroup: (256, 1, 1),
+                    outputShapes: [[8, columns], [8, 8], [256]], outputDTypes: [.float16, .float32, .uint32])
+            }([hidden, weight, wBar, softcapTable, upperEnvelope, draftsIn, lrIn, sibIn])
+        }
         let xHalf = prep[0], xMeta = prep[1], meta = prep[2]
         let vPad32 = (rows + 31) & ~31, hi4Stride = (rows + 3) & ~3
         let s1SG = useSimt ? Self.naxS1SimtSG : 8
@@ -4202,12 +4485,16 @@ for (int c=int(tid);c<lr;c+=NT) {
         let numBlks = (vPad32 + s1SG * 32 - 1) / (s1SG * 32)
         let signedPack = naxPackedSigned
         let shareInput = naxSharedInput && r == 3 && hasLR && useSimt
+        let shortLoop = naxShortLoop && r == 3 && hasLR && useSimt && coalEpi
+        let staggered = naxStaggered && !shortLoop
+        let incumbent = (staggered ? 30 : 0) + (shareInput ? (signedPack ? 29 : 28) : (signedPack ? 27 : 21))
         let s1 = Self.launchCache.launch(
             LaunchKey(
-                kind: shareInput ? (signedPack ? 29 : 28) : (signedPack ? 27 : 21), a: r, b: columns, c: rows,
+                kind: shortLoop ? (signedPack ? 31 : 30) : incumbent,
+                a: r, b: columns, c: rows,
                 d: (rc1Cap << 8) | (s1SG << 3) | (coalEpi ? 4 : 0) | (useSimt ? 2 : 0) | (hasLR ? 1 : 0))
         ) {
-            Self.naxStage1(signed: signedPack, shared: shareInput).prepare(
+            Self.naxStage1(signed: signedPack, shared: shareInput, stagger: staggered, shortLoop: shortLoop).prepare(
                 template: [
                     ("K", columns), ("N", rows), ("USE_SIMT", useSimt), ("RC", rc),
                     ("HAS_LIVE_ROWS", hasLR), ("SG", s1SG), ("COAL_EPI", coalEpi), ("RC1_CAP", rc1Cap),
