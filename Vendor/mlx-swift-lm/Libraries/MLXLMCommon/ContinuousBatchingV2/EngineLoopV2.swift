@@ -3951,22 +3951,30 @@ public final class EngineLoopV2: @unchecked Sendable {
     /// had exactly this). Empty for caches that vend no inner state (mocks).
     func eagerCacheInnerState(_ caches: [CBv2AttendingLayerCache]) -> [MLXArray] {
         var result: [MLXArray] = []
-        result.reserveCapacity(caches.count * 2)
+        result.reserveCapacity(8)
+        var seen = Set<ObjectIdentifier>()
+        seen.reserveCapacity(8)
         if let bank = cacheProvider as? CBv2LayerCacheBank,
             let kvs = bank.kvCaches, kvs.count == caches.count
         {
             for kv in kvs {
                 let inner = kv.innerState()
-                if !inner.isEmpty { result.append(contentsOf: inner) }
+                for arr in inner where seen.insert(ObjectIdentifier(arr)).inserted {
+                    result.append(arr)
+                }
             }
             return result
         }
         for cache in caches {
             if let paged = cache as? PagedLayerCache {
                 let inner = paged.innerState()
-                if !inner.isEmpty { result.append(contentsOf: inner) }
+                for arr in inner where seen.insert(ObjectIdentifier(arr)).inserted {
+                    result.append(arr)
+                }
             } else if let inner = (cache as? KVCache)?.innerState(), !inner.isEmpty {
-                result.append(contentsOf: inner)
+                for arr in inner where seen.insert(ObjectIdentifier(arr)).inserted {
+                    result.append(arr)
+                }
             }
         }
         return result
