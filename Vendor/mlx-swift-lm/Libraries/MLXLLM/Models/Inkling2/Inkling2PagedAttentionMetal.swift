@@ -2300,12 +2300,14 @@ enum Inkling2PagedAttentionMetal {
             if (tid == 0) {
                 atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
                 arrival[0] = atomic_fetch_add_explicit(counter, 1u, memory_order_relaxed);
-                atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (arrival[0] != uint(maxparts - 1)) return;
+            if (tid == 0) {
+                atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+                atomic_store_explicit(counter, 0u, memory_order_relaxed);
+            }
             threadgroup_barrier(mem_flags::mem_device);
-            if (tid == 0) atomic_store_explicit(counter, 0u, memory_order_relaxed);
 
             if ((int)sg < pairs) {
                 const int pbeg = sg_lo / PTOK - pfirst, np = sg_qpos_hi / PTOK - sg_lo / PTOK + 1;
@@ -2888,8 +2890,9 @@ enum Inkling2PagedAttentionMetal {
             const int live_cap = LIVE_CAP_EXPR;
             const bool sib = (L == 3) && (info[7] != 0);
 
+            const bool isWritePart = (z == maxparts - 1);
             if (i0 >= live_cap) {
-                if (z == 0) {
+                if (isWritePart) {
                     if (HAS_WRITE) {
                         for (int t = i0; t <= i1; t++) {
                             const int pos = qstart + t;
@@ -2912,7 +2915,7 @@ enum Inkling2PagedAttentionMetal {
                 return;
             }
             if (i1 >= live_cap) {
-                if (z == 0) {
+                if (isWritePart) {
                     if (HAS_WRITE) {
                         for (int t = live_cap; t <= i1; t++) {
                             const int pos = qstart + t;
@@ -2947,7 +2950,7 @@ enum Inkling2PagedAttentionMetal {
             // Fused attentionPrep preamble (lexically scoped so all prep GPRs die before Phase 1).
             {
                 const int p_est = ink2::lowest_key(qstart, base, window) / PTOK + z;
-                const bool need_kv = (z == 0) || ((p_est + 1) * PTOK > qstart && p_est * PTOK <= qstart + i1);
+                const bool need_kv = isWritePart || ((p_est + 1) * PTOK > qstart && p_est * PTOK <= qstart + i1);
                 if (need_kv) {
                     const bool isKey = sg < 4u;
                     const int t = (int)(sg & 3u);
@@ -2957,7 +2960,7 @@ enum Inkling2PagedAttentionMetal {
                         const int c0 = kvh * D;
                         threadgroup T* kv_tg = (isKey ? tg_kn : tg_vn) + t * D;
                         device T* pg_dst = nullptr;
-                        if (HAS_WRITE && z == 0 && t >= i0) {
+                        if (HAS_WRITE && isWritePart && t >= i0) {
                             const int pos = qstart + t;
                             const int page = table[(pos / S) % tlen];
                             pg_dst = const_cast<device T*>(isKey ? pages.key_page(page) : pages.value_page(page))
@@ -2975,7 +2978,7 @@ enum Inkling2PagedAttentionMetal {
                             const int doff = isKey ? KDO : VDO;
                             const device float* cw = isKey ? kw : vw;
                             const float denom = metal::precise::sqrt(float(FULL ? 9 : 5));
-                            const bool doCap = (z == 0 && t >= i0) && (CAP || t == L - 1);
+                            const bool doCap = (isWritePart && t >= i0) && (CAP || t == L - 1);
                             const size_t cnOff = size_t(CAP ? r : b) * 3 * (2 * C) + (isKey ? 0 : C) + c0;
                             const device T* pr = prod + size_t(r) * NTOT;
                             const device T* pNow = pr + off + c0;

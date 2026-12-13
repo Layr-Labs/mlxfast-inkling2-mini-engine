@@ -4280,10 +4280,8 @@ public final class Inkling2DSparkModel: Module {
                 outFlat = parts.count == 1 ? parts[0] : concatenated(parts, axis: 0)
             } else {
                 let sk: Int, nsg: Int
-                if siluMul || q.outFeatures >= 8192 || m >= 32 {
+                if siluMul || q.outFeatures >= 4096 || m >= 32 {
                     sk = 1; nsg = (Self.dsparkGemmNSG1 && m < 32) ? 1 : 8
-                } else if q.outFeatures >= 4096 {
-                    sk = 2; nsg = 2
                 } else if k >= 4096 {
                     sk = 4; nsg = 1
                 } else {
@@ -4325,10 +4323,8 @@ public final class Inkling2DSparkModel: Module {
                 outFlat = parts.count == 1 ? parts[0] : concatenated(parts, axis: 0)
             } else {
                 let sk: Int, nsg: Int
-                if siluMul || q.outFeatures >= 8192 || m >= 32 {
+                if siluMul || q.outFeatures >= 4096 || m >= 32 {
                     sk = 1; nsg = (Self.dsparkGemmNSG1 && m < 32) ? 1 : 8
-                } else if q.outFeatures >= 4096 {
-                    sk = 2; nsg = 2
                 } else if k >= 4096 {
                     sk = 8; nsg = 1
                 } else {
@@ -5104,9 +5100,9 @@ public final class Inkling2DSparkModel: Module {
         let kvOutCols = 2 * c.numKeyValueHeads * c.headDim
         let kvAll: MLXArray
         if kvCtxAllKind == 7 {
-            let nsg = 2, sk = 2, threads = 32 * sk * nsg
+            let nsg = Self.dsparkGemmNSG1 ? 1 : 2, sk = Self.dsparkGemmNSG1 ? 1 : 2, threads = 32 * sk * nsg
             let groups = (kvOutCols + 8 * nsg - 1) / (8 * nsg), mTiles = (n + 7) / 8
-            kvAll = Self.runCached(27, n, c.hiddenSize, kvOutCols, 2, [
+            kvAll = Self.runCached(27, n, c.hiddenSize, kvOutCols, 2 | (nsg << 4) | (sk << 8), [
                 mixed, kvCtxAllWeight!, kvCtxAllScales!,
             ]) {
                 Self.symQ6GemmKernel.prepare(

@@ -1934,21 +1934,15 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                 nw0 = cn[0]; nw1 = cn[32]; nw2 = cn[64]; nsw = sBlk[i + 1];
             }
             const uint idx = uint(i) * 32u + lane;
-            const float sc[4] = {
-                INK2_S4_LUT[(sw.x >> gShift) & 15u], INK2_S4_LUT[(sw.y >> gShift) & 15u],
-                INK2_S4_LUT[(sw.z >> gShift) & 15u], INK2_S4_LUT[(sw.w >> gShift) & 15u]
-            };
-            const uint cs[4] = {
-                w0 & 0xFFFFFFu, w1 & 0xFFFFFFu, w2 & 0xFFFFFFu,
-                (w0 >> 24) | ((w1 >> 16) & 0xFF00u) | ((w2 >> 8) & 0xFF0000u)
-            };
             if constexpr (R_CONST <= 2) {
                 half4 x0[R_CONST], x1[R_CONST];
                 #pragma unroll
                 for (int r = 0; r < R_CONST; r++) ink2_u4_f16(x4[size_t(r) * CW + idx], x0[r], x1[r]);
                 #pragma unroll
                 for (int t = 0; t < 4; t++) {
-                    const uint c = cs[t];
+                    const uint swt = (t == 0) ? sw.x : ((t == 1) ? sw.y : ((t == 2) ? sw.z : sw.w));
+                    const float sct = INK2_S4_LUT[(swt >> gShift) & 15u];
+                    const uint c = (t == 0) ? w0 : ((t == 1) ? w1 : ((t == 2) ? w2 : ((w0 >> 24) | ((w1 >> 16) & 0xFF00u) | ((w2 >> 8) & 0xFF0000u))));
                     half4 h0, h1;
                     if constexpr (P2_LUT) {
                         h0 = half4(as_type<half2>(INK2_LM8_P2[c & 63u]), as_type<half2>(INK2_LM8_P2[(c >> 6) & 63u]));
@@ -1962,13 +1956,15 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                     #pragma unroll
                     for (int r = 0; r < R_CONST; r++) {
                         half4 p = fma(h0, x0[r], h1 * x1[r]);
-                        acc[t][r] = fma(sc[t], float(p.x + p.y) + float(p.z + p.w), acc[t][r]);
+                        acc[t][r] = fma(sct, float(p.x + p.y) + float(p.z + p.w), acc[t][r]);
                     }
                 }
             } else {
                 #pragma unroll
                 for (int t = 0; t < 4; t++) {
-                    const uint c = cs[t];
+                    const uint swt = (t == 0) ? sw.x : ((t == 1) ? sw.y : ((t == 2) ? sw.z : sw.w));
+                    const float sct = INK2_S4_LUT[(swt >> gShift) & 15u];
+                    const uint c = (t == 0) ? w0 : ((t == 1) ? w1 : ((t == 2) ? w2 : ((w0 >> 24) | ((w1 >> 16) & 0xFF00u) | ((w2 >> 8) & 0xFF0000u))));
                     half4 h0, h1;
                     if constexpr (P2_LUT) {
                         h0 = half4(as_type<half2>(INK2_LM8_P2[c & 63u]), as_type<half2>(INK2_LM8_P2[(c >> 6) & 63u]));
@@ -1983,7 +1979,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                     for (int r = 0; r < R_CONST; r++) {
                         half4 x0, x1; ink2_u4_f16(x4[size_t(r) * CW + idx], x0, x1);
                         half4 p = fma(h0, x0, h1 * x1);
-                        acc[t][r] = fma(sc[t], float(p.x + p.y) + float(p.z + p.w), acc[t][r]);
+                        acc[t][r] = fma(sct, float(p.x + p.y) + float(p.z + p.w), acc[t][r]);
                     }
                 }
             }
@@ -4195,6 +4191,14 @@ for (int c=int(tid);c<lr;c+=NT) {
                 outputShapes: [[8, columns], [8, 8], [256]], outputDTypes: [.float16, .float32, .uint32])
         }([hidden, weight, wBar, softcapTable, upperEnvelope, draftsIn, lrIn, sibIn])
         let xHalf = prep[0], xMeta = prep[1], meta = prep[2]
+        let pack4dIn: MLXArray
+        if Self.lm16SlcTouch, !Inkling2PrefillStep.active, r <= 4,
+            let touch = Inkling2BytesProjection.slcTouch(pack4d, byteCount: 3 * 1024 * 1024, orderDep: hidden)
+        {
+            pack4dIn = depends(input: pack4d, dependencies: [touch])
+        } else {
+            pack4dIn = pack4d
+        }
         let vPad32 = (rows + 31) & ~31, hi4Stride = (rows + 3) & ~3
         let s1SG = useSimt ? Self.naxS1SimtSG : 8
         let coalEpi = useSimt && Self.naxS1CoalEpi
@@ -4214,7 +4218,7 @@ for (int c=int(tid);c<lr;c+=NT) {
                 ],
                 grid: (numBlks * s1SG * 32, 1, 1), threadGroup: (s1SG * 32, 1, 1),
                 outputShapes: [[r, hi4Stride], [8, 512]], outputDTypes: [.uint16, .uint32])
-        }([pack4d, rowSc, rn4, xHalf, xMeta, lowerEnvelope, lrIn, meta])
+        }([pack4dIn, rowSc, rn4, xHalf, xMeta, lowerEnvelope, lrIn, meta])
         let hi4 = s1[0], rowCand1 = s1[1]
         let ftcTGs = 64
         let ftc = Self.launchCache.launch(
@@ -5111,7 +5115,7 @@ for (int c=int(tid);c<lr;c+=NT) {
         let v = inputRows.dim(0), outCols = q3.list.dim(0)
         let blks = (outCols + 3) / 4, p2 = Self.dsparkQ3P2Lut
         let bm = Self.dsparkQ3BM, groups = (blks + bm - 1) / bm, threads = 32 * bm
-        let lowReg = Self.dsparkQ3LowReg && (v == 3 || v == 4)
+        let lowReg = Self.dsparkQ3LowReg && (v >= 2 && v <= 4)
         return Self.launchCache.launch(
             LaunchKey(kind: 10, a: v, b: outCols, c: columns, d: (bm << 2) | (p2 ? 2 : 0) | (lowReg ? 1 : 0))
         ) {
