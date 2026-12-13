@@ -26,11 +26,28 @@ enum Inkling2ExpertWeightTiles {
         return v
     }()
     static var upEnabled: Bool { tileUpEnabled || bitrevMode == 1 }
+    static let phaseEnabled = enabled("PHASE", default: true)
+        && tileUpEnabled && downEnabled && bitrevMode == 1
+
+    // Each producer writes one BF16 scalar. Eight adjacent scalars then form
+    // one uint4 for one lane and one phase of the ordered dot product.
+    static let phaseIndexHeader = """
+
+        template <int K>
+        inline uint ink2_phase_index(uint e) {
+            const uint base = e & ~255u;
+            const uint width = min(8u, (uint(K) - base) >> 5);
+            const uint s = (e >> 5) & 7u, q = (e >> 3) & 3u, j = (e >> 1) & 3u;
+            return base + 8u * (j * width + s) + 2u * q + (e & 1u);
+        }
+
+        """
 
     struct WeightEntry {
         let packed: MLXArray
         let isTiled: Bool
         let isBitrev: Bool
+        let isPhase: Bool
     }
 
     private static func enabled(_ projection: String, default fallback: Bool) -> Bool {
@@ -42,9 +59,7 @@ enum Inkling2ExpertWeightTiles {
     private struct Entry {
         weak var owner: MLXArray?
         let source: MLXArray  // Retains the descriptor while its identity is a cache key.
-        let packed: MLXArray
-        let isTiled: Bool
-        let isBitrev: Bool
+        let tile: WeightEntry
     }
 
     private static let lock = NSLock()
@@ -58,15 +73,11 @@ enum Inkling2ExpertWeightTiles {
         return id
     }
 
-    static func lookup(_ weight: MLXArray) -> MLXArray? {
-        guard let id = identity(weight) else { return nil }
-        return lock.withLock { entries[id]?.packed }
-    }
-
-    static func lookupEntry(_ weight: MLXArray) -> WeightEntry? {
+    static func lookupEntry(_ weight: MLXArray, phase: Bool = false) -> WeightEntry? {
         guard let id = identity(weight) else { return nil }
         return lock.withLock {
-            entries[id].map { WeightEntry(packed: $0.packed, isTiled: $0.isTiled, isBitrev: $0.isBitrev) }
+            guard let tile = entries[id]?.tile, tile.isPhase == phase else { return nil }
+            return tile
         }
     }
 
@@ -75,6 +86,8 @@ enum Inkling2ExpertWeightTiles {
         guard weight.ndim == 3 else { return nil }
         let tileRows = weight.dim(2) == 2304 / 8 ? 8 : 4
         let tiled = requestedTiling && weight.dim(1).isMultiple(of: tileRows)
+        let phase = phaseEnabled && tiled && bitrev && weight.dim(0) == 128
+            && weight.dim(1) == 2304 && (weight.dim(2) == 288 || weight.dim(2) == 144)
         guard tiled || bitrev,
             Device.defaultDevice().deviceType == .gpu, weight.dtype == .uint32,
             weight.dim(0) > 0, weight.dim(1) > 0,
@@ -88,13 +101,14 @@ enum Inkling2ExpertWeightTiles {
             entries = entries.filter { key, entry in
                 entry.owner != nil && (entry.owner !== weight || key == id)
             }
-            if let hit = entries[id], hit.isTiled == tiled, hit.isBitrev == bitrev {
+            if let hit = entries[id]?.tile, hit.isTiled == tiled, hit.isBitrev == bitrev,
+                hit.isPhase == phase {
                 return hit.packed
             }
 
             let template: [(String, any KernelTemplateArg)] = [
                 ("SB", source.dim(2) / 4), ("COUNT", source.size / 4),
-                ("TILED", tiled), ("BITREV", bitrev), ("TILE_ROWS", tileRows),
+                ("TILED", tiled), ("BITREV", bitrev), ("TILE_ROWS", tileRows), ("PHASE", phase),
             ]
             let grid = (source.size / 4, 1, 1)
             let packed = packKernel(
@@ -105,7 +119,8 @@ enum Inkling2ExpertWeightTiles {
                 outputShapes: [[1]], outputDTypes: [.uint32], initValue: 0)[0]
             guard errors.item(UInt32.self) == 0 else { return nil }
             entries[id] = Entry(
-                owner: weight, source: source, packed: packed, isTiled: tiled, isBitrev: bitrev)
+                owner: weight, source: source,
+                tile: WeightEntry(packed: packed, isTiled: tiled, isBitrev: bitrev, isPhase: phase))
             return packed
         }
     }
@@ -135,6 +150,21 @@ enum Inkling2ExpertWeightTiles {
             } else {
                 v = ((const device uint4*)raw)[i];
             }
+            if constexpr (PHASE) {
+                // Each byte of v[q] is one pair. The low nibbles of phase j
+                // supply (q0,q1), the high nibbles (q2,q3), in half2 order.
+                uint4 phases;
+                #pragma unroll
+                for (uint j = 0; j < 4; ++j) {
+                    const uint4 b = (v >> (8u * j)) & 255u;
+                    const uint a = b.x | (b.y << 8u);
+                    const uint c = b.z | (b.w << 8u);
+                    const uint lo = (a & 0x0f0fu) | ((a & 0xf0f0u) << 12u);
+                    const uint hi = (c & 0x0f0fu) | ((c & 0xf0f0u) << 12u);
+                    phases[j] = lo | (hi << 4u);
+                }
+                v = phases;
+            }
             if constexpr (BITREV) {
                 const uint4 e_lo = ((v & 0x07070707u) << 1u) | ((v & 0x08080808u) << 4u);
                 const uint4 hi = v >> 4u;
@@ -162,6 +192,20 @@ enum Inkling2ExpertWeightTiles {
                 const uint4 lo = ((u >> 1u) & 0x07070707u) | ((u >> 4u) & 0x08080808u);
                 const uint4 hi = ((v >> 1u) & 0x07070707u) | ((v >> 4u) & 0x08080808u);
                 got = lo | (hi << 4u);
+            }
+            if constexpr (PHASE) {
+                // Verify every original nibble independently of the packer's masks.
+                uint4 original = uint4(0);
+                #pragma unroll
+                for (uint q = 0; q < 4; ++q) {
+                    #pragma unroll
+                    for (uint j = 0; j < 4; ++j) {
+                        const uint r = (q & 1u) * 8u + (q >> 1u) * 4u;
+                        const uint pair = ((got[j] >> r) & 15u) | (((got[j] >> (r + 16u)) & 15u) << 4u);
+                        original[q] |= pair << (8u * j);
+                    }
+                }
+                got = original;
             }
             if (any(((const device uint4*)raw)[i] != got)) {
                 atomic_fetch_or_explicit((device atomic_uint*)errors, 1u, memory_order_relaxed);
