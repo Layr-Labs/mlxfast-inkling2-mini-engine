@@ -351,6 +351,17 @@ extension EngineLoopV2 {
         let isSiblingRound =
             verify.hasSiblingFlag && verify.rows.count == 1 && k == 2
             && host.count > draftCount + targetWidth && host[draftCount + targetWidth] != 0
+        let packetEnd = draftCount + targetWidth + (verify.hasSiblingFlag ? 1 : 0)
+        if host.count > packetEnd, verify.rows.count == 1, k == 2 || k == 3,
+            !isSiblingRound, !verify.hasAcceptMask, verify.shortlistIDs == nil,
+            policyTopTwoHost == nil, !step.discard.contains(verify.rows[0].id),
+            let rec = scheduler.record(for: verify.rows[0].id), rec.request.stopStrings.isEmpty
+        {
+            CBv2MTPVerificationRowLimit.reportObservation(
+                host, depth: k, offset: packetEnd,
+                remaining: rec.request.maxTokens - rec.generatedTokenCount,
+                stopTokens: rec.request.stopTokens)
+        }
 
         // Fast path for an active single-stream continuing MTP verify round:
         // scan `host` in-place (zero temporary draft/target arrays), commit

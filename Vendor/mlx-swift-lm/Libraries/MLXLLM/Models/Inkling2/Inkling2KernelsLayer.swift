@@ -4603,11 +4603,13 @@ extension Inkling2Kernels {
             let moeTouchW = (prediction != nil && prep.gateUp.format == .nvfp4 && Inkling2ExpertWeightTiles.upEnabled)
                 ? (Inkling2ExpertWeightTiles.lookup(prep.gateUp.weight) ?? prep.gateUp.weight)
                 : prep.gateUp.weight
+            let reduced = prediction != nil ? Inkling2LoopVeto.current?.reducedLimit : nil
             func touch(_ dep: MLXArray, _ startKB: Int, _ spanKB: Int) -> MLXArray? {
                 guard let prediction else { return nil }
                 return Inkling2BytesProjection.slcTouchExpertsRanked(
                     moeTouchW, experts: prep.gateUp.experts, predIds: prediction.ids,
-                    predLiveRows: prediction.liveRows, orderDep: dep, startKB: startKB, spanKB: spanKB)
+                    predLiveRows: prediction.liveRows, orderDep: dep, startKB: startKB, spanKB: spanKB,
+                    currentRows: reduced)
             }
             let waves = (b == 1 && ((rows == 3 && canPackPlan) || rows == 4) && mlpGate != nil && msg != nil
                 && prep.gateUp.format == .nvfp4 && moeTouchW.nbytes == 128 * 2304 * 1152)
@@ -4784,6 +4786,7 @@ extension Inkling2Kernels {
             }
         }
         Inkling2Diagnostics.routerIndices?(indices); Inkling2Diagnostics.routerSelection?(selection)
+        if Inkling2LoopVeto.observing { Inkling2LoopVeto.current?.captureRoutes(indices) }
         Inkling2Diagnostics.section?("router", [indices, routeWeights])
         let postMLPPrev = convSlot?.postMLP ?? state.convState(slot: slot, .postMLP) ?? MLXArray.zeros([b, convKernel - 1, h], dtype: dtype)
         let writeRT = engine == nil || Inkling2Diagnostics.section != nil

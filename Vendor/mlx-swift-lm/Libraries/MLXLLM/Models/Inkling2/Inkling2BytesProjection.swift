@@ -1615,7 +1615,7 @@ if (thread_index_in_simdgroup == 0u) {
     /// tiebreak), selects top `N_EXP` via `simd_max`, and streams all 256 threads at cache-line stride.
     fileprivate static let slcTouchExpertsRankedKernel = MLXFast.metalKernel(
         name: "inkling2_bytes_slc_touch_experts_ranked",
-        inputNames: ["weights", "predIds", "predLiveRows", "orderDep"],
+        inputNames: ["weights", "predIds", "predLiveRows", "orderDep", "currentRows"],
         outputNames: ["out"],
         source: """
 (void)orderDep;
@@ -1627,7 +1627,7 @@ const uint s2 = stride * 2u, s3 = stride * 3u, s4 = stride * 4u;
 threadgroup uint tg_eid[32];
 threadgroup uint tg_uniq[33];
 if (tid < 32u) {
-    const uint activeLen = min(uint(PRED_LEN >> 3), uint(max(1, predLiveRows[0]))) * 8u;
+    const uint activeLen = min(uint(PRED_LEN >> 3), uint(max(1, min(predLiveRows[0], currentRows[0])))) * 8u;
     const uint my_eid = (tid < activeLen) ? min(uint(predIds[tid]), uint(NUM_EXPERTS - 1)) : 0xFFFFu;
     tg_eid[tid] = my_eid;
     simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -2720,7 +2720,7 @@ public enum Inkling2BytesProjection {
     /// support-ranked top-`slcMoeExp` experts) concurrently with the MLP router/mix stage (0-ULP).
     static func slcTouchExpertsRanked(
         _ weights: MLXArray, experts: Int, predIds: MLXArray, predLiveRows: MLXArray,
-        orderDep: MLXArray, startKB: Int = 0, spanKB: Int = 1024
+        orderDep: MLXArray, startKB: Int = 0, spanKB: Int = 1024, currentRows: MLXArray? = nil
     ) -> MLXArray? {
         let reqExp = slcMoeExp
         let predLen = predIds.size
@@ -2752,7 +2752,7 @@ public enum Inkling2BytesProjection {
                 grid: (tgs * 256, 1, 1), threadGroup: (256, 1, 1),
                 outputShapes: [[tgs * 8]], outputDTypes: [.uint32])
         }
-        return launch([weights, predIds, predLiveRows, orderDep])[0]
+        return launch([weights, predIds, predLiveRows, orderDep, currentRows ?? predLiveRows])[0]
     }
 
     /// Pre-encodes all BF16 attention input/output projections (and router/gate banks) of `model`

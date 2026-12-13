@@ -66,4 +66,5 @@ struct Inkling2DSparkRowSelection {
     let probability: MLXArray
     let rowCount: MLXArray
     let siblingState: MLXArray?
+    var alternatives: MLXArray? = nil
 }

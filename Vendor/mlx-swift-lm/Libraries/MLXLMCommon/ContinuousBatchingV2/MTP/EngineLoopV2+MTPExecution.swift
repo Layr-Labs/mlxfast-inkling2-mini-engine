@@ -1377,7 +1377,8 @@ extension EngineLoopV2 {
             ? [seedColumn]
             : ([seedColumn] + (blockDraftColumns ?? draftSteps.map { $0.reshaped([batch, 1]) }))
 
-        let rowLimit: MLXArray?
+        let initialLimit: MLXArray?
+        var window: CBv2MTPVerificationRowLimit.Window?
         if batch == 1, (k == 2 || k == 3 || k == 4), mtp.config.acceptance == .exact,
             logitDiagnostic == nil, verifyRows[0].rec.request.sampling.topLogprobs == 0,
             let state = rowMetadata[0].assistantState,
@@ -1385,9 +1386,16 @@ extension EngineLoopV2 {
         {
             let drafterLimit = provider.verificationRowLimit(for: state)
             // The drafter's confidence says nothing about a lookup proposal.
-            rowLimit = lookupHit ? Self.mtpLookupRowLimit : drafterLimit
+            initialLimit = lookupHit ? Self.mtpLookupRowLimit : drafterLimit
+            if !lookupHit, drafterLimit != nil, blockDraftIDs != nil, (k == 2 || k == 3),
+                verifyRows[0].rec.request.tokenConstraint == nil, rowMetadata[0].freeSpan == nil,
+                verifyRows[0].rec.request.sampling.temperature < LogitsPipelineV2.greedyEpsilon
+            {
+                let ids = provider.verificationAlternatives(for: state)
+                if ids.count == k { window = .init(candidates: ids) }
+            }
         } else {
-            rowLimit = nil
+            initialLimit = nil
         }
         let siblingFlag: MLXArray?
         if batch == 1, k == 2, !lookupHit, mtp.config.acceptance == .exact,
@@ -1402,7 +1410,7 @@ extension EngineLoopV2 {
             siblingFlag = nil
         }
         let target = try CBv2MTPSiblingVerifyFlag.$current.withValue(siblingFlag.map { .init($0) }) {
-            try CBv2MTPVerificationRowLimit.$current.withValue(rowLimit.map { .init($0) }) {
+            try CBv2MTPVerificationRowLimit.$current.withValue(initialLimit.map { .init($0, window: window) }) {
                 try mtpBuildTargetVerification(
                     columns: targetColumns, draftBlock: blockDraftIDs, rows: verifyRows, driver: mtp)
             }
@@ -1413,6 +1421,7 @@ extension EngineLoopV2 {
             CBv2StepProfiler.record(
                 "v2.mtp.verify.build", seconds: CFAbsoluteTimeGetCurrent() - verifyStart)
         }
+        let rowLimit = window?.effectiveLimit ?? initialLimit
         let acceptancePacket: MLXArray
         let hasSiblingFlag = siblingFlag != nil && target.shortlist == nil && target.accept == nil
         if target.shortlist == nil, target.accept == nil, let flags = target.nonFinite,
@@ -1463,11 +1472,17 @@ extension EngineLoopV2 {
             }
             acceptancePacket = concatenated(packetParts, axis: 0)
         }
+        let finalPacket: MLXArray
+        if let observation = window?.observation {
+            finalPacket = concatenated([acceptancePacket, observation], axis: 0)
+        } else {
+            finalPacket = acceptancePacket
+        }
         assistantOwnersTransferred = true
         var result = CBv2MTPRoundInFlight.Verify(
             k: k,
             rows: rowMetadata,
-            acceptancePacket: acceptancePacket,
+            acceptancePacket: finalPacket,
             draftIDs: draftIDs,
             lastHidden: target.hidden,
             shortlistIDs: target.shortlist?.ids,

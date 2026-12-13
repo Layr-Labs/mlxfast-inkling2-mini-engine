@@ -285,7 +285,7 @@ public final class Inkling2TextModel: Module {
         let preLoopHidden = hidden
         let preLoopBlocks = blocks
         for layer in c.loop.coreStart ..< c.loop.coreEnd { run(layer, pass: 0, messages: nil) }
-        for pass in 1 ..< max(c.loop.passes, 1) {
+        func repeatCore(_ pass: Int) {
             // The first loop block is the pre-loop partial state; skip it.
             let previousBlocks = Array(blocks[(preLoopBlocks.count + 1)...])
             let previousHidden = hidden
@@ -334,6 +334,28 @@ public final class Inkling2TextModel: Module {
                 }
             }
         }
+        if rowExact, stepCtx != nil, engine?.capturesPositions == true, visitOutput == nil,
+            c.loop.coreStart == 6, c.loop.coreEnd == 18, c.loop.passes == 3,
+            c.hiddenLayers == 24, c.layersPerBlock == 6, inputs.dtype == .bfloat16,
+            let probe = Inkling2LoopVeto.current
+        {
+            // Read the just-completed state before repeatCore restores the pre-loop
+            // input. Leave the graph for all earlier visits bound to its own limit.
+            let at18 = probe.assess(finalNorm(blocks: blocks, hidden: hidden, dtype: inputs.dtype))
+            let at30 = CBv2MTPVerificationRowLimit.$current.withValue(CBv2MTPVerificationRowLimit.Value(at18)) {
+                repeatCore(1)
+                return probe.assess(finalNorm(blocks: blocks, hidden: hidden, dtype: inputs.dtype))
+            }
+            let output = CBv2MTPVerificationRowLimit.$current.withValue(CBv2MTPVerificationRowLimit.Value(at30)) {
+                repeatCore(2)
+                for layer in c.loop.coreEnd ..< c.hiddenLayers { run(layer, pass: 0, messages: nil) }
+                return finalNorm(blocks: blocks, hidden: hidden, dtype: inputs.dtype)
+            }
+            if capture.contains(totalVisits) { captured[totalVisits] = output }
+            probe.finishObservation()
+            return (output, captured)
+        }
+        for pass in 1 ..< max(c.loop.passes, 1) { repeatCore(pass) }
         for layer in c.loop.coreEnd ..< c.hiddenLayers { run(layer, pass: 0, messages: nil) }
 
         let output: MLXArray

@@ -5403,10 +5403,11 @@ extension Inkling2Model: CBv2CertifiedTokenModel {
         else { return nil }
         let draftSeedMode = Inkling2CertifiedHead.draftSeedNaxMode
         let verifyDrafts: MLXArray? = draftSeedMode > 0 ? CBv2MTPVerificationDraftTokens.current?.array : nil
+        let limit = CBv2MTPVerificationRowLimit.current
         let selection = head.select(
             hidden.reshaped(request.rows, hidden.dim(2)),
             greedy: request.greedy, temperature: request.temperature, noise: request.noise,
-            liveRows: Inkling2CertifiedHead.currentLiveRows?.array ?? CBv2MTPVerificationRowLimit.current?.array,
+            liveRows: Inkling2CertifiedHead.currentLiveRows?.array ?? limit?.window?.effectiveLimit ?? limit?.array,
             draftTokens: verifyDrafts,
             allowL2RAbort: draftSeedMode >= 2 && verifyDrafts != nil)
         request.fulfill(

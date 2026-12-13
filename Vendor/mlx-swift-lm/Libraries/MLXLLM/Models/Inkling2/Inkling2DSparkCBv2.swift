@@ -128,10 +128,194 @@ extension Inkling2Model: CBv2RecurrentCaptureMTPForwardable {
         _ tokens: MLXArray, caches: [KVCache],
         recurrentState: [CBv2RecurrentStateEvaluation], positionIds: MLXArray?
     ) -> (logits: MLXArray, lastHidden: MLXArray) {
-        let (logits, captured) = cbv2ForwardCapturing(
-            tokens, caches: caches, recurrentState: recurrentState, positionIds: positionIds,
-            captureVisits: dsparkVisitSet, capturesPositions: true)
-        return (logits, dsparkFeatures(captured))
+        func forward() -> (logits: MLXArray, lastHidden: MLXArray) {
+            let (logits, captured) = cbv2ForwardCapturing(
+                tokens, caches: caches, recurrentState: recurrentState, positionIds: positionIds,
+                captureVisits: dsparkVisitSet, capturesPositions: true)
+            return (logits, dsparkFeatures(captured))
+        }
+        guard let binding = CBv2MTPVerificationRowLimit.current, let window = binding.window,
+            let drafts = CBv2MTPVerificationDraftTokens.current?.array,
+            let request = CBv2CertifiedTokenRequest.current, !request.isFulfilled,
+            request.rows == drafts.size + 1, request.rows <= Self.certifiedRowLimit,
+            request.greedy.allSatisfy({ $0 }), Inkling2CertifiedHead.currentLiveRows == nil,
+            tokens.shape == [1, request.rows], drafts.dtype == .int32,
+            window.candidates.count == drafts.size, (2 ... 3).contains(drafts.size),
+            window.candidates.allSatisfy({ $0.dtype == .uint32 && $0.shape == [16] }),
+            Inkling2LoopVeto.enabled, Inkling2RowSkip.enabled, Inkling2Kernels.fusedLayerActive,
+            Inkling2Diagnostics.section == nil, Inkling2Diagnostics.routerIndices == nil,
+            Inkling2Diagnostics.routerSelection == nil, type(of: lmHead) == Linear.self,
+            lmHead.bias == nil, lmHead.weight.dtype == .bfloat16,
+            lmHead.weight.shape == [request.vocabularySize, 2304]
+        else { return forward() }
+        let probe = Inkling2LoopVeto(
+            window: window, original: binding.array, drafts: drafts, weight: lmHead.weight)
+        return Inkling2LoopVeto.$current.withValue(probe) { forward() }
+    }
+}
+
+/// One synchronous capture-verify graph. The two intermediate readouts may shorten
+/// speculation. Only the final certified head supplies token values to the engine.
+final class Inkling2LoopVeto: @unchecked Sendable {
+    @TaskLocal static var current: Inkling2LoopVeto?
+    private static let mode =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_LOOP_VETO"] ?? "1"
+    static let observing = mode == "observe"
+    static let enabled = (observing || mode == "1") && Inkling2RowSkip.enabled
+        && Inkling2DSparkModel.topKRefine == 16
+    private let window: CBv2MTPVerificationRowLimit.Window
+    private let original, drafts, weight, sibling: MLXArray
+    private var first: [MLXArray]?
+    private var second: [MLXArray]?
+    private var routes: [MLXArray] = []
+    var reducedLimit: MLXArray? { window.effectiveLimit }
+
+    init(window: CBv2MTPVerificationRowLimit.Window, original: MLXArray,
+         drafts: MLXArray, weight: MLXArray) {
+        self.window = window
+        self.original = original
+        self.drafts = drafts
+        self.weight = weight
+        self.sibling = Inkling2SiblingVerify.current ?? Inkling2SiblingVerify.zero
+    }
+
+    // One SIMD group per candidate, one threadgroup for the complete chain.
+    // The two passes have separate immutable outputs. Invalid lists cannot veto.
+    private static let kernel = MLXFast.metalKernel(
+        name: "inkling2_loop_veto",
+        inputNames: ["hidden", "bank", "drafts", "c0", "c1", "c2", "original",
+                     "previous", "priorGap", "sibling"],
+        outputNames: ["nextLimit", "gap"],
+        source: """
+        const uint tid = thread_index_in_threadgroup;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+        const int old = previous[0];
+        const int rows = OBSERVE ? original[0] : old;
+        if (sibling[0] != 0 || rows < 2 || rows > K + 1) {
+            if (tid == 0u) nextLimit[0] = old;
+            if (tid < uint(K)) gap[tid] = -INFINITY;
+            return;
+        }
+        threadgroup float scores[K][16];
+        threadgroup float margins[K];
+        for (int j = 0; j < K; ++j) {
+            const uint id = j == 0 ? c0[sg] : (j == 1 ? c1[sg] : c2[sg]);
+            float acc = 0.0f;
+            if (j + 1 < rows && id < uint(bank_shape[0])) {
+                const device bfloat4* w = (const device bfloat4*)(bank + size_t(id) * 2304u);
+                const device bfloat4* h = (const device bfloat4*)(hidden + j * 2304);
+                for (uint col = lane; col < 576u; col += 32u)
+                    acc += dot(float4(w[col]), float4(h[col]));
+                acc = simd_sum(acc);
+            } else {
+                acc = -INFINITY;
+            }
+            if (lane == 0u) scores[j][sg] = acc;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg < uint(K)) {
+            const uint i = lane & 15u;
+            const uint id = sg == 0u ? c0[i] : (sg == 1u ? c1[i] : c2[i]);
+            const float s = scores[sg][i];
+            const bool match = id == uint(drafts[sg]);
+            const float own = simd_max(match ? s : -INFINITY);
+            const float alt = simd_max(match ? -INFINITY : s);
+            const bool valid = simd_all((as_type<uint>(s) & 0x7f800000u) != 0x7f800000u);
+            const bool complete = valid && simd_any(match) && simd_any(!match);
+            if (lane == 0u) {
+                const float delta = complete ? alt - own : -INFINITY;
+                margins[sg] = delta;
+                gap[sg] = delta;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            int keep = old;
+            bool valid = true;
+            for (int j = 0; j + 1 < old && j < K; ++j) {
+                const float d = margins[j];
+                valid = valid && (as_type<uint>(d) & 0x7f800000u) != 0x7f800000u;
+                bool veto = d >= EARLY;
+                if constexpr (LATE) {
+                    const float p = priorGap[j];
+                    valid = valid && (as_type<uint>(p) & 0x7f800000u) != 0x7f800000u;
+                    veto = p >= SUPPORT && d >= LATE_MIN;
+                }
+                if (veto) keep = min(keep, j + 1);
+            }
+            nextLimit[0] = valid ? keep : old;
+        }
+        """)
+
+    // Raw logit margins. Calibration uses the same two tests in observation mode.
+    private static func threshold(_ key: String, _ fallback: Int) -> Int {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_VETO_" + key],
+            let n = Int(raw), (1 ... 64).contains(n)
+        else { return fallback }
+        return n
+    }
+    private static let launches: [MLXFast.MLXFastKernel.Launch] = (0 ..< 4).map { index in
+        let depth = index / 2 + 2
+        let template: [(String, any KernelTemplateArg)] = [
+            ("K", depth), ("LATE", index % 2 != 0), ("OBSERVE", observing),
+            ("EARLY", threshold("EARLY", 6)), ("LATE_MIN", threshold("LATE", 3)),
+            ("SUPPORT", threshold("SUPPORT", 1)),
+        ]
+        return kernel.prepare(
+            template: template,
+            grid: (512, 1, 1), threadGroup: (512, 1, 1),
+            outputShapes: [[1], [depth]], outputDTypes: [.int32, .float32])
+    }
+
+    static func prewarm(target: Inkling2Model) {
+        let weight = target.lmHead.weight
+        guard enabled, Inkling2Kernels.fusedLayerActive, weight.dtype == .bfloat16, weight.ndim == 2,
+            weight.dim(1) == 2304, weight.dim(0) >= 16 else { return }
+        let ids = MLXArray((0 ..< 16).map { UInt32($0) })
+        let zero = Inkling2SiblingVerify.zero
+        for k in 2 ... 3 {
+            let partial = MLXArray.zeros([1, k + 1, 2304], dtype: .bfloat16)
+            let h = Inkling2RowExact.$active.withValue(true) {
+                target.model.finalNorm(
+                    blocks: [partial, partial, partial], hidden: partial, dtype: .bfloat16)
+            }
+            let d = MLXArray(Array(repeating: Int32(0), count: k))
+            let limit = k == 2 ? Inkling2RowSkip.three : Inkling2RowSkip.four
+            let args = [h, weight, d, ids, ids, ids, limit]
+            let a = launches[2 * (k - 2)](args + [limit, Inkling2RowSkip.one, zero])
+            let b = launches[2 * (k - 2) + 1](args + [a[0], a[1], zero])
+            eval(b)
+        }
+    }
+
+    func assess(_ hidden: MLXArray) -> MLXArray {
+        let ids = window.candidates
+        let index = (ids.count - 2) * 2 + (first == nil ? 0 : 1)
+        let out = Self.launches[index]([
+            hidden, weight, drafts, ids[0], ids[1], ids.count == 3 ? ids[2] : ids[1],
+            original, first?[0] ?? original, first?[1] ?? Inkling2RowSkip.one, sibling,
+        ])
+        if first == nil { first = out } else { second = out }
+        if Self.observing { return original }
+        window.effectiveLimit = out[0]
+        return out[0]
+    }
+
+    func captureRoutes(_ indices: MLXArray) {
+        if first != nil { routes.append(indices) }
+    }
+
+    func finishObservation() {
+        guard Self.observing, let first, let second, routes.count == 30,
+            routes.allSatisfy({ $0.size == (drafts.size + 1) * 8 && $0.dtype == .uint32 })
+        else { return }
+        // Use the normal acceptance fence. Neither the active path nor the
+        // observer calls item(), eval() or asArray() in a verification round.
+        let header = [original, first[0], second[0],
+                      first[1].view(dtype: .int32), second[1].view(dtype: .int32)]
+        let ids = routes.map { $0.reshaped(-1).view(dtype: .int32) }
+        window.observation = concatenated(header + ids, axis: 0)
     }
 }
 

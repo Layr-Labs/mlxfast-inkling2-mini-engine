@@ -3435,9 +3435,13 @@ public final class Inkling2DSparkModel: Module {
     /// `1024` threads = `32` SGs; `ulong`-packed order-preserving bitonic top-K; supports `APPEND_PREV ∈ 0...3`,
     /// `GATE_STEP` dead-step early-return, and optional `STEP ∈ 0...3` cumulative + marginal + tail-calibrated row-skip gate).
     private static func makeExactTopKSource(rowSkip: Bool) -> String {
+        let retainCandidates = rowSkip && Inkling2LoopVeto.enabled
+        let invalidate = retainCandidates ? "if (tid < 16u) alternatives[tid] = 0xffffffffu;" : ""
+        let save = retainCandidates ? "if (tid < 16u) alternatives[tid] = tid < uint(K_LIM) ? candTok[tid] : 0xffffffffu;" : ""
         let gatePrefix = rowSkip ? """
         if constexpr (GATE_STEP > 0) {
             if (previousRowCount[b] <= GATE_STEP || previousProbability[b] < rowSkipParams[GATE_STEP + 1]) {
+                \(invalidate)
                 if (tid == 0u) {
                     const float prevP = previousProbability[b];
                     const float p1Gate = rowSkipParams_shape[0] > 12 ? rowSkipParams[12] : 0.0f;
@@ -3751,6 +3755,7 @@ public final class Inkling2DSparkModel: Module {
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        \(save)
         if constexpr (K_LIM <= 16) {
             if constexpr (SMALL_M) {
                 float score = -INFINITY;
@@ -3875,7 +3880,8 @@ public final class Inkling2DSparkModel: Module {
         var inputs: [String] = ["partVal", "partIdx", "unembedding", "hiddenRow"]
         inputs.append(contentsOf: ["foldWeight", "latent", "foldBias", "tokenMap", "prev0", "prev1", "prev2"])
         inputs.append(contentsOf: ["previousProbability", "previousRowCount", "rowSkipParams", "sibIn"])
-        let outputs: [String] = ["token", "probability", "rowCount", "sibOut"]
+        let outputs = ["token", "probability", "rowCount", "sibOut"]
+            + (Inkling2LoopVeto.enabled ? ["alternatives"] : [])
         return MLXFast.metalKernel(
             name: "inkling2_dspark_exact_topk_row_limit", inputNames: inputs,
             outputNames: outputs, source: makeExactTopKSource(rowSkip: true), header: metalHeader)
@@ -5579,14 +5585,19 @@ public final class Inkling2DSparkModel: Module {
                 ("APPEND_PREV", nPrev), ("STEP", step), ("GATE_STEP", activeGate),
             ]
             let tokShape = nPrev > 0 ? [1, nPrev + 1] : [1]
-            let shapes: [[Int]] = [tokShape, [1], [1], [2]]
-            let dtypes: [DType] = [.int32, .float32, .int32, .int32]
+            var shapes: [[Int]] = [tokShape, [1], [1], [2]]
+            var dtypes: [DType] = [.int32, .float32, .int32, .int32]
+            if Inkling2LoopVeto.enabled {
+                shapes.append([16])
+                dtypes.append(.uint32)
+            }
             return Self.rowSkipTopKKernel.prepare(
                 template: template, grid: (topKThreads, 1, 1), threadGroup: (topKThreads, 1, 1),
                 outputShapes: shapes, outputDTypes: dtypes)
         }
         let ids = (appendPrev.count > 3) ? stacked(appendPrev + [out[0]], axis: 1) : out[0]
-        return .init(ids: ids, probability: out[1], rowCount: out[2], siblingState: out[3])
+        return .init(ids: ids, probability: out[1], rowCount: out[2], siblingState: out[3],
+                     alternatives: Inkling2LoopVeto.enabled && topK == 16 ? out[4] : nil)
     }
 
     func draftWithRowSkip(
