@@ -152,6 +152,9 @@ enum Inkling2PrefillOpt {
     static let preDnTune: Bool = envInt("DARKBLOOM_INKLING2_PF_DN_TUNE", default: 1) != 0
     /// `DARKBLOOM_INKLING2_PF_DN_TUNE_LOG=1` logs `prepareDownGrid` timing ratios to stderr.
     static let preDnTuneLog: Bool = envInt("DARKBLOOM_INKLING2_PF_DN_TUNE_LOG", default: 0) != 0
+    // Applied to the wide trial in prepareStrips and to the corresponding selected banks.
+    static let stripLPT = envInt("DARKBLOOM_INKLING2_PF_STRIP_LPT", default: 1) != 0
+    static let stripPair = envInt("DARKBLOOM_INKLING2_PF_STRIP_PAIR", default: 1) != 0
 }
 
 enum Inkling2MoEPrefill {
@@ -855,6 +858,8 @@ out[i] = i < 65536u ? inkling_prefill_act::gate(z, caps[0]) : inkling_prefill_ac
 threadgroup atomic_int counts[E];
 threadgroup int ntiles;
 constexpr int EPL = (E + 31) / 32;
+// Planner-only mode 80 uses the four expert buckets but keeps the BM=80 descriptor format.
+constexpr bool WIDE_LPT = BM == 80 && ADAPT == 80;
 const int tid = int(thread_index_in_threadgroup);
 const int nt = int(threads_per_threadgroup.x);
 const int P = int(idx_shape[0]);
@@ -880,7 +885,7 @@ if (simdgroup_index_in_threadgroup == 0) {
             }
         } else if constexpr (ADAPT >= 2) {
             if (c > 0) {
-                const int tc = (c + 31) / 32;
+                const int tc = WIDE_LPT ? (c + BM - 1) / BM : (c + 31) / 32;
                 if (c > 64) h_cnt += tc;
                 else if (c > 32) b_cnt += tc;
                 else if (c > 16) m_cnt += tc;
@@ -935,10 +940,15 @@ if (simdgroup_index_in_threadgroup == 0) {
                 const int c = tot[j];
                 if (c > 0) {
                     int dst = (c > 64) ? oh : (c > 32 ? ob : (c > 16 ? om : os));
-                    for (int q = 0; q * 64 < c; q++) {
-                        const int rem = min(64, c - q * 64);
-                        const int fst = at + q * 64;
-                        if constexpr (ADAPT == 3) {
+                    constexpr int STEP = WIDE_LPT ? BM : 64;
+                    for (int q = 0; q * STEP < c; q++) {
+                        const int rem = min(STEP, c - q * STEP);
+                        const int fst = at + q * STEP;
+                        if constexpr (WIDE_LPT) {
+                            // Keep each expert contiguous so DOWN still folds an 80 + 1..16 tail.
+                            *reinterpret_cast<device int4*>(tiles + dst * 4) = int4(x, fst, rem, 0);
+                            dst += 1;
+                        } else if constexpr (ADAPT == 3) {
                             if (rem > 48) {
                                 *reinterpret_cast<device int4*>(tiles + dst * 4) = int4(x, fst, rem, 1);
                                 *reinterpret_cast<device int4*>(tiles + (dst + 1) * 4) = int4(x, fst, rem, 2);
@@ -996,7 +1006,7 @@ for (int i = tid; i < P; i += nt) {
     order[slot] = i;
     inv[i] = slot;
 }
-const int maxt = (ADAPT > 0) ? (P / 32 + min(E, P)) : (P / BM + min(E, P));
+const int maxt = (ADAPT > 0 && !WIDE_LPT) ? (P / 32 + min(E, P)) : (P / BM + min(E, P));
 for (int row = ntiles + tid; row < maxt; row += nt) {
     *reinterpret_cast<device int4*>(tiles + row * 4) = int4(-1, 0, 0, 0);
 }
@@ -3162,7 +3172,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         let maximum = p / (wide ? 80 : 32) + min(128, p)
         let plan = runPlan(flatIndices: s.indices, rows: s.rows, pairs: p, experts: 128,
             topK: 8, bm: wide ? 80 : 64, adaptMode: wide ? 0 : 3,
-            maximumTiles: maximum, routerHist: nil)
+            maximumTiles: maximum, routerHist: nil, wideStrips: wide)
         let a = runRegNaxOne(input, tiles: plan[0], order: plan[1],
             bank: layer.up, pack: layer.gu, topK: 8, pairs: p, maxTiles: maximum,
             up: true, table: true, gatherBK: 16, useACT: true, wideScales: wide ? layer.upScales : nil, caps: layer.factors)
@@ -3483,7 +3493,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
     private static func runPlan(
         flatIndices: MLXArray, rows: Int, pairs: Int, experts: Int, topK: Int,
         bm: Int, adaptMode: Int, maximumTiles: Int,
-        routerHist: (blkCnt: MLXArray, locRank: MLXArray)?
+        routerHist: (blkCnt: MLXArray, locRank: MLXArray)?, wideStrips: Bool = false
     ) -> [MLXArray] {
         let parMode = Inkling2PrefillOpt.moePlanPar
         let baseTile = Tile(rows: bm, columns: 64, depth: 64, rowGroups: 4, columnGroups: 2, padding: 16)
@@ -3519,12 +3529,14 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                     outputDTypes: [.int32, .int32, .int32])
             }([flatIndices])
         }
+        // Keep the host capacity and both parallel planner modes unchanged.
+        let lpt = wideStrips && bm == 80 && adaptMode == 0 && Inkling2PrefillOpt.stripLPT
         return launches.launch(
             Key(kind: adaptMode == 0 ? 0 : (adaptMode == 1 ? 26 : (26 + adaptMode)),
-                format: 0, n: 0, k: 0, experts: experts, topK: topK, rows: rows, tile: baseTile)
+                format: lpt ? 80 : 0, n: 0, k: 0, experts: experts, topK: topK, rows: rows, tile: baseTile)
         ) {
             planKernel.prepare(
-                template: [("E", experts), ("BM", bm), ("ADAPT", adaptMode)],
+                template: [("E", experts), ("BM", bm), ("ADAPT", lpt ? 80 : adaptMode)],
                 grid: (1024, 1, 1), threadGroup: (1024, 1, 1),
                 outputShapes: [[maximumTiles * 4], [pairs], [pairs]],
                 outputDTypes: [.int32, .int32, .int32])
@@ -3613,7 +3625,8 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
             : maxTiles
         if let wideScales {
             let groups = bank.outputs / 128
-            let flags = (up ? 1 : 0) | (gridXY ? 4 : 0)
+            let paired = Inkling2PrefillOpt.stripPair
+            let flags = (up ? 1 : 0) | (paired ? 2 : 0) | (gridXY ? 4 : 0)
                 | (banded ? 8 : 0) | (colBand << 4)
             let key = Key(kind: (1 << 37) | flags, format: maxTiles, n: bank.outputs, k: bank.inputs,
                 experts: bank.experts, topK: topK, rows: pairs,
@@ -3622,7 +3635,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                 wideStripKernel.prepare(
                     template: [
                         ("N", bank.outputs), ("K", bank.inputs), ("TOPK", topK),
-                        ("UP", up), ("GRIDXY", gridXY),
+                        ("UP", up), ("GRIDXY", gridXY), ("STRIP_PAIR", paired),
                         ("BAND_16", banded), ("COL_BAND", colBand),
                     ],
                     grid: (128 * (gridXY ? groups : maxTiles), gridXY ? maxTiles : groups, 1),
@@ -3710,7 +3723,8 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         let maximumTiles = adaptMode > 0 ? (pairs / 32 + min(experts, pairs)) : (pairs / bm + min(experts, pairs))
         let plan = runPlan(
             flatIndices: flatIndices, rows: rows, pairs: pairs, experts: experts, topK: topK,
-            bm: bm, adaptMode: adaptMode, maximumTiles: maximumTiles, routerHist: routerHist)
+            bm: bm, adaptMode: adaptMode, maximumTiles: maximumTiles, routerHist: routerHist,
+            wideStrips: wide)
         Inkling2Diagnostics.section?("moe-sort", plan)
 
         let upCaps = useTable ? constants.activationFactors(gateCap, upCap) : constants.caps(gateCap, upCap)
@@ -4490,7 +4504,8 @@ const device int4* jobs = reinterpret_cast<const device int4*>(tiles);
         const uint p9 = UP && R > 4 ? rnax::a_group_off<4u, UP>(a, order, start+64u, end, uint(K), uint(TOPK)) : 0u;
         auto issue = [&](uint k, uint2 ww) __attribute__((always_inline)) {
             const uint sc = sc0[k * 8u];
-            rnax::dec_w_bitf8_narrow<true, true>(rnax::hw_e4m3x4_h128(as_type<uchar4>(sc)), ww.x, ww.y, 0u, w);
+            rnax::dec_w_bitf8_narrow<true, true, STRIP_PAIR>(
+                rnax::hw_e4m3x4_h128(as_type<uchar4>(sc)), ww.x, ww.y, 0u, w);
             if constexpr (R >= 1) {
                 if constexpr (UP) rnax::load_act_bk16<16>(a, x + k*16u, p0, p1, 0u, 0u);
                 else read_pair(k*16u + 0u*K);

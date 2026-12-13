@@ -24,6 +24,8 @@ enum Inkling2PrefillGEMM {
     static let all64Enabled: Bool = envFlag("DARKBLOOM_INKLING2_PF_GEMM_ALL64", default: true)
     /// `DARKBLOOM_INKLING2_PF_DENSE_TILE=0|1`: `pp_32x64_1x2` for the O-proj (`N 2304, K 3072`); same kernel, same K order.
     static let denseTileEnabled: Bool = envFlag("DARKBLOOM_INKLING2_PF_DENSE_TILE", default: true)
+    /// Resolve regular 512-row BF16 attention shapes independently. Set to 0 for the pinned tiles.
+    private static let qShapeEnabled = envFlag("DARKBLOOM_INKLING2_PF_Q_SHAPE")
     /// `DARKBLOOM_INKLING2_PF_MLP_GATE1=0|1`: use 4-SG interleaved thin-NAX `ppGate1DownKernel`
     /// for single-gate MLP controller down (`[M, 4608] @ [4608, 64]`, boot-checked 0-ULP, default `1`).
     static let gate1DownEnabled: Bool = envFlag("DARKBLOOM_INKLING2_PF_MLP_GATE1", default: true)
@@ -74,6 +76,8 @@ enum Inkling2PrefillGEMM {
         name: "pp_32x128_1x4", bm: 32, bn: 128, bk: 32, wm: 1, wn: 4, swizMax: 3)
     private static let pp32x64 = FastConfig(
         name: "pp_32x64_1x2", bm: 32, bn: 64, bk: 32, wm: 1, wn: 2, swizMax: 3)
+    private static let pp64x32 = FastConfig(
+        name: "pp_64x32_2x1", bm: 64, bn: 32, bk: 32, wm: 2, wn: 1, swizMax: 3)
 
     /// Proven zero-spill barrier-free ping-pong NAX configs (`pp_32x128_1x4` 4-SG default).
     static let fastCandidates: [FastConfig] = [pp32x128, pp64x64, pp64x128]
@@ -134,23 +138,78 @@ enum Inkling2PrefillGEMM {
         return launch([xFlat, w])[0]
     }
 
-    /// Deterministic pinned selection with one-shot 0-ULP parity guard + pipeline warm per shape.
+    /// Pin a parity-checked tile per shape. Runtime tuning is confined to the qShape key.
     private final class FastResolver: @unchecked Sendable {
-        struct ShapeKey: Hashable { let n: Int; let k: Int; let dtype: DType }
+        struct ShapeKey: Hashable { let n: Int; let k: Int; let dtype: DType; let qShape: Bool }
         private let lock = NSLock()
         private var cache: [ShapeKey: FastConfig?] = [:]
 
         func resolve(m: Int, weight w: MLXArray, dtype: DType) -> FastConfig? {
-            let key = ShapeKey(n: w.dim(0), k: w.dim(1), dtype: dtype)
+            let n = w.dim(0), k = w.dim(1)
+            let qShape = m == 512 && k == 2304 && (n == 6592 || n == 8640 || n == 1088)
+                && dtype == .bfloat16 && Inkling2PrefillGEMM.qShapeEnabled
+                && Inkling2PrefillGEMM.all64Enabled && !Inkling2PrefillGEMM.envFastConfig.forced
+                && !Inkling2RowExact.active && !Inkling2RowExact.invariantPrefill
+            let key = ShapeKey(n: n, k: k, dtype: dtype, qShape: qShape)
             if let hit = lock.withLock({ cache[key] }) { return hit }
-            let chosen = verifyAndWarm(m: m, weight: w, dtype: dtype)
+            let chosen = verifyAndWarm(m: m, weight: w, dtype: dtype, qShape: qShape)
             return lock.withLock {
                 if let existing = cache[key] { return existing }
                 cache[key] = chosen; return chosen
             }
         }
 
-        private func verifyAndWarm(m: Int, weight w: MLXArray, dtype: DType) -> FastConfig? {
+        // Each candidate regroups the same 32x32 SIMD tiles. No padding or split-K change.
+        // Use synthetic rows only. Never time a supplied activation or retain a tensor here.
+        private func chooseQShape(
+            _ x: MLXArray, weight w: MLXArray, baseline: FastConfig, reference: MLXArray
+        ) -> FastConfig {
+            let n = w.dim(0)
+            let x2 = cos(MLXArray(0 ..< x.size).asType(.float32) * Float(0.0013) + Float(0.2))
+                .asType(.bfloat16).reshaped(512, 2304)
+            func run(_ input: MLXArray, _ cfg: FastConfig) -> MLXArray {
+                Inkling2PrefillGEMM.runFast(input, weight: w, config: cfg)
+            }
+            let ref2 = run(x2, baseline)
+            let finite = all(isFinite(reference)), finite2 = all(isFinite(ref2))
+            eval(finite, finite2)
+            guard finite.item(Bool.self), finite2.item(Bool.self) else { return baseline }
+            func elapsed(_ cfg: FastConfig) -> Double {
+                let a = run(x, cfg), b = run(x2, cfg)
+                let start = DispatchTime.now().uptimeNanoseconds
+                eval(a, b)
+                return Double(DispatchTime.now().uptimeNanoseconds - start)
+            }
+            var winner = baseline
+            var best = n == 1088 ? 0.970 : 0.985
+            for cfg in [Inkling2PrefillGEMM.pp32x64, Inkling2PrefillGEMM.pp64x32] {
+                let a = run(x, cfg), b = run(x2, cfg)
+                let same = (a.view(dtype: .uint16) .== reference.view(dtype: .uint16)).all()
+                let same2 = (b.view(dtype: .uint16) .== ref2.view(dtype: .uint16)).all()
+                eval(same, same2)
+                guard same.item(Bool.self), same2.item(Bool.self) else { continue }
+                // Prime both bundled launches, then alternate which shape goes first.
+                _ = elapsed(baseline)
+                _ = elapsed(cfg)
+                var ab = [Double](), ba = [Double]()
+                for i in 0 ..< 6 {
+                    let forward = i.isMultiple(of: 2)
+                    let first = elapsed(forward ? baseline : cfg)
+                    let second = elapsed(forward ? cfg : baseline)
+                    guard first > 0, second > 0 else { return baseline }
+                    if forward { ab.append(second / first) } else { ba.append(first / second) }
+                }
+                // Require a repeatable advantage in both orders, even for the short products.
+                let ratio = max(ab.sorted()[1], ba.sorted()[1])
+                if Inkling2PrefillGEMM.logEnabled {
+                    fputs("[prefill-gemm] q-shape N=\(n) \(cfg.name) worst-order median=\(ratio)\n", stderr)
+                }
+                if ratio < best { winner = cfg; best = ratio }
+            }
+            return winner
+        }
+
+        private func verifyAndWarm(m: Int, weight w: MLXArray, dtype: DType, qShape: Bool) -> FastConfig? {
             let n = w.dim(0), k = w.dim(1), max512 = max(512, n)
             let benchM = (k < 3 * max512) ? 512 : m
             let candidate: FastConfig? = Inkling2PrefillGEMM.envFastConfig.forced
@@ -177,11 +236,13 @@ enum Inkling2PrefillGEMM {
                 eval(out, ref)
                 ok = (out.view(dtype: .uint16) .== ref.view(dtype: .uint16)).all().item(Bool.self)
             }
+            let chosen = ok && qShape && cfg == Inkling2PrefillGEMM.pp64x64
+                ? chooseQShape(xSynth, weight: w, baseline: cfg, reference: out) : cfg
             if Inkling2PrefillGEMM.logEnabled {
-                fputs("[prefill-gemm] \(benchM)x\(n)x\(k) pinned=\(ok ? cfg.name : "mlx") parity=\(ok ? "ok" : "fallback")\n", stderr)
+                fputs("[prefill-gemm] \(benchM)x\(n)x\(k) pinned=\(ok ? chosen.name : "mlx") parity=\(ok ? "ok" : "fallback")\n", stderr)
             }
             Memory.clearCache()
-            return ok ? cfg : nil
+            return ok ? chosen : nil
         }
     }
 
