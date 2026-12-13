@@ -4429,17 +4429,38 @@ extension Inkling2Kernels {
         let normed: MLXArray
         var tailInputs: (partial: [MLXArray], norms: [MLXArray])?
         if let gateModules = prep.attnGateModules, let msg {
+            // W21: the gate tail's forget/gain weights stream into SLC beside the mix; the mix binds
+            // only `flat` (depends aliases it), so it runs concurrently with the touch.
+            let w21Window = rows >= 2 && rows <= 4 && Inkling2Diagnostics.section == nil
+            let fgTouch: MLXArray? = (w21Window && Inkling2BytesProjection.w21GateFGTouch)
+                ? prep.attnGateFG.flatMap { fg in
+                    fg.dtype == .float32 ? nil : Inkling2BytesProjection.slcTouchMulti(fg.arrays, orderDep: flat)
+                }
+                : nil
+            let mixPartial = fgTouch.map { depends(input: flat, dependencies: [$0]) } ?? flat
             let fusedDown = rowMixDown(
-                partial: flat, convolved: nil, blocks: blocks, queries: prep.attnQueryFP32, norms: prep.mixNorms,
+                partial: mixPartial, convolved: nil, blocks: blocks, queries: prep.attnQueryFP32, norms: prep.mixNorms,
                 gates: gateModules, messages: msg, msg0: 0, eps: eps, dtype: dtype, rows: rows, hidden: h,
                 preValidatedDown: prep.attnGateDown, epsParams: prep.epsParams, launchCache: lc)
             let prepOut = fusedDown ?? rowMix(
-                partial: flat, convolved: nil, blocks: blocks, queries: prep.attnQueryFP32, norms: prep.mixNorms,
+                partial: mixPartial, convolved: nil, blocks: blocks, queries: prep.attnQueryFP32, norms: prep.mixNorms,
                 gates: true, messages: msg, msg0: 0, eps: eps, dtype: dtype, rows: rows, hidden: h,
                 epsParams: prep.epsParams, launchCache: lc)
+            // W21: a second QKV pre-tile wave (past the existing one) beside the gate tail, which
+            // binds `down` (the touch's order input) and the aliased `hg`.
+            var gateHG = fusedDown?[0] ?? prepOut[1]
+            let qkvEarlyBytes = Inkling2BytesProjection.w21QkvEarlyMB * 1024 * 1024
+            if w21Window, qkvSlcBytes > 0, qkvEarlyBytes > 0, let fd = fusedDown,
+                let spec = expectedPlanes > 1 ? prep.projDistinct : prep.projShared,
+                let tile = Inkling2BytesProjection.cachedPreTile(spec.segments.map(\.weight)),
+                let early = Inkling2BytesProjection.slcTouchRange(
+                    tile, startByte: qkvSlcBytes, byteCount: qkvEarlyBytes, orderDep: fd[1])
+            {
+                gateHG = depends(input: fd[0], dependencies: [early])
+            }
             if rows > 1, let flatNormed = messageGatesFlatAndScale(
                 gateModules, pre: fusedDown == nil ? prepOut[0] : nil, down: fusedDown?[1],
-                hg: fusedDown?[0] ?? prepOut[1], messages: msg, msg0: 0, norms: prep.tailNorms, eps: eps,
+                hg: gateHG, messages: msg, msg0: 0, norms: prep.tailNorms, eps: eps,
                 dtype: dtype, rows: rows, hidden: h, precomputedFG: prep.attnGateFG,
                 epsParams: prep.epsParams, launchCache: lc, onProjectionPairs: keepPairs,
                 pairsOnly: usePairsOnly,
@@ -4449,7 +4470,7 @@ extension Inkling2Kernels {
             } else {
                 guard let partial = messageGatesPartial(
                     gateModules, pre: fusedDown == nil ? prepOut[0] : nil, down: fusedDown?[1],
-                    hg: fusedDown?[0] ?? prepOut[1], messages: msg, msg0: 0, norms: prep.tailNorms,
+                    hg: gateHG, messages: msg, msg0: 0, norms: prep.tailNorms,
                     dtype: dtype, rows: rows, hidden: h, precomputedFG: prep.attnGateFG, launchCache: lc)
                 else { return nil }
                 if rows == 1 { tailInputs = (partial, prep.tailNorms); normed = partial[0] }
@@ -4640,9 +4661,16 @@ extension Inkling2Kernels {
             postAttnState = fusedPost.convState
             let prediction = moeSlcActive
                 ? prep.predictedExpertIds(slot: slot, preferPrevPass: msg != nil) : nil
-            let moeTouchW = (prediction != nil && prep.gateUp.format == .nvfp4 && Inkling2ExpertWeightTiles.upEnabled)
-                ? (Inkling2ExpertWeightTiles.lookup(prep.gateUp.weight) ?? prep.gateUp.weight)
-                : prep.gateUp.weight
+            let moeTouchW: MLXArray
+            if prediction != nil && prep.gateUp.format == .mxfp8 && (expertMoeR2Opt & 4) != 0
+                && expertMxPair6MaxB == 0
+            {
+                moeTouchW = Inkling2MXPlane.decode(prep.gateUp.weight) ?? prep.gateUp.weight
+            } else if prediction != nil && prep.gateUp.format == .nvfp4 && Inkling2ExpertWeightTiles.upEnabled {
+                moeTouchW = Inkling2ExpertWeightTiles.lookup(prep.gateUp.weight) ?? prep.gateUp.weight
+            } else {
+                moeTouchW = prep.gateUp.weight
+            }
             func touch(_ dep: MLXArray, _ startKB: Int, _ spanKB: Int) -> MLXArray? {
                 guard let prediction else { return nil }
                 return Inkling2BytesProjection.slcTouchExpertsRanked(
@@ -4668,7 +4696,11 @@ extension Inkling2Kernels {
                     epsParams: prep.mlpEpsParams, launchCache: lc)
                 let hg = postDown?[0] ?? post[1]
                 let middle = waves == 3 ? touch(hg, 768, 384) : nil
-                let gateInput = middle.map { depends(input: hg, dependencies: [$0]) } ?? hg
+                // W21: with no expert wave in the gate-tail interval, the router weight streams there.
+                let routerTouch: MLXArray? = (middle == nil && rows >= 2 && rows <= 4
+                    && Inkling2Diagnostics.section == nil && Inkling2BytesProjection.w21RouterTouch)
+                    ? Inkling2BytesProjection.slcTouchMulti([prep.routerHalfWeight], orderDep: hg) : nil
+                let gateInput = (middle ?? routerTouch).map { depends(input: hg, dependencies: [$0]) } ?? hg
                 // The last span retains the existing direct dependency into gate/up.
                 // Its predecessor has already crossed a mix or gate buffer barrier.
                 if let early {

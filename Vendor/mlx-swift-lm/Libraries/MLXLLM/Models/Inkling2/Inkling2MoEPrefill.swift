@@ -850,6 +850,12 @@ out[i] = i < 65536u ? inkling_prefill_act::gate(z, caps[0]) : inkling_prefill_ac
 """#,
         header: activationHeader)
 
+    /// `DARKBLOOM_INKLING2_W21_WORKLIST=0` keeps the `ADAPT == 3` tile list in tier order: otherwise
+    /// enough single-tile (<= 16 pair) experts move ahead of the heavy tiers that the tiles past the
+    /// 5/8-capacity compact grid pair with small ones (same tiles, only their order changes; 0-ULP).
+    private static let w21WorklistFlag =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_W21_WORKLIST"] == "0" ? "false" : "true"
+
     /// One threadgroup of 1024 threads groups the pairs by expert: `order`
     /// lists the pairs by ascending expert and `tiles` has one
     /// (expert, first, count, 0) row per tile of at most BM pairs in ascending
@@ -935,6 +941,16 @@ if (simdgroup_index_in_threadgroup == 0) {
         int om = tot_h + tot_b + simd_prefix_exclusive_sum(m_cnt);
         const int tot_m = simd_sum(m_cnt);
         int os = tot_h + tot_b + tot_m + simd_prefix_exclusive_sum(s_cnt);
+        // Put small experts on both ends of the work list, keeping multi-tile
+        // experts intact. The default narrower grid covers 5/8 of capacity.
+        const int heavy = tot_h + tot_b + tot_m;
+        int front = 0;
+        if constexpr (ADAPT == 3 && E == 128 && \#(w21WorklistFlag)) {
+            const int small = simd_sum(s_cnt);
+            const int cap = P / 32 + min(E, P);
+            const int spill = max(0, heavy + small - (5 * cap + 7) / 8);
+            front = min(spill, max(0, small - spill));
+        }
         for (int j = 0; j < EPL; j++) {
             const int x = lane * EPL + j;
             if (x < E) {
@@ -942,6 +958,8 @@ if (simdgroup_index_in_threadgroup == 0) {
                 const int c = tot[j];
                 if (c > 0) {
                     int dst = (c > 64) ? oh : (c > 32 ? ob : (c > 16 ? om : os));
+                    const int shift = c > 16 ? front : (os - heavy < front ? -heavy : 0);
+                    dst += shift;
                     for (int q = 0; q * 64 < c; q++) {
                         const int rem = min(64, c - q * 64);
                         const int fst = at + q * 64;
@@ -969,6 +987,7 @@ if (simdgroup_index_in_threadgroup == 0) {
                             }
                         }
                     }
+                    dst -= shift;
                     if (c > 64) oh = dst;
                     else if (c > 32) ob = dst;
                     else if (c > 16) om = dst;
@@ -1128,6 +1147,16 @@ if (sg == 0) {
         int om = tot_h + tot_b + simd_prefix_exclusive_sum(m_cnt);
         const int tot_m = simd_sum(m_cnt);
         int os = tot_h + tot_b + tot_m + simd_prefix_exclusive_sum(s_cnt);
+        // Put small experts on both ends of the work list, keeping multi-tile
+        // experts intact. The default narrower grid covers 5/8 of capacity.
+        const int heavy = tot_h + tot_b + tot_m;
+        int front = 0;
+        if constexpr (ADAPT == 3 && E == 128 && \#(w21WorklistFlag)) {
+            const int small = simd_sum(s_cnt);
+            const int cap = P / 32 + min(E, P);
+            const int spill = max(0, heavy + small - (5 * cap + 7) / 8);
+            front = min(spill, max(0, small - spill));
+        }
         for (int j = 0; j < EPL; ++j) {
             const int x = lane * EPL + j;
             if (x < E) {
@@ -1135,6 +1164,8 @@ if (sg == 0) {
                 const int c = tot[j];
                 if (c > 0) {
                     int dst = (c > 64) ? oh : (c > 32 ? ob : (c > 16 ? om : os));
+                    const int shift = c > 16 ? front : (os - heavy < front ? -heavy : 0);
+                    dst += shift;
                     for (int q = 0; q * 64 < c; ++q) {
                         const int rem = min(64, c - q * 64);
                         const int fst = at + q * 64;
@@ -1162,6 +1193,7 @@ if (sg == 0) {
                             }
                         }
                     }
+                    dst -= shift;
                     if (c > 64) oh = dst;
                     else if (c > 32) ob = dst;
                     else if (c > 16) om = dst;
@@ -1311,6 +1343,16 @@ if (sg == 0) {
             int om = tot_h + tot_b + simd_prefix_exclusive_sum(m_cnt);
             const int tot_m = simd_sum(m_cnt);
             int os = tot_h + tot_b + tot_m + simd_prefix_exclusive_sum(s_cnt);
+            // Put small experts on both ends of the work list, keeping multi-tile
+            // experts intact. The default narrower grid covers 5/8 of capacity.
+            const int heavy = tot_h + tot_b + tot_m;
+            int front = 0;
+            if constexpr (ADAPT == 3 && E == 128 && \#(w21WorklistFlag)) {
+                const int small = simd_sum(s_cnt);
+                const int cap = P / 32 + min(E, P);
+                const int spill = max(0, heavy + small - (5 * cap + 7) / 8);
+                front = min(spill, max(0, small - spill));
+            }
             for (int j = 0; j < EPL; ++j) {
                 const int x = lane * EPL + j;
                 if (x < E) {
@@ -1318,6 +1360,8 @@ if (sg == 0) {
                     const int c = tot[j];
                     if (c > 0) {
                         int dst = (c > 64) ? oh : (c > 32 ? ob : (c > 16 ? om : os));
+                        const int shift = c > 16 ? front : (os - heavy < front ? -heavy : 0);
+                        dst += shift;
                         for (int q = 0; q * 64 < c; ++q) {
                             const int rem = min(64, c - q * 64);
                             const int fst = at + q * 64;
@@ -1345,6 +1389,7 @@ if (sg == 0) {
                                 }
                             }
                         }
+                        dst -= shift;
                         if (c > 64) oh = dst;
                         else if (c > 32) ob = dst;
                         else if (c > 16) om = dst;

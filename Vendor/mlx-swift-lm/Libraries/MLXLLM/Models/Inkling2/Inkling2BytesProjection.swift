@@ -1648,6 +1648,36 @@ if (thread_index_in_simdgroup == 0u) {
 """,
         ensureRowContiguous: false)
 
+    /// W21 multi-buffer SLC pre-load touch: streams `N0 ... N5` strided `uint4` elements of up to six
+    /// static buffers in one dispatch (`slcTouchKernel`'s loads and output form; reads only, 0-ULP).
+    fileprivate static let slcTouchMultiKernel = MLXFast.metalKernel(
+        name: "inkling2_w21_slc_touch_multi",
+        inputNames: ["b0", "b1", "b2", "b3", "b4", "b5", "orderDep"],
+        outputNames: ["out"],
+        source: """
+(void)orderDep;
+constexpr uint E0 = uint(N0), E1 = E0 + uint(N1), E2 = E1 + uint(N2);
+constexpr uint E3 = E2 + uint(N3), E4 = E3 + uint(N4), E5 = E4 + uint(N5);
+const uint stride = threads_per_grid.x;
+uint acc = 0u;
+for (uint i = thread_position_in_grid.x; i < E5; i += stride) {
+    const device uint4* src = (const device uint4*)b5;
+    uint j = i - E4;
+    if (i < E0) { src = (const device uint4*)b0; j = i; }
+    else if (i < E1) { src = (const device uint4*)b1; j = i - E0; }
+    else if (i < E2) { src = (const device uint4*)b2; j = i - E1; }
+    else if (i < E3) { src = (const device uint4*)b3; j = i - E2; }
+    else if (i < E4) { src = (const device uint4*)b4; j = i - E3; }
+    const uint4 v = src[j * uint(STRIDE)];
+    acc ^= v.x ^ v.y ^ v.z ^ v.w;
+}
+acc = simd_xor(acc);
+if (thread_index_in_simdgroup == 0u) {
+    out[threadgroup_position_in_grid.x * 8u + simdgroup_index_in_threadgroup] = acc;
+}
+""",
+        ensureRowContiguous: false)
+
     /// Support-ranked multi-row MoE expert SLC pre-load touch kernel: SIMD group 0 masks dead rows
     /// via `predLiveRows`, ranks unique experts by distinct live-row support (router-rank + row-0
     /// tiebreak), selects top `N_EXP` via `simd_max`, and streams all 256 threads at cache-line stride.
@@ -2840,6 +2870,77 @@ public enum Inkling2BytesProjection {
         }
         return launch([buffer, orderDep])[0]
     }
+
+    /// W21: `slcTouch` of bytes `[startByte, startByte + byteCount)` of static `buffer` (a
+    /// zero-copy 1D view; `startByte` 16-byte aligned) concurrently with the partner kernel after
+    /// `orderDep` (0-ULP: reads only).
+    static func slcTouchRange(
+        _ buffer: MLXArray, startByte: Int, byteCount: Int, orderDep: MLXArray, strideOverride: Int = 8
+    ) -> MLXArray? {
+        let es = buffer.itemSize
+        guard byteCount > 0, startByte >= 0, es > 0, 16 % es == 0, startByte % 16 == 0 else { return nil }
+        let first = startByte / es, total = buffer.size
+        guard first < total else { return nil }
+        let last = min(total, (startByte + byteCount) / es)
+        guard last - first >= 16 / es else { return nil }
+        return slcTouch(
+            buffer.reshaped(-1)[first ..< last], byteCount: byteCount, orderDep: orderDep,
+            strideOverride: strideOverride)
+    }
+
+    /// W21: one `slcTouchMultiKernel` dispatch streaming every cache line (`STRIDE` `uint4`s apart)
+    /// of 1 ... 6 static buffers concurrently with the partner kernel after `orderDep` (0-ULP).
+    static func slcTouchMulti(
+        _ buffers: [MLXArray], orderDep: MLXArray, tgsOverride: Int? = nil, strideOverride: Int = 8
+    ) -> MLXArray? {
+        guard (1 ... 6).contains(buffers.count) else { return nil }
+        let effStride = max(1, strideOverride)
+        var counts = buffers.map { $0.nbytes / 16 / effStride }
+        guard counts.reduce(0, +) > 0 else { return nil }
+        counts += Array(repeating: 0, count: 6 - counts.count)
+        let bound = buffers + Array(repeating: buffers[0], count: 6 - buffers.count)
+        let tgs = max(1, min(tgsOverride ?? slcTouchTGs, 128))
+        let types = bound.reduce(0) { $0 * 8 + dtypeCode($1.dtype) }
+        let key = LaunchKey(
+            kind: 23, k: counts[0], rows: tgs, total: counts[1], base: counts[2], sk: counts[3],
+            sizesHash: counts[4] * 1_000_003 + counts[5], sourcesHash: types * 8 + dtypeCode(orderDep.dtype),
+            flags: effStride)
+        let launch = launches.launch(key) {
+            Inkling2BytesRows.slcTouchMultiKernel.prepare(
+                template: [
+                    ("N0", counts[0]), ("N1", counts[1]), ("N2", counts[2]),
+                    ("N3", counts[3]), ("N4", counts[4]), ("N5", counts[5]), ("STRIDE", effStride),
+                ],
+                grid: (tgs * 256, 1, 1), threadGroup: (256, 1, 1),
+                outputShapes: [[tgs * 8]], outputDTypes: [.uint32])
+        }
+        return launch(bound + [orderDep])[0]
+    }
+
+    /// W21 `DARKBLOOM_INKLING2_W21_GATE_FG_TOUCH` (default ON): on message visits, stream the three
+    /// attention gates' forget/gain up-weights (`gate_tail_flat`'s only weights) into SLC concurrently
+    /// with the attention `mixDown`, which reads only its own down weights (0-ULP: reads only).
+    static let w21GateFGTouch: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_W21_GATE_FG_TOUCH"]?.lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+
+    /// W21 `DARKBLOOM_INKLING2_W21_QKV_EARLY_MB` (default `2`, `0` disables): on message visits, a
+    /// second QKV `packedPreTile` SLC wave of bytes `[SLC_TOUCH_QKV_MB, + this)` concurrently with the
+    /// attention `gate_tail_flat` (the existing wave keeps the norm/scale interval; 0-ULP).
+    static let w21QkvEarlyMB: Int = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_W21_QKV_EARLY_MB"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return raw.flatMap(Int.init).map { max(0, min($0, 16)) } ?? 2
+    }()
+
+    /// W21 `DARKBLOOM_INKLING2_W21_ROUTER_TOUCH` (default ON): stream the router weight into SLC
+    /// concurrently with the MLP `gate_tail_flat` when that interval has no expert touch wave
+    /// (`SLC_MOE_WAVES != 3`), so the fused gate-tail/scale/router reads it from SLC (0-ULP).
+    static let w21RouterTouch: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_W21_ROUTER_TOUCH"]?.lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
 
     // Three separate Metal barrier intervals are available on the two revisits.
     // 1 retains the original walk, 2 overlaps the mix and router, 3 adds the flat gate.
