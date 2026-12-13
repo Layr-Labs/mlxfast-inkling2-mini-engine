@@ -1440,7 +1440,7 @@ if constexpr (NR == 2) {
 constexpr int NSB = K / 32;
 constexpr uint B2 = (uint(BASE) * 0x10001u) << 7;
 const uint lane = thread_index_in_simdgroup;
-const int ks = int(simdgroup_index_in_threadgroup), count = PAIRED_X ? 3 : x0_shape[0];
+const int ks = int(simdgroup_index_in_threadgroup), count = PAIRED_X ? ROWS_CAP : x0_shape[0];
 const int lr = min(count, max(1, FLAT_PAIRS ? ink2_load_live_rows(liveRows) : liveRows[0]));
 const int sizes[8] = {N0, N1, N2, N3, N4, N5, N6, N7};
 const int sources[8] = {X0, X1, X2, X3, X4, X5, X6, X7};
@@ -1472,8 +1472,8 @@ const device uint4* pairInput = (const device uint4*)(xsel + (PAIRED_X && fn != 
 constexpr uint STEP_BITS = NSB <= 10 * SK ? 3u : (NSB <= 16 * SK ? 2u : 1u);
 constexpr uint SEARCH_TAG = (1u << STEP_BITS) - 1u;
 uint em = escMask[gtile * SK + ks];
-// Preserve all MMA operations. Only the first three output columns of
-// each 8x8 fragment are consumed on the paired three-row kernel.
+// Preserve all MMA operations. Only the first ROWS_CAP output columns of
+// each 8x8 fragment are consumed on the paired three- or four-row kernel.
 constexpr int STRIDE = SEG_COMPACT == 1 ? 48 : (SEG_COMPACT == 2 ? 64 : 128);
 alignas(16) threadgroup float buf[SK * STRIDE];
 simdgroup_float8x8 a0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -1533,7 +1533,7 @@ if constexpr (SEG_COMPACT == 1) {
     simdgroup_store(a0, mine, 8); simdgroup_store(a1, mine + 64, 8);
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
-const int countE = min(PAIRED_X ? 3 : int(x0_shape[0]), max(1, liveRows[0]));
+const int countE = min(PAIRED_X ? ROWS_CAP : int(x0_shape[0]), max(1, liveRows[0]));
 int tileE = int(threadgroup_position_in_grid.x), segE = 0, colE = 0;
 for (; segE < NSEG - 1; segE++) {
     const int tiles = (sizes[segE] + 15) / 16;
@@ -1541,7 +1541,7 @@ for (; segE < NSEG - 1; segE++) {
     tileE -= tiles; colE += sizes[segE];
 }
 const int nsegE = sizes[segE], first0E = tileE * 16;
-constexpr int OUTPUTS = SEG_COMPACT == 0 ? 128 : 48;
+constexpr int OUTPUTS = SEG_COMPACT == 0 ? 128 : (16 * ROWS_CAP);
 for (int e = int(thread_index_in_threadgroup); e < OUTPUTS; e += int(threads_per_threadgroup.x)) {
     const int h = SEG_COMPACT == 0 ? (e >> 6) : ((e >> 3) & 1);
     const int nl = e & 7, c = SEG_COMPACT == 0 ? ((e & 63) >> 3) : (e >> 4);
@@ -2002,7 +2002,7 @@ const uint wrow0 = uint(first0) + fm;
 constexpr uint STEP_BITS = NSB <= 10 * SK ? 3u : (NSB <= 16 * SK ? 2u : 1u);
 constexpr uint SEARCH_TAG = (1u << STEP_BITS) - 1u;
 uint em = escMask[gtile * SK + ks];
-constexpr int O_STRIDE = O_COMPACT ? 48 : 128;
+constexpr int O_STRIDE = O_COMPACT ? (O_ROWS * 16) : 128;
 constexpr int O_ROW_STEP = O_COMPACT ? 16 : 1;
 threadgroup float buf[SK * O_STRIDE];
 // OHOIST: the epilogue's conv weights, residual and conv-state reads, issued before the K loop.
@@ -2010,9 +2010,26 @@ float4 oh_c4 = float4(0.0f);
 float oh_hv = 0.0f;
 bfloat oh_hh[3] = {bfloat(0), bfloat(0), bfloat(0)};
 if constexpr (PAREPI && OHOIST) {
-    const int tid0 = int(thread_index_in_threadgroup);
-    if (tid0 < 16 * lr) {
-        const int r = tid0 / 16, n = first0 + (tid0 - r * 16);
+    int r = 0, cl = 0;
+    bool act0 = false;
+    if constexpr (PAREPI_SHUF) {
+        if constexpr (O_ROWS <= 2) {
+            r = int(lane) >> 4;
+            cl = int(lane) & 15;
+            act0 = (ks == 0 && r < lr);
+        } else {
+            r = int(lane) >> 3;
+            cl = ks * 8 + (int(lane) & 7);
+            act0 = (ks < 2 && r < lr);
+        }
+    } else {
+        const int tid0 = int(thread_index_in_threadgroup);
+        act0 = tid0 < 16 * lr;
+        r = tid0 / 16;
+        cl = tid0 - r * 16;
+    }
+    if (act0) {
+        const int n = first0 + cl;
         const int L = LC > 0 ? LC : int(lp[0]);
         const bool sib = (L == 3) && (lp[1] != 0.0f);
         const int b = LC == 1 ? r : (r / L);
@@ -2079,13 +2096,13 @@ if (ks < NSB) {
 }
 threadgroup float* mine = buf + ks * O_STRIDE;
 if constexpr (O_COMPACT) {
-    // Keep the three token columns, with adjacent channels for the parallel
+    // Keep the O_ROWS (3 or 4) token columns, with adjacent channels for the parallel
     // convolution. Each lane owns row fm and a pair of columns fn, fn + 1.
     if (fn < 4u) {
         const uint at = fn * 16u + fm;
         mine[at] = a0.thread_elements()[0];
         mine[at + 8u] = a1.thread_elements()[0];
-        if (fn == 0u) {
+        if (O_ROWS >= 4 || fn == 0u) {
             mine[at + 16u] = a0.thread_elements()[1];
             mine[at + 24u] = a1.thread_elements()[1];
         }
@@ -2096,6 +2113,68 @@ if constexpr (O_COMPACT) {
 threadgroup_barrier(mem_flags::mem_threadgroup);
 const int tid = int(thread_index_in_threadgroup);
 if constexpr (PAREPI) {
+    if constexpr (PAREPI_SHUF) {
+        if constexpr (O_ROWS <= 2) {
+            if (ks != 0) return;
+        } else {
+            if (ks >= 2) return;
+        }
+        const int r = (O_ROWS <= 2) ? (int(lane) >> 4) : (int(lane) >> 3);
+        const int ch = (O_ROWS <= 2) ? (int(lane) & 15) : (int(lane) & 7);
+        const int cl = (O_ROWS <= 2) ? ch : (ks * 8 + ch);
+        const bool active = (r < lr);
+        bfloat h3 = bfloat(0);
+        if (active) {
+            const int h = cl >> 3, nl = cl & 7;
+            const int baseAt = O_COMPACT ? cl : h * 64 + nl * 8;
+            const int at = baseAt + r * O_ROW_STEP;
+            float v = buf[at];
+            for (int s = 1; s < SK; s++) v += buf[s * O_STRIDE + at];
+            h3 = static_cast<bfloat>(v);
+        }
+        const ushort h3_bits = as_type<ushort>(h3);
+        const ushort h3_r0 = simd_shuffle(h3_bits, ushort(ch));
+        const ushort h3_r1 = (O_ROWS >= 3) ? simd_shuffle(h3_bits, ushort(8 + ch)) : 0u;
+        const ushort h3_r2 = (O_ROWS >= 4) ? simd_shuffle(h3_bits, ushort(16 + ch)) : 0u;
+        if (!active) return;
+        const int n = first0 + cl;
+        const int L = LC > 0 ? LC : int(lp[0]);
+        const bool sib = (L == 3) && (lp[1] != 0.0f);
+        const int b = LC == 1 ? r : (r / L);
+        const int t = LC == 1 ? 0 : (r % L);
+        const float4 c4 = OHOIST ? oh_c4 : ((const device float4*)cw)[n];
+        const float norm = 1.0f / metal::precise::sqrt(5.0f);
+        const float hv = OHOIST ? oh_hv : (BOUNDARY ? 0.0f : float(hid[size_t(r) * N + n]));
+        const int64_t aps0 = ap_strides[0], aps1 = ap_strides[1], aps2 = ap_strides[2];
+        const int64_t eb = b * aps0 + int64_t(n) * aps2;
+        const int q0 = (sib && t == 2) ? 1 : t;
+        bfloat hh[3];
+        #pragma unroll
+        for (int j = 0; j < 3; j++) {
+            const int q = q0 + j;
+            if (q < 3) {
+                hh[j] = OHOIST ? oh_hh[j] : ap[eb + q * aps1];
+            } else {
+                const int srcR = (r - t) + (q - 3);
+                hh[j] = as_type<bfloat>(srcR == 0 ? h3_r0 : (srcR == 1 ? h3_r1 : h3_r2));
+            }
+        }
+        float acc = fma(float(hh[0]), c4.x, 0.0f);
+        acc = fma(float(hh[1]), c4.y, acc);
+        acc = fma(float(hh[2]), c4.z, acc);
+        const float now = float(h3);
+        acc = fma(now, c4.w, acc);
+        float y = (acc + now) * norm;
+        if constexpr (RR) { y = float(static_cast<bfloat>(y)); }
+        res[size_t(r) * N + n] = BOUNDARY ? y : hv + y;
+        if (CAP || t == L - 1) {
+            const size_t base = size_t(CAP ? r : b) * 3;
+            an[(base + 0) * N + n] = hh[1];
+            an[(base + 1) * N + n] = hh[2];
+            an[(base + 2) * N + n] = h3;
+        }
+        return;
+    }
     constexpr int NC = 16;
     if (tid < NC * lr) {
         const int r = tid / NC, cl = tid - r * NC;
@@ -2424,6 +2503,25 @@ public enum Inkling2BytesProjection {
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_OPROJ_PAR_ROWS"] != "0"
     private static let oProjCompact =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_O_COMPACT"] != "0"
+    /// `DARKBLOOM_INKLING2_OPROJ_PAREPI_SHUF` (`0` = off [default], `1` = `O_ROWS <= 2` only,
+    /// `2` = `O_ROWS 2...4`): parallel epilogue SIMD-shuffle `h3` reuse across rows.
+    /// Default `0`: at `O_ROWS = 3, 4`, splitting 16 channels across `ks = 0, 1` creates 2-way
+    /// TG SRAM bank conflicts on `buf`, cross-warp 16 B split-sector stores on `res`/`an`, and
+    /// fragmented `OHOIST` loads; `PAREPI_SHUF = false` stays conflict-free and coalesced.
+    private static let oProjParEpiShufMode: Int = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_OPROJ_PAREPI_SHUF"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+            let mode = Int(raw), (0 ... 2).contains(mode)
+        else { return 0 }
+        return mode
+    }()
+    /// `DARKBLOOM_INKLING2_R4_PROJ_PARITY=0` disables `W = 4` paired BF16 projection inputs + `SEG_COMPACT = 2` (default ON; 0-ULP).
+    static let r4ProjParityEnabled: Bool =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_R4_PROJ_PARITY"] != "0"
+    @inline(__always)
+    static func projectionPairsSupports(rows: Int) -> Bool {
+        rows == 3 || (rows == 4 && r4ProjParityEnabled)
+    }
     /// `DARKBLOOM_INKLING2_OPROJ_EPI_HOIST` (default 1): the parallel epilogue's conv weights,
     /// residual and conv-state reads are issued before the K loop. Same values: same bits. 0 = record.
     static let oProjEpilogueHoist =
@@ -2869,12 +2967,19 @@ public enum Inkling2BytesProjection {
         segments: [Inkling2Kernels.Segment], sizes: [Int], k: Int, sk: Int, rows: Int, total: Int,
         bank: Inkling2BytesRows, outType: DType, shuf: Bool, paired: Bool, flatPairs: Bool, touch: Bool
     ) -> MLXFast.MLXFastKernel.Launch {
-        let compact = paired && rows == 3 && k == 2304 && sk == 8 && outType == .bfloat16
-            ? segmentedCompact : 0
+        let compact: Int
+        if paired && k == 2304 && sk == 8 && outType == .bfloat16 {
+            if rows == 3 { compact = segmentedCompact }
+            else if rows == 4 { compact = segmentedCompact == 0 ? 0 : 2 }
+            else { compact = 0 }
+        } else {
+            compact = 0
+        }
         var template: [(String, any KernelTemplateArg)] = [
             ("T", DType.bfloat16), ("OT", outType), ("K", k), ("SK", sk),
             ("NSEG", segments.count), ("NTOT", total), ("BASE", bank.base),
-            ("SHUF", shuf), ("PAIRED_X", paired), ("FLAT_PAIRS", flatPairs), ("SEG_COMPACT", compact),
+            ("SHUF", shuf), ("PAIRED_X", paired), ("FLAT_PAIRS", flatPairs),
+            ("SEG_COMPACT", compact), ("ROWS_CAP", rows),
         ]
         for i in 0 ..< 8 {
             template.append(("N\(i)", i < sizes.count ? sizes[i] : 8))
@@ -2905,7 +3010,7 @@ public enum Inkling2BytesProjection {
         private let spec: Inkling2Kernels.PreparedSegments
         private let planes: Int
         private let lock = NSLock()
-        private var binding: Binding?
+        private var bindings: [Int: Binding] = [:]
 
         init?(spec: Inkling2Kernels.PreparedSegments?, planes: Int) {
             guard flatProjectionPairs, projectionPairsEnabled, Inkling2Kernels.narrowOperands,
@@ -2918,37 +3023,44 @@ public enum Inkling2BytesProjection {
             self.planes = planes
         }
 
-        func product(_ pairs: MLXArray, touch: (bytes: Int, orderDep: MLXArray)?) -> MLXArray? {
-            guard projectionPairsEnabled, pairs.dtype == .bfloat16, pairs.ndim == 3,
+        private func resolveBinding(rows: Int) -> Binding? {
+            guard projectionPairsEnabled, projectionPairsSupports(rows: rows) else { return nil }
+            if let existing = bindings[rows], existing.matches(spec.segments) { return existing }
+            bindings[rows] = nil
+            for i in spec.segments.indices {
+                let weight = spec.segments[i].weight
+                guard weight.dtype == spec.weightType, weight.ndim == 2,
+                    weight.dim(0) == spec.sizes[i], weight.dim(1) == spec.k
+                else { return nil }
+            }
+            guard let entry = bankEntry(spec.segments.map(\.weight), preSizes: spec.sizes),
+                let ids = weightIdentities(entry.snapshots), let bank = entry.bank,
+                bank.preTileSK == spec.sk, bank.preTileSizes == spec.sizes,
+                let tile = bank.packedPreTile, let mask = bank.preEscMask
+            else { return nil }
+            func prepare(touch: Bool) -> MLXFast.MLXFastKernel.Launch {
+                preparePreProduct(
+                    segments: spec.segments, sizes: spec.sizes, k: spec.k, sk: spec.sk,
+                    rows: rows, total: spec.total, bank: bank, outType: .bfloat16,
+                    shuf: true, paired: true, flatPairs: true, touch: touch)
+            }
+            let result = Binding(
+                ids: ids, entry: entry, tile: tile, bankInputs: [tile, bank.escapes, bank.rowOffsets, mask],
+                launch: prepare(touch: false), launchWithTouch: prepare(touch: true))
+            bindings[rows] = result
+            return result
+        }
+
+        func isReady(rows: Int) -> Bool {
+            lock.withLock { resolveBinding(rows: rows) != nil }
+        }
+
+        func product(_ pairs: MLXArray, rows: Int = 3, touch: (bytes: Int, orderDep: MLXArray)?) -> MLXArray? {
+            guard projectionPairsEnabled, projectionPairsSupports(rows: rows),
+                pairs.dtype == .bfloat16, pairs.ndim == 3,
                 pairs.dim(0) == planes, pairs.dim(1) == 4, pairs.dim(2) == spec.k
             else { return nil }
-            let bound: Binding? = lock.withLock {
-                if let binding, binding.matches(spec.segments) { return binding }
-                binding = nil
-                for i in spec.segments.indices {
-                    let weight = spec.segments[i].weight
-                    guard weight.dtype == spec.weightType, weight.ndim == 2,
-                        weight.dim(0) == spec.sizes[i], weight.dim(1) == spec.k
-                    else { return nil }
-                }
-                guard let entry = bankEntry(spec.segments.map(\.weight), preSizes: spec.sizes),
-                    let ids = weightIdentities(entry.snapshots), let bank = entry.bank,
-                    bank.preTileSK == spec.sk, bank.preTileSizes == spec.sizes,
-                    let tile = bank.packedPreTile, let mask = bank.preEscMask
-                else { return nil }
-                func prepare(touch: Bool) -> MLXFast.MLXFastKernel.Launch {
-                    preparePreProduct(
-                        segments: spec.segments, sizes: spec.sizes, k: spec.k, sk: spec.sk,
-                        rows: 3, total: spec.total, bank: bank, outType: .bfloat16,
-                        shuf: true, paired: true, flatPairs: true, touch: touch)
-                }
-                let result = Binding(
-                    ids: ids, entry: entry, tile: tile, bankInputs: [tile, bank.escapes, bank.rowOffsets, mask],
-                    launch: prepare(touch: false), launchWithTouch: prepare(touch: true))
-                binding = result
-                return result
-            }
-            guard let bound else { return nil }
+            guard let bound = lock.withLock({ resolveBinding(rows: rows) }) else { return nil }
             var args = [pairs, pairs, pairs] + bound.bankInputs + [Inkling2Kernels.liveRowsScalar()]
             if let touch, let dep = slcTouch(bound.tile, byteCount: touch.bytes, orderDep: touch.orderDep) {
                 args.append(dep)
@@ -3026,7 +3138,7 @@ public enum Inkling2BytesProjection {
             bank.preTileSK == sk, bank.preTileSizes == sizes,
             let preTile = bank.packedPreTile, let escMask = bank.preEscMask
         {
-            let paired = rows == 3 && projectionPairs?.shape == [inputs.count, 4, k]
+            let paired = projectionPairsSupports(rows: rows) && projectionPairs?.shape == [inputs.count, 4, k]
                 && projectionPairs?.dtype == .bfloat16
             let hasTouch = slcDep != nil
             let key = LaunchKey(
@@ -3212,6 +3324,11 @@ public enum Inkling2BytesProjection {
             let tiles = n / 16
             let lc = tokens == 1 ? 1 : 0
             let parRows = oProjParallelRows && 16 * rows <= 32 * sk
+            let compact = (rows == 3 || rows == 4) && tokens == rows && n == 2304 && k == 3072 && sk == 8
+                && parRows && pregated && prepacked && oProjCompact
+            let parEpiShuf = parRows && oProjCompact && (
+                (oProjParEpiShufMode == 1 && rows == 2)
+                || (oProjParEpiShufMode == 2 && (2 ... 4).contains(rows) && (rows <= 2 || sk >= 2)))
             let hasTouch = slcDep != nil
             let flags =
                 2
@@ -3225,6 +3342,8 @@ public enum Inkling2BytesProjection {
                 | (parRows ? 1 << 23 : 0)
                 | (prepacked ? 1 << 24 : 0)
                 | (oProjEpilogueHoist ? 1 << 25 : 0)
+                | (compact ? 1 << 26 : 0)
+                | (parEpiShuf ? 1 << 27 : 0)
             let key = LaunchKey(
                 kind: hasTouch ? 18 : 11, k: k, rows: rows, total: n, base: bank.base, sk: sk,
                 sizesHash: pntot, sourcesHash: offset, flags: flags)
@@ -3233,8 +3352,6 @@ public enum Inkling2BytesProjection {
                 let kernel = hasTouch
                     ? Inkling2BytesRows.oProjPostAttnConvPreTouchKernel
                     : Inkling2BytesRows.oProjPostAttnConvPreKernel
-                let compact = rows == 3 && tokens == 3 && n == 2304 && k == 3072 && sk == 8
-                    && parRows && pregated && prepacked && oProjCompact
                 return kernel.prepare(
                     template: [
                         ("N", n), ("K", k), ("SK", sk), ("BASE", bank.base),
@@ -3242,7 +3359,7 @@ public enum Inkling2BytesProjection {
                         ("LC", lc), ("RR", referenceRounding), ("PAREPI", parRows),
                         ("BOUNDARY", boundary), ("CAP", capture), ("PREGATED", pregated),
                         ("PREPACKED", prepacked), ("OHOIST", oProjEpilogueHoist),
-                        ("O_COMPACT", compact),
+                        ("O_COMPACT", compact), ("O_ROWS", rows), ("PAREPI_SHUF", parEpiShuf),
                     ],
                     grid: (tiles * 32 * sk, 1, 1), threadGroup: (32 * sk, 1, 1),
                     outputShapes: [[rows, n], [outStateRows, 3, n]],

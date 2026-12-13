@@ -29,6 +29,9 @@ enum Inkling2PrefillGEMM {
     static let gate1DownEnabled: Bool = envFlag("DARKBLOOM_INKLING2_PF_MLP_GATE1", default: true)
     /// `DARKBLOOM_INKLING2_PF_SPLIT2_REG=0|1`: zero-TG-SRAM, zero-barrier `32x64` `64t` in-register split-K (`PSZ+REM`, 0-ULP, default `1`).
     static let split2RegEnabled: Bool = envFlag("DARKBLOOM_INKLING2_PF_SPLIT2_REG", default: true)
+    /// `DARKBLOOM_INKLING2_PREFILL_GEMM_TUNE=0|1`: boot-time self-raced `M=512` dense GEMM config selection
+    /// (races `<=64 GPR` K16 refill + wide tile challengers against incumbent with 0-ULP uint16 guard, default `1`).
+    static let tuneEnabled: Bool = envFlag("DARKBLOOM_INKLING2_PREFILL_GEMM_TUNE", default: true)
     /// N-padding alignment step for `Inkling2Attention.concatPadded`: `64` when `pp_64x64_2x2` is active
     /// (`DARKBLOOM_INKLING2_PF_ALIGN64=0` keeps `128`), saving 64 wasted zero-padded rows on QKV projections.
     static let alignNPadStep: Int =
@@ -63,20 +66,32 @@ enum Inkling2PrefillGEMM {
     struct FastConfig: Hashable, Sendable {
         let name: String
         let bm: Int; let bn: Int; let bk: Int; let wm: Int; let wn: Int; let swizMax: Int
+        let refill: Bool
         var threads: Int { 32 * wm * wn }
     }
 
     private static let pp64x128 = FastConfig(
-        name: "pp_64x128_2x4", bm: 64, bn: 128, bk: 32, wm: 2, wn: 4, swizMax: 2)
+        name: "pp_64x128_2x4", bm: 64, bn: 128, bk: 32, wm: 2, wn: 4, swizMax: 2, refill: false)
     private static let pp64x64 = FastConfig(
-        name: "pp_64x64_2x2", bm: 64, bn: 64, bk: 32, wm: 2, wn: 2, swizMax: 3)
+        name: "pp_64x64_2x2", bm: 64, bn: 64, bk: 32, wm: 2, wn: 2, swizMax: 3, refill: false)
     private static let pp32x128 = FastConfig(
-        name: "pp_32x128_1x4", bm: 32, bn: 128, bk: 32, wm: 1, wn: 4, swizMax: 3)
+        name: "pp_32x128_1x4", bm: 32, bn: 128, bk: 32, wm: 1, wn: 4, swizMax: 3, refill: false)
     private static let pp32x64 = FastConfig(
-        name: "pp_32x64_1x2", bm: 32, bn: 64, bk: 32, wm: 1, wn: 2, swizMax: 3)
+        name: "pp_32x64_1x2", bm: 32, bn: 64, bk: 32, wm: 1, wn: 2, swizMax: 3, refill: false)
+    private static let pp64x64Refill = FastConfig(
+        name: "pp_64x64_refill", bm: 64, bn: 64, bk: 16, wm: 2, wn: 2, swizMax: 3, refill: true)
+    private static let pp32x64Refill = FastConfig(
+        name: "pp_32x64_refill", bm: 32, bn: 64, bk: 16, wm: 1, wn: 2, swizMax: 3, refill: true)
+    private static let pp64x128Refill = FastConfig(
+        name: "pp_64x128_refill", bm: 64, bn: 128, bk: 16, wm: 2, wn: 4, swizMax: 2, refill: true)
+    private static let pp32x128Refill = FastConfig(
+        name: "pp_32x128_refill", bm: 32, bn: 128, bk: 16, wm: 1, wn: 4, swizMax: 3, refill: true)
 
-    /// Proven zero-spill barrier-free ping-pong NAX configs (`pp_32x128_1x4` 4-SG default).
-    static let fastCandidates: [FastConfig] = [pp32x128, pp64x64, pp64x128]
+    /// Proven zero-spill barrier-free ping-pong and K16-refill NAX configs.
+    static let fastCandidates: [FastConfig] = [
+        pp32x128, pp64x64, pp64x128, pp32x64,
+        pp64x64Refill, pp32x64Refill, pp64x128Refill, pp32x128Refill,
+    ]
 
     private static let envFastConfig: (forced: Bool, config: FastConfig?) = {
         let env = ProcessInfo.processInfo.environment
@@ -122,7 +137,8 @@ enum Inkling2PrefillGEMM {
         ) {
             let span = 1 << swiz
             let gx = (tilesN * span) * config.threads, gy = (tilesM + span - 1) / span
-            return ppFastKernel.prepare(
+            let kernel = config.refill ? ppFastRefillKernel : ppFastKernel
+            return kernel.prepare(
                 template: [
                     ("T", xFlat.dtype), ("N", n), ("K", k), ("SWIZ", swiz),
                     ("WM", config.wm), ("WN", config.wn),
@@ -177,11 +193,62 @@ enum Inkling2PrefillGEMM {
                 eval(out, ref)
                 ok = (out.view(dtype: .uint16) .== ref.view(dtype: .uint16)).all().item(Bool.self)
             }
+            var chosen = cfg
+            if ok && Inkling2PrefillGEMM.tuneEnabled && !Inkling2PrefillGEMM.envFastConfig.forced && benchM == 512 {
+                let challengers: [FastConfig] = [
+                    Inkling2PrefillGEMM.pp64x64Refill,
+                    Inkling2PrefillGEMM.pp32x64Refill,
+                    Inkling2PrefillGEMM.pp64x128,
+                    Inkling2PrefillGEMM.pp32x128,
+                    Inkling2PrefillGEMM.pp64x128Refill,
+                    Inkling2PrefillGEMM.pp64x64,
+                    Inkling2PrefillGEMM.pp32x64,
+                ].filter { $0 != cfg && k % $0.bk == 0 }
+                let outU16 = out.view(dtype: .uint16)
+                eval(outU16)
+                // Warm clock before racing challengers.
+                for _ in 0 ..< 2 {
+                    eval(Inkling2PrefillGEMM.runFast(xSynth, weight: w, config: cfg))
+                }
+                func elapsed(_ c: FastConfig) -> Double {
+                    let outs = (0 ..< 3).map { _ in Inkling2PrefillGEMM.runFast(xSynth, weight: w, config: c) }
+                    let start = DispatchTime.now().uptimeNanoseconds
+                    eval(outs)
+                    return Double(DispatchTime.now().uptimeNanoseconds - start)
+                }
+                var bestRatio = 1.0
+                for cand in challengers {
+                    let trial = Inkling2PrefillGEMM.runFast(xSynth, weight: w, config: cand)
+                    eval(trial)
+                    guard (trial.view(dtype: .uint16) .== outU16).all().item(Bool.self) else { continue }
+                    var ratios = [Double]()
+                    ratios.reserveCapacity(6)
+                    var valid = true
+                    for i in 0 ..< 6 {
+                        let firstIsBase = i.isMultiple(of: 2)
+                        let a = elapsed(firstIsBase ? cfg : cand)
+                        let b = elapsed(firstIsBase ? cand : cfg)
+                        guard a > 0, b > 0 else { valid = false; break }
+                        ratios.append(firstIsBase ? b / a : a / b)
+                    }
+                    guard valid, ratios.count == 6 else { continue }
+                    let wins = ratios.filter { $0 < 1.0 }.count
+                    ratios.sort()
+                    let med = (ratios[2] + ratios[3]) * 0.5
+                    if Inkling2PrefillGEMM.logEnabled {
+                        fputs("[prefill-gemm-tune] \(benchM)x\(n)x\(k) \(cand.name) vs \(cfg.name): wins=\(wins)/6 med=\(String(format: "%.4f", med))\n", stderr)
+                    }
+                    if wins >= 5 && med <= 0.975 && med < bestRatio {
+                        bestRatio = med
+                        chosen = cand
+                    }
+                }
+            }
             if Inkling2PrefillGEMM.logEnabled {
-                fputs("[prefill-gemm] \(benchM)x\(n)x\(k) pinned=\(ok ? cfg.name : "mlx") parity=\(ok ? "ok" : "fallback")\n", stderr)
+                fputs("[prefill-gemm] \(benchM)x\(n)x\(k) pinned=\(ok ? chosen.name : "mlx") parity=\(ok ? "ok" : "fallback")\n", stderr)
             }
             Memory.clearCache()
-            return ok ? cfg : nil
+            return ok ? chosen : nil
         }
     }
 
@@ -995,6 +1062,47 @@ dg::mma<T>(c10, c11, a1, b0_0, b0_1);
 dg::load_frag(a1, ap + 16, ao2, ao3);
 dg::mma<T>(c00, c01, a0, b1_0, b1_1);
 dg::mma<T>(c10, c11, a1, b1_0, b1_1);
+dg::store_frag16x32<T, N, ALIGN_M, ALIGN_N>(y, M, r0, c0, fc, c00, c01);
+dg::store_frag16x32<T, N, ALIGN_M, ALIGN_N>(y, M, r0 + 16, c0, fc, c10, c11);
+"""#,
+        header: header, ensureRowContiguous: true)
+
+    private static let ppFastRefillKernel = MLXFast.metalKernel(
+        name: "inkling2_prefill_gemm_pp_refill",
+        inputNames: ["x", "w"], outputNames: ["y"],
+        source: #"""
+const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+const int M = int(x_shape[0]);
+const int ty = (SWIZ > 0) ? ((int(threadgroup_position_in_grid.y) << SWIZ) + (int(threadgroup_position_in_grid.x) & ((1 << SWIZ) - 1))) : int(threadgroup_position_in_grid.y);
+const int tx = (SWIZ > 0) ? (int(threadgroup_position_in_grid.x) >> SWIZ) : int(threadgroup_position_in_grid.x);
+const int r0 = ty * (WM * 32) + (int(sg) / WN) * 32, c0 = tx * (WN * 32) + (int(sg) % WN) * 32;
+if (r0 >= M || c0 >= N) return;
+const short2 fc = dg::coord(lane);
+const device T* ap = ALIGN_M ? (x + size_t(r0 + int(fc.y)) * K + int(fc.x)) : (x + size_t(r0) * K + int(fc.x));
+const int ao0 = ALIGN_M ? 0 : (min(r0 + int(fc.y), M - 1) - r0) * K;
+const int ao1 = ALIGN_M ? 8 * K : (min(r0 + int(fc.y) + 8, M - 1) - r0) * K;
+const int ao2 = ALIGN_M ? 16 * K : (min(r0 + int(fc.y) + 16, M - 1) - r0) * K;
+const int ao3 = ALIGN_M ? 24 * K : (min(r0 + int(fc.y) + 24, M - 1) - r0) * K;
+const device T* bp = ALIGN_N ? (w + size_t(c0 + int(fc.y)) * K + int(fc.x)) : (w + size_t(c0) * K + int(fc.x));
+const int bo0 = ALIGN_N ? 0 : (min(c0 + int(fc.y), N - 1) - c0) * K;
+const int bo1 = ALIGN_N ? 8 * K : (min(c0 + int(fc.y) + 8, N - 1) - c0) * K;
+const int bo2 = ALIGN_N ? 16 * K : (min(c0 + int(fc.y) + 16, N - 1) - c0) * K;
+const int bo3 = ALIGN_N ? 24 * K : (min(c0 + int(fc.y) + 24, N - 1) - c0) * K;
+vec<float, 8> c00 = 0.0f, c01 = 0.0f, c10 = 0.0f, c11 = 0.0f;
+vec<T, 8> a0, a1, b0, b1;
+dg::load_pair(a0, a1, ap, ao0, ao1, ao2, ao3);
+dg::load_pair(b0, b1, bp, bo0, bo1, bo2, bo3);
+_Pragma("clang loop unroll(disable)")
+for (int k0 = 0; k0 < K - 16; k0 += 16) {
+    ap += 16; bp += 16;
+    dg::mma<T>(c00, c01, a0, b0, b1);
+    dg::load_frag(a0, ap, ao0, ao1);
+    dg::mma<T>(c10, c11, a1, b0, b1);
+    dg::load_pair(b0, b1, bp, bo0, bo1, bo2, bo3);
+    dg::load_frag(a1, ap, ao2, ao3);
+}
+dg::mma<T>(c00, c01, a0, b0, b1);
+dg::mma<T>(c10, c11, a1, b0, b1);
 dg::store_frag16x32<T, N, ALIGN_M, ALIGN_N>(y, M, r0, c0, fc, c00, c01);
 dg::store_frag16x32<T, N, ALIGN_M, ALIGN_N>(y, M, r0 + 16, c0, fc, c10, c11);
 """#,

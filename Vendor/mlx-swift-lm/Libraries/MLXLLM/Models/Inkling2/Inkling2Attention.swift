@@ -202,6 +202,15 @@ final class Inkling2Attention: Module {
             && !isOff(env["DARKBLOOM_INKLING2_PREFILL_FUSED_OG"])
     }()
 
+    /// `DARKBLOOM_INKLING2_WARM_SLIDING_KV=0` reverts prefill warmup to skip sliding-layer
+    /// separate `query`/`key`/`value` weights (default ON: warms all prefill GEMM shapes at boot
+    /// so controlled sliding visits never trigger `verifyAndWarm` + `Memory.clearCache()` during timed prefill).
+    static let warmSlidingKVEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_WARM_SLIDING_KV"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+
     init(_ c: Inkling2TextConfiguration, layer: Int) {
         isFull = !c.isSliding(layer: layer)
         heads = c.attentionHeads
@@ -368,11 +377,19 @@ final class Inkling2Attention: Module {
             if let shared = buffers.sharedPadded ?? buffers.shared {
                 Inkling2PrefillGEMM.warmFast(weight: shared)
             }
-            if buffers.sharedPadded == nil, let query = buffers.queryPadded ?? buffers.query {
-                Inkling2PrefillGEMM.warmFast(weight: query)
-            }
-            if let key = buffers.keyPadded ?? buffers.key {
-                Inkling2PrefillGEMM.warmFast(weight: key)
+            if Self.warmSlidingKVEnabled {
+                if let query = buffers.queryPadded ?? buffers.query {
+                    Inkling2PrefillGEMM.warmFast(weight: query)
+                }
+                Inkling2PrefillGEMM.warmFast(weight: buffers.keyPadded ?? buffers.key ?? keyProjection.weight)
+                Inkling2PrefillGEMM.warmFast(weight: buffers.valuePadded ?? buffers.value ?? valueProjection.weight)
+            } else {
+                if buffers.sharedPadded == nil, let query = buffers.queryPadded ?? buffers.query {
+                    Inkling2PrefillGEMM.warmFast(weight: query)
+                }
+                if let key = buffers.keyPadded ?? buffers.key {
+                    Inkling2PrefillGEMM.warmFast(weight: key)
+                }
             }
             Inkling2PrefillGEMM.warmFast(weight: outputProjection.weight)
         }

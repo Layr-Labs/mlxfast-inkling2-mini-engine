@@ -1053,6 +1053,40 @@ struct CBv2MTPFastAdaptiveRequestState: Equatable {
     var burstRun = 0
     var burstPlan = 2
 
+    static func burstDepth(run: Int, threshold: Int) -> Int {
+        threshold > 0 && run >= threshold ? 3 : 2
+    }
+
+    /// Optimistic depth for the post-verify speculated draft launched while a `k`-draft
+    /// round is still in flight. Never mutates state.
+    func nextBurstDepth(inFlightDrafted k: Int, threshold: Int, fastPromote: Bool) -> Int {
+        if fastPromote {
+            return k >= 2 ? Self.burstDepth(run: burstRun + 1, threshold: threshold) : 2
+        }
+        return Self.burstDepth(run: burstRun, threshold: threshold)
+    }
+
+    /// Advance the burst streak and next round's planned depth after a verify round finalizes.
+    /// When `partialRecover` is enabled, a 2-of-3 miss while already at/above `threshold`
+    /// holds `burstPlan = 2` for the next round but retains `burstRun = threshold - 1` so one
+    /// clean depth-2 round immediately re-promotes to depth 3.
+    mutating func observeBurst(
+        draftedDepth: Int, acceptedDepth: Int, endedByTruncation: Bool,
+        threshold: Int, fastPromote: Bool, partialRecover: Bool = true
+    ) {
+        let full = !endedByTruncation && draftedDepth >= 2 && acceptedDepth == draftedDepth
+        let partial = partialRecover && !endedByTruncation
+            && draftedDepth == 3 && acceptedDepth == 2
+            && threshold > 0 && burstRun >= threshold
+        if fastPromote {
+            burstRun = full ? burstRun + 1 : (partial ? threshold - 1 : 0)
+            burstPlan = full ? Self.burstDepth(run: burstRun, threshold: threshold) : 2
+        } else {
+            burstPlan = full ? Self.burstDepth(run: burstRun, threshold: threshold) : 2
+            burstRun = full ? burstRun + 1 : (partial ? threshold - 1 : 0)
+        }
+    }
+
     static let maximumDepth = CBv2MTPFastAdaptiveConfig.maximumDepth
     /// Exponential decay per observed round (half-life ~3.1 rounds).
     static let decay = 0.80
