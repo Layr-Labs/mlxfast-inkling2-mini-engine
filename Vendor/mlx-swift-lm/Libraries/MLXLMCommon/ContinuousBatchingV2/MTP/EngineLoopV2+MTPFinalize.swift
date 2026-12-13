@@ -1386,6 +1386,7 @@ extension EngineLoopV2 {
             verify.shortlistIDs == nil,
             verify.constraintLogits == nil,
             verify.rows[0].freeSpan == nil,
+            (scheduler.record(for: verify.rows[0].id).map { $0.request.maxTokens - $0.generatedTokenCount > 2 } ?? false),
             let speculator = mtp.drafter as? any CBv2MTPPostVerifySpeculating,
             let state = verify.rows[0].assistantState
         else { return }
