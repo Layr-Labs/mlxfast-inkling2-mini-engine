@@ -40,6 +40,14 @@ enum Inkling2ResidualMix {
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
     }()
 
+    /// `DARKBLOOM_INKLING2_PAC_STREAM=0` keeps one-row-per-TG post-attention conv + mix + norm/gate
+    /// instead of `BT = 4` sliding-window streaming (default ON; 0-ULP).
+    static let pacStreamEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PAC_STREAM"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+
     /// Test hook: overrides `enabled` for the current task.
     @TaskLocal static var override: Bool? = nil
     static var active: Bool { override ?? enabled }
@@ -134,11 +142,12 @@ for (int q=0; q<NQ; ++q) { float acc=0.0f; for (int j=0; j<PER; ++j) { const int
 """
     }
 
-    private static func singlePassAndSoftmax(states: Int, lastStateExpr: String? = nil) -> String {
+    private static func singlePassCore(states: Int, lastStateExpr: String? = nil, v0InTmp: Bool = false) -> String {
         let r = 0 ..< states
         let loadLines = r.map { i in
             let expr = (i == states - 1 && lastStateExpr != nil) ? lastStateExpr! : "float(s\(i)[base+h])"
-            return "const float x\(i)=h<H?\(expr):0.0f; v\(i)[j]=x\(i); ss\(i)=fma(x\(i),x\(i),ss\(i));"
+            let store = (i == 0 && v0InTmp) ? "if (h<H) tmp[h]=x0;" : "v\(i)[j]=x\(i);"
+            return "const float x\(i)=h<H?\(expr):0.0f; \(store) ss\(i)=fma(x\(i),x\(i),ss\(i));"
         }.joined(separator: "\n")
         let rmsFold: String
         if parRmsFoldEnabled {
@@ -161,21 +170,32 @@ for (int g=0; g<SIMDS; ++g) { \(r.map { "t\($0)+=stat[\($0)*SIMDS+g];" }.joined(
 const float \(r.map { "is\($0)=rsqrt(t\($0)/float(H)+EPS)" }.joined(separator: ","));
 """
         }
+        let vRange = v0InTmp ? (1 ..< states) : (0 ..< states)
+        let vDecl = vRange.isEmpty ? "" : "float " + vRange.map { "v\($0)[PER]" }.joined(separator: ",") + "; "
+        let scaleBody = (v0InTmp ? "const int h=int(tid)+j*T; if (h<H) tmp[h]*=is0; " : "")
+            + vRange.map { "v\($0)[j]*=is\($0);" }.joined(separator: "")
+        let dotBody = r.map { i in
+            let vExpr = (i == 0 && v0InTmp) ? "(h<H?tmp[h]:0.0f)" : "v\(i)[j]"
+            return "a\(i)=fma(\(vExpr),qv,a\(i));"
+        }.joined(separator: "")
         return """
-\(passProlog(states))
-float \(r.map { "v\($0)[PER]" }.joined(separator: ",")); float \(r.map { "ss\($0)=0.0f" }.joined(separator: ","));
+\(vDecl)float \(r.map { "ss\($0)=0.0f" }.joined(separator: ","));
 for (int j=0; j<PER; ++j) { const int h=int(tid)+j*T; \(loadLines) }
 \(r.map { "ss\($0)=simd_sum(ss\($0));" }.joined(separator: ""))
 \(rmsFold)
-for (int j=0; j<PER; ++j) { \(r.map { "v\($0)[j]*=is\($0);" }.joined(separator: "")) }
+for (int j=0; j<PER; ++j) { \(scaleBody) }
 for (int q=0; q<NQ; ++q) {
 float \(r.map { "a\($0)=0.0f" }.joined(separator: ","));
-for (int j=0; j<PER; ++j) { const int h=int(tid)+j*T; const float qv=h<H?queries[q*H+h]:0.0f; \(r.map { "a\($0)=fma(v\($0)[j],qv,a\($0));" }.joined(separator: "")) }
+for (int j=0; j<PER; ++j) { const int h=int(tid)+j*T; const float qv=h<H?queries[q*H+h]:0.0f; \(dotBody) }
 \(r.map { "a\($0)=simd_sum(a\($0));" }.joined(separator: ""))
 if (lane==0) { \(r.map { "partial[(q*S+\($0))*SIMDS+simd]=a\($0);" }.joined(separator: "")) }
 }
 \(softmaxTail)
 """
+    }
+
+    private static func singlePassAndSoftmax(states: Int, lastStateExpr: String? = nil) -> String {
+        passProlog(states) + "\n" + singlePassCore(states: states, lastStateExpr: lastStateExpr)
     }
 
     /// Zero-spill residual mix: single-pass in-register for `S <= 4`, streaming for `S > 4` (0-ULP exact).
@@ -479,7 +499,54 @@ if (row==L-1) { convNext[h]=w1; convNext[size_t(H)+h]=w2; convNext[size_t(2)*H+h
 return val;
 }
 """#
+    private static let postAttnConvStreamHeader = #"""
+template <typename T, typename TW, typename RO, bool ADD_HID, bool RES16>
+static inline float rm_pac_step(
+    const device T* att, const device TW* taps, const device T* hid,
+    device RO* resOut, thread T& w0, thread T& w1, thread T& w2,
+    size_t off, int h, float div, bool vecTaps) {
+#pragma clang fp contract(off)
+const T xv=att[off];
+float4 tv;
+if (vecTaps) {
+    const vec<TW,4> t4=*(const device vec<TW,4>*)(taps+size_t(h)*4);
+    tv=float4(float(t4[0]),float(t4[1]),float(t4[2]),float(t4[3]));
+} else {
+    const device TW* tp=taps+size_t(h)*4;
+    tv=float4(float(tp[0]),float(tp[1]),float(tp[2]),float(tp[3]));
+}
+const float cur=float(xv);
+float acc=float(w0)*tv.x; acc=acc+(float(w1)*tv.y); acc=acc+(float(w2)*tv.z); acc=acc+(cur*tv.w);
+const T cvT=static_cast<T>((acc+cur)/div); float val=float(cvT);
+if constexpr (ADD_HID) val=float(hid[off])+val;
+if constexpr (RES16) { resOut[off]=static_cast<RO>(cvT); } else { resOut[off]=static_cast<RO>(val); }
+w0=w1; w1=w2; w2=xv;
+return val;
+}
+"""#
     private static let convLastExpr = "rm_pac<AT,TW,HAS_PREV,ADD_HID>(att,prev,taps,hid,resOut,convNext,int(row),L,H,h,as_type<float>(DIV))"
+    private static func convStreamLastExpr(res16: Bool) -> String {
+        "rm_pac_step<AT,TW,\(res16 ? "AT" : "float"),ADD_HID,\(res16 ? "true" : "false")>(att,taps,hid,resOut,win0[j],win1[j],win2[j],base+h,h,DIVF,vecTaps)"
+    }
+    private static let pacStreamWindowPrime = """
+AT win0[PER], win1[PER], win2[PER];
+for (int j=0; j<PER; ++j) {
+const int h=int(tid)+j*T;
+if (h<H) {
+win0[j]=t0>=3?att[size_t(t0-3)*H+h]:(HAS_PREV?prev[size_t(t0)*H+h]:AT(0));
+win1[j]=t0>=2?att[size_t(t0-2)*H+h]:(HAS_PREV?prev[size_t(t0+1)*H+h]:AT(0));
+win2[j]=t0>=1?att[size_t(t0-1)*H+h]:(HAS_PREV?prev[size_t(t0+2)*H+h]:AT(0));
+} else { win0[j]=AT(0); win1[j]=AT(0); win2[j]=AT(0); }
+}
+"""
+    private static let pacStreamWindowStore = """
+if (tEnd==L) {
+for (int j=0; j<PER; ++j) {
+const int h=int(tid)+j*T;
+if (h<H) { convNext[h]=win0[j]; convNext[size_t(H)+h]=win1[j]; convNext[size_t(2)*H+h]=win2[j]; }
+}
+}
+"""
 
     private static func fmaSnippet(_ states: Int, _ qPref: String = "") -> (String, String) {
         ((0 ..< states).map { "wq\($0)=weights[\(qPref)\($0)]" }.joined(separator: ","),
@@ -568,11 +635,42 @@ p0[i]=rh; p0[H+i]=bfloat(m0*im0); p1[i]=rh; p1[H+i]=bfloat(m1*im1); p2[i]=rh; p2
 """
     }
 
-    private static func makePostAttnMlpNorm(states: Int, res16: Bool) -> MLXFast.MLXFastKernel {
-        let (wLoads, fmas) = fmaSnippet(states)
+    private static func makePostAttnMlpNorm(states: Int, res16: Bool, stream: Bool) -> MLXFast.MLXFastKernel {
+        let v0InTmp = stream && states >= 5
+        let (wLoads, baseFmas) = fmaSnippet(states)
+        let fmas = v0InTmp ? baseFmas.replacingOccurrences(of: "v0[j]", with: "tmp[h]") : baseFmas
+        let inputs = (0 ..< (states - 1)).map { "s\($0)" } + ["att", "prev", "taps", "hid", "queries", "nw"]
+        if stream {
+            return MLXFast.metalKernel(
+                name: "inkling2_pf_pac_mlpnorm_stream_s\(states)\(res16 ? "_r16" : "")",
+                inputNames: inputs, outputNames: ["resOut", "convNext", "mlpOut"],
+                source: """
+constexpr int NQ=1, NG=H/128, S=\(states), T=\(threads), PER=(H+T-1)/T, SIMDS=T/32, BT=4;
+constexpr float EPS=1e-6f; const float SCALE=1.0f/sqrt(float(H)); const float DIVF=as_type<float>(DIV);
+const int L=att_shape[0], t0=int(threadgroup_position_in_grid.y)*BT, tEnd=min(L,t0+BT);
+const uint tid=thread_position_in_threadgroup.x;
+const uint lane=thread_index_in_simdgroup, simd=simdgroup_index_in_threadgroup;
+const bool vecTaps=(reinterpret_cast<ulong>(taps)&(sizeof(vec<TW,4>)-1ul))==0ul;
+threadgroup float partial[NQ*S*SIMDS], stat[S*SIMDS], weights[NQ*S], tmp[H], sh[32];
+\(pacStreamWindowPrime)
+_Pragma("clang loop unroll(disable)")
+for (int row=t0; row<tEnd; ++row) {
+const size_t base=size_t(row)*H;
+\(singlePassCore(states: states, lastStateExpr: convStreamLastExpr(res16: res16), v0InTmp: v0InTmp))
+const float \(wLoads);
+for (int j=0; j<PER; ++j) { const int h=int(tid)+j*T; if (h<H) { float acc=0.0f; \(fmas) tmp[h]=acc; } }
+threadgroup_barrier(mem_flags::mem_threadgroup);
+device Y* op=mlpOut+base;
+\(rmsNormTail)
+if (row+1<tEnd) threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+\(pacStreamWindowStore)
+""",
+                header: postAttnConvStreamHeader, ensureRowContiguous: true)
+        }
         return MLXFast.metalKernel(
             name: "inkling2_pf_pac_mlpnorm_s\(states)\(res16 ? "_r16" : "")",
-            inputNames: (0 ..< (states - 1)).map { "s\($0)" } + ["att", "prev", "taps", "hid", "queries", "nw"],
+            inputNames: inputs,
             outputNames: ["resOut", "convNext", "mlpOut"],
             source: """
 constexpr int NQ=1, NG=H/128; const int L=int(threadgroups_per_grid.y);
@@ -586,12 +684,39 @@ device Y* op=mlpOut+base;
             header: res16 ? postAttnConvHeader16 : postAttnConvHeader, ensureRowContiguous: true)
     }
 
-    private static func makePostAttnMlpGate(states: Int, res16: Bool) -> MLXFast.MLXFastKernel {
+    private static func makePostAttnMlpGate(states: Int, res16: Bool, stream: Bool) -> MLXFast.MLXFastKernel {
         let inBase = (0 ..< (states - 1)).map { "s\($0)" } + ["att", "prev", "taps", "hid"]
         let (wLoads, fmas) = fmaSnippet(states)
         let hDecl = "float hv=0.0f; if (i<H) { float acc=0.0f; \(fmas) hv=acc; mlpInOut[base+i]=hv; }"
-        let tail = "threadgroup float gstat[2*SIMDS]; const float i0=inv0[row], i1=inv1[row]; const size_t ob=size_t(row)*2*H;\nconst float \(wLoads);\n"
-            + gate1Metal(hDecl: hDecl, qIdx: "3", ms0: "ms0", ms1: "ms1", mPreloaded: false, giDst: "giOut", sb: "0", stat: "gstat")
+        let gateBody = gate1Metal(hDecl: hDecl, qIdx: "3", ms0: "ms0", ms1: "ms1", mPreloaded: false, giDst: "giOut", sb: "0", stat: "gstat")
+        if stream {
+            return MLXFast.metalKernel(
+                name: "inkling2_pf_pac_mlpgate_stream_s\(states)\(res16 ? "_r16" : "")",
+                inputNames: inBase + ["queries", "ms0", "ms1", "inv0", "inv1", "mw"],
+                outputNames: ["resOut", "convNext", "mlpInOut", "giOut"],
+                source: """
+constexpr int NQ=1, S=\(states), T=\(threads), PER=(H+T-1)/T, SIMDS=T/32, BT=4;
+constexpr float EPS=1e-6f; const float SCALE=1.0f/sqrt(float(H)); const float DIVF=as_type<float>(DIV);
+const int L=att_shape[0], t0=int(threadgroup_position_in_grid.y)*BT, tEnd=min(L,t0+BT);
+const uint tid=thread_position_in_threadgroup.x;
+const uint lane=thread_index_in_simdgroup, simd=simdgroup_index_in_threadgroup;
+const bool vecTaps=(reinterpret_cast<ulong>(taps)&(sizeof(vec<TW,4>)-1ul))==0ul;
+threadgroup float partial[NQ*S*SIMDS], stat[S*SIMDS], weights[NQ*S], gstat[2*SIMDS];
+\(pacStreamWindowPrime)
+_Pragma("clang loop unroll(disable)")
+for (int row=t0; row<tEnd; ++row) {
+const size_t base=size_t(row)*H;
+\(singlePassCore(states: states, lastStateExpr: convStreamLastExpr(res16: res16)))
+const float i0=inv0[row], i1=inv1[row]; const size_t ob=size_t(row)*2*H;
+const float \(wLoads);
+\(gateBody)
+if (row+1<tEnd) threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+\(pacStreamWindowStore)
+""",
+                header: postAttnConvStreamHeader, ensureRowContiguous: true)
+        }
+        let tail = "threadgroup float gstat[2*SIMDS]; const float i0=inv0[row], i1=inv1[row]; const size_t ob=size_t(row)*2*H;\nconst float \(wLoads);\n" + gateBody
         return MLXFast.metalKernel(
             name: "inkling2_pf_pac_mlpgate_s\(states)\(res16 ? "_r16" : "")",
             inputNames: inBase + ["queries", "ms0", "ms1", "inv0", "inv1", "mw"],
@@ -650,11 +775,12 @@ device Y* op=mlpOut+base;
         let (epsB, invB) = (Inkling2StageFusion.bits(norm.eps), Inkling2StageFusion.bits(Float(1.0 / Double(s.h))))
         let twCode = conv.weight.dtype == .float32 ? 8 : (conv.weight.dtype == .float16 ? 4 : 0)
         let res16 = Inkling2PrefillOpt.pfRes16 && attended.dtype == .bfloat16
-        let key = LaunchKey(kind: 40 + (s.hasPrev ? 2 : 0) + (addHid ? 1 : 0) + twCode + (res16 ? 100 : 0), states: s.states, rows: s.l, hidden: s.h, count: 1, outType: dtype, weightType: norm.weight.dtype, epsBits: epsB)
+        let stream = pacStreamEnabled
+        let key = LaunchKey(kind: 40 + (s.hasPrev ? 2 : 0) + (addHid ? 1 : 0) + twCode + (res16 ? 100 : 0) + (stream ? 200 : 0), states: s.states, rows: s.l, hidden: s.h, count: 1, outType: dtype, weightType: norm.weight.dtype, epsBits: epsB)
         let launch = kernels.launch(key) {
-            kernels.kernel((res16 ? 2500 : 2100) + s.states) { makePostAttnMlpNorm(states: s.states, res16: res16) }.prepare(
+            kernels.kernel((res16 ? 2500 : 2100) + (stream ? 1000 : 0) + s.states) { makePostAttnMlpNorm(states: s.states, res16: res16, stream: stream) }.prepare(
                 template: [("H", s.h), ("AT", attended.dtype), ("TW", conv.weight.dtype), ("W", norm.weight.dtype), ("Y", dtype), ("HAS_PREV", s.hasPrev), ("ADD_HID", addHid), ("DIV", divB), ("INV_C", invB), ("NORM_EPS", epsB)],
-                grid: (threads, s.l, 1), threadGroup: (threads, 1, 1),
+                grid: (threads, stream ? ((s.l + 3) / 4) : s.l, 1), threadGroup: (threads, 1, 1),
                 outputShapes: [[s.l, s.h], [3, s.h], [s.l, s.h]], outputDTypes: [res16 ? attended.dtype : .float32, attended.dtype, dtype])
         }
         let out = launch(s.baseInputs + [norm.weight])
@@ -674,11 +800,12 @@ device Y* op=mlpOut+base;
         else { return nil }
         let addHid = !isBlockBoundary, divB = Inkling2StageFusion.bits(sqrt(Float(5)))
         let res16 = Inkling2PrefillOpt.pfRes16
-        let key = LaunchKey(kind: 80 + (s.hasPrev ? 2 : 0) + (addHid ? 1 : 0) + (res16 ? 100 : 0), states: s.states, rows: s.l, hidden: s.h, count: 1, outType: .bfloat16, weightType: conv.weight.dtype, epsBits: 0)
+        let stream = pacStreamEnabled
+        let key = LaunchKey(kind: 80 + (s.hasPrev ? 2 : 0) + (addHid ? 1 : 0) + (res16 ? 100 : 0) + (stream ? 200 : 0), states: s.states, rows: s.l, hidden: s.h, count: 1, outType: .bfloat16, weightType: conv.weight.dtype, epsBits: 0)
         let launch = kernels.launch(key) {
-            kernels.kernel((res16 ? 2600 : 2200) + s.states) { makePostAttnMlpGate(states: s.states, res16: res16) }.prepare(
+            kernels.kernel((res16 ? 2600 : 2200) + (stream ? 1000 : 0) + s.states) { makePostAttnMlpGate(states: s.states, res16: res16, stream: stream) }.prepare(
                 template: [("H", s.h), ("AT", DType.bfloat16), ("TW", conv.weight.dtype), ("HAS_PREV", s.hasPrev), ("ADD_HID", addHid), ("DIV", divB)],
-                grid: (threads, s.l, 1), threadGroup: (threads, 1, 1),
+                grid: (threads, stream ? ((s.l + 3) / 4) : s.l, 1), threadGroup: (threads, 1, 1),
                 outputShapes: [[s.l, s.h], [3, s.h], [s.l, s.h], [s.l, 2 * s.h]],
                 outputDTypes: [res16 ? .bfloat16 : .float32, .bfloat16, .float32, .bfloat16])
         }

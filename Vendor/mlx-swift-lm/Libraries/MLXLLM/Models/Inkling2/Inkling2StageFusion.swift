@@ -65,6 +65,15 @@ enum Inkling2StageFusion {
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
     }()
+    /// `DARKBLOOM_INKLING2_MG_LOWGPR=0` keeps simultaneous `j=0..1` `flo/fhi/glo/ghi` unpacking in
+    /// `makeFactoredStagedBody` instead of splitting `lo` then `hi` per `j` (default ON; 0-ULP, <64 GPR).
+    static let mgLowGprEnabled: Bool = envFlag("DARKBLOOM_INKLING2_MG_LOWGPR")
+    /// `DARKBLOOM_INKLING2_RMSNORM_FAST=0` disables preloaded weights, single-thread `rsqrt`, and LIFO
+    /// row traversal in `rmsNormCastKernel` / `rmsNormCast3Kernel` (default ON; 0-ULP).
+    static let rmsNormFastEnabled: Bool = envFlag("DARKBLOOM_INKLING2_RMSNORM_FAST")
+    /// `DARKBLOOM_INKLING2_FUSED_EMBED_NORM=0` keeps separate `embedding(tokens)` + `rmsNormCast`
+    /// launches instead of single-launch `embedNormCast` (default ON; 0-ULP).
+    static let fusedEmbedNormEnabled: Bool = envFlag("DARKBLOOM_INKLING2_FUSED_EMBED_NORM")
     /// `DARKBLOOM_INKLING2_MSGGATE_QFAST=0` disables `q = tgid.x % 3` in `msggate_fact3`
     /// so the 3 gates share `(h, s0, s1)` in L2 (default ON when `DARKBLOOM_INKLING2_D7_5 != 0`, 0-ULP).
     static let msgGateQFastEnabled: Bool = {
@@ -169,6 +178,43 @@ enum Inkling2StageFusion {
         let out = launch([x, previous, taps, other])
         state.setConvState(slot: slot, kind, out[1], input: x)
         return (out[0], out[1])
+    }
+
+    /// Single-launch fused `embedding(tokens)` + `rmsNormCast(norm, raw, dtype: raw.dtype)`.
+    /// Eliminates 1 launch and the intermediate `[..., C]` embedding round-trip on every decode step and prefill (0-ULP).
+    static func embedNormCast(
+        embedding: Embedding, norm: Inkling2RMSNorm, tokens: MLXArray
+    ) -> MLXArray? {
+        guard active, rmsNormCastFuseEnabled, fusedEmbedNormEnabled,
+            ObjectIdentifier(type(of: embedding)) == ObjectIdentifier(Embedding.self),
+            (tokens.dtype == .int32 || tokens.dtype == .uint32),
+            tokens.size > 0
+        else { return nil }
+        let embW = embedding.weight, nw = norm.weight
+        guard embW.ndim == 2, nw.ndim == 1,
+            floatTypes.contains(embW.dtype), floatTypes.contains(nw.dtype)
+        else { return nil }
+        let (vocab, c) = (embW.dim(0), embW.dim(1))
+        guard vocab > 0, c > 1024, c <= 4096, c % 128 == 0,
+            nw.dim(0) == c, nw.strides[0] == 1, embW.strides == [c, 1]
+        else { return nil }
+        let totalRows = tokens.size
+        let ng = c / 128
+        let simds = (rmsNormSimds18 && ng <= 18) ? ng : ((ng % 9 == 0 && ng <= 36) ? 9 : (ng <= 8 ? ng : 8))
+        let tg = simds * 32
+        let (epsB, invB) = (bits(norm.eps), bits(Float(1.0 / Double(c))))
+        let key = Key(kind: 13, types: [tokens.dtype, embW.dtype, nw.dtype], values: [totalRows, c, epsB, simds])
+        let launch = launches.launch(key) {
+            embedNormCastKernel.prepare(
+                template: [
+                    ("IT", tokens.dtype), ("T", embW.dtype), ("W", nw.dtype), ("Y", embW.dtype),
+                    ("C", c), ("SIMDS", simds), ("INV_C", invB), ("EPS", epsB),
+                ],
+                grid: (tg, totalRows, 1), threadGroup: (tg, 1, 1),
+                outputShapes: [[totalRows, c]], outputDTypes: [embW.dtype])
+        }
+        let tok1D = tokens.ndim == 1 ? tokens : tokens.reshaped(totalRows)
+        return launch([tok1D, embW, nw])[0].reshaped(tokens.shape + [c])
     }
 
     /// Single-pass `norm(x).asType(dtype)` matching MLX's `row_reduce` tree, or compiled cast.
@@ -732,44 +778,104 @@ inline void conv_prefill_y4(device T* p, vec<T,4> v, bool paired, bool first) {
 """#,
         ensureRowContiguous: true)
 
-    /// Single-pass `tg = 256/288` vectorized weighted RMSNorm + cast (0-ULP exact).
-    static let rmsNormCastKernel = MLXFast.metalKernel(
-        name: "inkling2_stage_rmsnorm_cast", inputNames: ["x", "w"], outputNames: ["y"],
+    /// Single-launch fused embedding lookup + 128-element-tree weighted RMSNorm + cast (0-ULP exact).
+    static let embedNormCastKernel = MLXFast.metalKernel(
+        name: "inkling2_stage_embed_norm_cast", inputNames: ["tok", "emb", "nw"], outputNames: ["y"],
         source: #"""
 #pragma clang fp contract(off)
-const int L=x_shape[1], row=int(threadgroup_position_in_grid.y);
-if (row>=x_shape[0]*L) return;
+const int totalRows=tok_shape[0], row=int(threadgroup_position_in_grid.y);
+if (row>=totalRows) return;
+const int vocab=emb_shape[0];
+int tokIdx;
+if constexpr (metal::is_same_v<IT,int>) {
+tokIdx=int(tok[row]); if (tokIdx<0) tokIdx+=vocab;
+} else {
+tokIdx=int(tok[row]);
+}
 constexpr int NG=C/128, ITERS=(NG+SIMDS-1)/SIMDS;
-const int b=row/L, t=row-b*L, lane=int(thread_index_in_simdgroup), simd=int(simdgroup_index_in_threadgroup);
-const int64_t xOff=int64_t(b)*x_strides[0]+int64_t(t)*x_strides[1];
-const bool vecX=((xOff&3)==0)&&((reinterpret_cast<ulong>(x)&(sizeof(vec<T,4>)-1ul))==0ul);
-const bool vecW=(reinterpret_cast<ulong>(w)&(sizeof(vec<W,4>)-1ul))==0ul, vecY=(reinterpret_cast<ulong>(y)&(sizeof(vec<Y,4>)-1ul))==0ul;
-threadgroup float sh[32]; float4 xv[ITERS];
+const int lane=int(thread_index_in_simdgroup), simd=int(simdgroup_index_in_threadgroup);
+const size_t xBase=size_t(tokIdx)*C, yBase=size_t(row)*C;
+const bool vecX=(reinterpret_cast<ulong>(emb)&(sizeof(vec<T,4>)-1ul))==0ul;
+const bool vecW=(reinterpret_cast<ulong>(nw)&(sizeof(vec<W,4>)-1ul))==0ul;
+const bool vecY=(reinterpret_cast<ulong>(y)&(sizeof(vec<Y,4>)-1ul))==0ul;
+threadgroup float sh[32]; float4 xv[ITERS], wv[ITERS];
 _Pragma("clang loop unroll(full)") for (int it=0; it<ITERS; ++it) {
 const int g=simd+it*SIMDS; if (g<NG) {
 const int c0=g*128+lane*4; float4 v;
-if (vecX) { const vec<T,4> tv=*(const device vec<T,4>*)(x+xOff+c0); v=float4(float(tv[0]),float(tv[1]),float(tv[2]),float(tv[3])); }
-else { const device T* xp=x+xOff+c0; v=float4(float(xp[0]),float(xp[1]),float(xp[2]),float(xp[3])); }
+if (vecX) { const vec<T,4> tv=*(const device vec<T,4>*)(emb+xBase+c0); v=float4(float(tv[0]),float(tv[1]),float(tv[2]),float(tv[3])); }
+else { const device T* xp=emb+xBase+c0; v=float4(float(xp[0]),float(xp[1]),float(xp[2]),float(xp[3])); }
+if (vecW) { const vec<W,4> wt=*(const device vec<W,4>*)(nw+c0); wv[it]=float4(float(wt[0]),float(wt[1]),float(wt[2]),float(wt[3])); }
+else { const device W* wp=nw+c0; wv[it]=float4(float(wp[0]),float(wp[1]),float(wp[2]),float(wp[3])); }
 xv[it]=v; float total=0.0f; total=(v.x*v.x)+total; total=(v.y*v.y)+total; total=(v.z*v.z)+total; total=(v.w*v.w)+total;
 total=simd_sum(total); if (lane==0) sh[g]=total;
 }
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
-if (simd==0) { const float red=simd_sum(lane<NG?sh[lane]:0.0f); if (lane==0) sh[0]=red; }
+if (simd==0) {
+const float red=simd_sum(lane<NG?sh[lane]:0.0f);
+if (lane==0) sh[0]=metal::precise::rsqrt(red*as_type<float>(INV_C)+as_type<float>(EPS));
+}
 threadgroup_barrier(mem_flags::mem_threadgroup);
-const float inv=metal::precise::rsqrt(sh[0]*as_type<float>(INV_C)+as_type<float>(EPS));
-const size_t yBase=size_t(row)*C;
+const float inv=sh[0];
 _Pragma("clang loop unroll(full)") for (int it=0; it<ITERS; ++it) {
 const int g=simd+it*SIMDS; if (g<NG) {
-const int c0=g*128+lane*4; const float4 v=xv[it]; float4 wv;
-if (vecW) { const vec<W,4> wt=*(const device vec<W,4>*)(w+c0); wv=float4(float(wt[0]),float(wt[1]),float(wt[2]),float(wt[3])); }
-else { const device W* wp=w+c0; wv=float4(float(wp[0]),float(wp[1]),float(wp[2]),float(wp[3])); }
-const vec<Y,4> ov=vec<Y,4>(static_cast<Y>(wv.x*(v.x*inv)),static_cast<Y>(wv.y*(v.y*inv)),static_cast<Y>(wv.z*(v.z*inv)),static_cast<Y>(wv.w*(v.w*inv)));
+const int c0=g*128+lane*4; const float4 v=xv[it], wc=wv[it];
+const vec<Y,4> ov=vec<Y,4>(static_cast<Y>(wc.x*(v.x*inv)),static_cast<Y>(wc.y*(v.y*inv)),static_cast<Y>(wc.z*(v.z*inv)),static_cast<Y>(wc.w*(v.w*inv)));
 if (vecY) { *(device vec<Y,4>*)(y+yBase+c0)=ov; }
 else { device Y* yp=y+yBase+c0; yp[0]=ov[0]; yp[1]=ov[1]; yp[2]=ov[2]; yp[3]=ov[3]; }
 }
 }
 """#,
+        ensureRowContiguous: true)
+
+    /// Single-pass `tg = 256/288` vectorized weighted RMSNorm + cast (0-ULP exact).
+    static let rmsNormCastKernel = MLXFast.metalKernel(
+        name: "inkling2_stage_rmsnorm_cast", inputNames: ["x", "w"], outputNames: ["y"],
+        source: """
+#pragma clang fp contract(off)
+constexpr bool RMS_FAST=\(rmsNormFastEnabled ? "true" : "false");
+const int L=x_shape[1], totalRows=x_shape[0]*L, rawRow=int(threadgroup_position_in_grid.y);
+if (rawRow>=totalRows) return;
+const int row=(RMS_FAST && totalRows>=32)?(totalRows-1-rawRow):rawRow;
+constexpr int NG=C/128, ITERS=(NG+SIMDS-1)/SIMDS;
+const int b=row/L, t=row-b*L, lane=int(thread_index_in_simdgroup), simd=int(simdgroup_index_in_threadgroup);
+const int64_t xOff=int64_t(b)*x_strides[0]+int64_t(t)*x_strides[1];
+const bool vecX=((xOff&3)==0)&&((reinterpret_cast<ulong>(x)&(sizeof(vec<T,4>)-1ul))==0ul);
+const bool vecW=(reinterpret_cast<ulong>(w)&(sizeof(vec<W,4>)-1ul))==0ul, vecY=(reinterpret_cast<ulong>(y)&(sizeof(vec<Y,4>)-1ul))==0ul;
+threadgroup float sh[32]; float4 xv[ITERS]; float4 wv[RMS_FAST?ITERS:1];
+_Pragma("clang loop unroll(full)") for (int it=0; it<ITERS; ++it) {
+const int g=simd+it*SIMDS; if (g<NG) {
+const int c0=g*128+lane*4; float4 v;
+if (vecX) { const vec<T,4> tv=*(const device vec<T,4>*)(x+xOff+c0); v=float4(float(tv[0]),float(tv[1]),float(tv[2]),float(tv[3])); }
+else { const device T* xp=x+xOff+c0; v=float4(float(xp[0]),float(xp[1]),float(xp[2]),float(xp[3])); }
+if constexpr (RMS_FAST) {
+if (vecW) { const vec<W,4> wt=*(const device vec<W,4>*)(w+c0); wv[it]=float4(float(wt[0]),float(wt[1]),float(wt[2]),float(wt[3])); }
+else { const device W* wp=w+c0; wv[it]=float4(float(wp[0]),float(wp[1]),float(wp[2]),float(wp[3])); }
+}
+xv[it]=v; float total=0.0f; total=(v.x*v.x)+total; total=(v.y*v.y)+total; total=(v.z*v.z)+total; total=(v.w*v.w)+total;
+total=simd_sum(total); if (lane==0) sh[g]=total;
+}
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (simd==0) {
+const float red=simd_sum(lane<NG?sh[lane]:0.0f);
+if (lane==0) sh[0]=RMS_FAST ? metal::precise::rsqrt(red*as_type<float>(INV_C)+as_type<float>(EPS)) : red;
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+const float inv=RMS_FAST ? sh[0] : metal::precise::rsqrt(sh[0]*as_type<float>(INV_C)+as_type<float>(EPS));
+const size_t yBase=size_t(row)*C;
+_Pragma("clang loop unroll(full)") for (int it=0; it<ITERS; ++it) {
+const int g=simd+it*SIMDS; if (g<NG) {
+const int c0=g*128+lane*4; const float4 v=xv[it]; float4 wc;
+if constexpr (RMS_FAST) { wc=wv[it]; }
+else if (vecW) { const vec<W,4> wt=*(const device vec<W,4>*)(w+c0); wc=float4(float(wt[0]),float(wt[1]),float(wt[2]),float(wt[3])); }
+else { const device W* wp=w+c0; wc=float4(float(wp[0]),float(wp[1]),float(wp[2]),float(wp[3])); }
+const vec<Y,4> ov=vec<Y,4>(static_cast<Y>(wc.x*(v.x*inv)),static_cast<Y>(wc.y*(v.y*inv)),static_cast<Y>(wc.z*(v.z*inv)),static_cast<Y>(wc.w*(v.w*inv)));
+if (vecY) { *(device vec<Y,4>*)(y+yBase+c0)=ov; }
+else { device Y* yp=y+yBase+c0; yp[0]=ov[0]; yp[1]=ov[1]; yp[2]=ov[2]; yp[3]=ov[3]; }
+}
+}
+""",
         ensureRowContiguous: false)
 
     /// Zero-TG BM=32xBN=32 message-gate matmul + exact MLX `tanh` tail.
@@ -1088,10 +1194,13 @@ if (q+1<3) threadgroup_barrier(mem_flags::mem_threadgroup);
     static let rmsNormCast3Kernel = MLXFast.metalKernel(
         name: "inkling2_stage_rmsnorm_cast3",
         inputNames: ["x0", "x1", "x2", "w0", "w1", "w2"], outputNames: ["y0", "y1", "y2"],
-        source: #"""
+        source: """
 #pragma clang fp contract(off)
-const int M=x0_shape[0], idx=int(threadgroup_position_in_grid.y), q=idx/M, row=idx-q*M;
-if (q>=3) return;
+constexpr bool RMS_FAST=\(rmsNormFastEnabled ? "true" : "false");
+const int M=x0_shape[0], idx=int(threadgroup_position_in_grid.y);
+if (idx>=3*M) return;
+const int q=(RMS_FAST && M>=32)?(idx%3):(idx/M);
+const int row=(RMS_FAST && M>=32)?(M-1-(idx/3)):(idx-q*M);
 const device float* x=(q==0)?x0:((q==1)?x1:x2);
 const device W* w=(q==0)?w0:((q==1)?w1:w2);
 device Y* y=(q==0)?y0:((q==1)?y1:y2);
@@ -1099,33 +1208,41 @@ constexpr int NG=C/128, ITERS=(NG+SIMDS-1)/SIMDS;
 const int lane=int(thread_index_in_simdgroup), simd=int(simdgroup_index_in_threadgroup);
 const bool vecW=(reinterpret_cast<ulong>(w)&(sizeof(vec<W,4>)-1ul))==0ul, vecY=(reinterpret_cast<ulong>(y)&(sizeof(vec<Y,4>)-1ul))==0ul;
 const size_t base=size_t(row)*C;
-threadgroup float sh[32]; float4 xv[ITERS];
+threadgroup float sh[32]; float4 xv[ITERS]; float4 wv[RMS_FAST?ITERS:1];
 _Pragma("clang loop unroll(full)") for (int it=0; it<ITERS; ++it) {
 const int g=simd+it*SIMDS; if (g<NG) {
 const int c0=g*128+lane*4;
 const float4 v=*(const device float4*)(x+base+c0);
+if constexpr (RMS_FAST) {
+if (vecW) { const vec<W,4> wt=*(const device vec<W,4>*)(w+c0); wv[it]=float4(float(wt[0]),float(wt[1]),float(wt[2]),float(wt[3])); }
+else { const device W* wp=w+c0; wv[it]=float4(float(wp[0]),float(wp[1]),float(wp[2]),float(wp[3])); }
+}
 xv[it]=v; float total=0.0f; total=(v.x*v.x)+total; total=(v.y*v.y)+total; total=(v.z*v.z)+total; total=(v.w*v.w)+total;
 total=simd_sum(total); if (lane==0) sh[g]=total;
 }
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
-if (simd==0) { const float red=simd_sum(lane<NG?sh[lane]:0.0f); if (lane==0) sh[0]=red; }
+if (simd==0) {
+const float red=simd_sum(lane<NG?sh[lane]:0.0f);
+if (lane==0) sh[0]=RMS_FAST ? metal::precise::rsqrt(red*as_type<float>(INV_C)+as_type<float>(EPS)) : red;
+}
 threadgroup_barrier(mem_flags::mem_threadgroup);
-const float inv=metal::precise::rsqrt(sh[0]*as_type<float>(INV_C)+as_type<float>(EPS));
+const float inv=RMS_FAST ? sh[0] : metal::precise::rsqrt(sh[0]*as_type<float>(INV_C)+as_type<float>(EPS));
 _Pragma("clang loop unroll(full)") for (int it=0; it<ITERS; ++it) {
 const int g=simd+it*SIMDS; if (g<NG) {
-const int c0=g*128+lane*4; const float4 v=xv[it]; float4 wv;
-if (vecW) { const vec<W,4> wt=*(const device vec<W,4>*)(w+c0); wv=float4(float(wt[0]),float(wt[1]),float(wt[2]),float(wt[3])); }
-else { const device W* wp=w+c0; wv=float4(float(wp[0]),float(wp[1]),float(wp[2]),float(wp[3])); }
-const vec<Y,4> ov=vec<Y,4>(static_cast<Y>(wv.x*(v.x*inv)),static_cast<Y>(wv.y*(v.y*inv)),static_cast<Y>(wv.z*(v.z*inv)),static_cast<Y>(wv.w*(v.w*inv)));
+const int c0=g*128+lane*4; const float4 v=xv[it]; float4 wc;
+if constexpr (RMS_FAST) { wc=wv[it]; }
+else if (vecW) { const vec<W,4> wt=*(const device vec<W,4>*)(w+c0); wc=float4(float(wt[0]),float(wt[1]),float(wt[2]),float(wt[3])); }
+else { const device W* wp=w+c0; wc=float4(float(wp[0]),float(wp[1]),float(wp[2]),float(wp[3])); }
+const vec<Y,4> ov=vec<Y,4>(static_cast<Y>(wc.x*(v.x*inv)),static_cast<Y>(wc.y*(v.y*inv)),static_cast<Y>(wc.z*(v.z*inv)),static_cast<Y>(wc.w*(v.w*inv)));
 if (vecY) { *(device vec<Y,4>*)(y+base+c0)=ov; }
 else { device Y* yp=y+base+c0; yp[0]=ov[0]; yp[1]=ov[1]; yp[2]=ov[2]; yp[3]=ov[3]; }
 }
 }
-"""#,
+""",
         ensureRowContiguous: true)
 
-    private static func makeFactoredStagedBody(threeGates: Bool, reindex: Bool = false) -> String {
+    private static func makeFactoredStagedBody(threeGates: Bool, reindex: Bool = false, lowGpr: Bool = false) -> String {
         let sel = threeGates ? """
 const int M=g0_shape[0], gx=int(threadgroup_position_in_grid.x);
 const int q=QFAST?(gx%3):int(threadgroup_position_in_grid.z), nblk=QFAST?(gx/3):gx;
@@ -1145,24 +1262,44 @@ const size_t hrow_stride=size_t(C), hq_off=0;
         let stageW = reindex
             ? "for (int e=tid; e<BN*K8; e+=NT) { const int r=e/K8, k8=e-r*K8, col=n0+r, dst=(k8*RN+(r&1))*TX+(r>>1); swf[dst]=col<C?*(const device uint4*)(wfp+size_t(col)*K+(k8<<3)):uint4(0); swg[dst]=col<C?*(const device uint4*)(wgp+size_t(col)*K+(k8<<3)):uint4(0); }"
             : "for (int e=tid; e<BN*K8; e+=NT) { const int r=e/K8, k8=e-r*K8, col=n0+r; swf[k8*BN+r]=col<C?*(const device uint4*)(wfp+size_t(col)*K+(k8<<3)):uint4(0); swg[k8*BN+r]=col<C?*(const device uint4*)(wgp+size_t(col)*K+(k8<<3)):uint4(0); }"
-        let loadW = reindex
-            ? "const uint4 fu=swf[(k8*RN+j)*TX+tx], gu=swg[(k8*RN+j)*TX+tx];"
-            : "const uint4 fu=swf[k8*BN+tx*RN+j], gu=swg[k8*BN+tx*RN+j];"
-        let loadSg = reindex
-            ? "const uint4 xu=sg[k8*BM+ty*RM+i];"
-            : "const uint4 xu=sg[(ty*RM+i)*K8+k8];"
-        return """
-#pragma clang fp contract(off)
-constexpr int K=64, K8=8, BM=64, BN=32, RM=4, RN=2, TX=16, NT=256;
-\(sel)
-const int tx=int(thread_position_in_threadgroup.x), ty=int(thread_position_in_threadgroup.y);
-const int tid=ty*TX+tx, m0=int(threadgroup_position_in_grid.y)*BM, n0=nblk*BN, gn0=n0+tx*RN;
-threadgroup uint4 sg[BM*K8], swf[K8*BN], swg[K8*BN];
-\(stageSg)
-\(stageW)
-threadgroup_barrier(mem_flags::mem_threadgroup);
-if (gn0>=C) return;
-float af[RM][RN]={{0,0},{0,0},{0,0},{0,0}}, ag[RM][RN]={{0,0},{0,0},{0,0},{0,0}};
+        let wIdx = reindex ? "(k8*RN+j)*TX+tx" : "k8*BN+tx*RN+j"
+        let loadW = "const uint4 fu=swf[\(wIdx)], gu=swg[\(wIdx)];"
+        let loadSgExpr = reindex ? "sg[k8*BM+ty*RM+i]" : "sg[(ty*RM+i)*K8+k8]"
+        let kLoop: String
+        if lowGpr {
+            kLoop = """
+_Pragma("clang loop unroll(disable)")
+for (int k8=0; k8<K8; ++k8) {
+    uint4 xv[RM];
+    _Pragma("clang loop unroll(full)")
+    for (int i=0; i<RM; ++i) { xv[i]=\(loadSgExpr); }
+    _Pragma("clang loop unroll(full)")
+    for (int j=0; j<RN; ++j) {
+        const threadgroup uint2* fp=(const threadgroup uint2*)(&swf[\(wIdx)]);
+        const threadgroup uint2* gp=(const threadgroup uint2*)(&swg[\(wIdx)]);
+        const float4 flo=float4(as_type<bfloat4>(fp[0])), glo=float4(as_type<bfloat4>(gp[0]));
+        _Pragma("clang loop unroll(full)")
+        for (int i=0; i<RM; ++i) {
+            const float4 xlo=float4(as_type<bfloat4>(xv[i].xy));
+            af[i][j]=fma(xlo.x,flo.x,af[i][j]); ag[i][j]=fma(xlo.x,glo.x,ag[i][j]);
+            af[i][j]=fma(xlo.y,flo.y,af[i][j]); ag[i][j]=fma(xlo.y,glo.y,ag[i][j]);
+            af[i][j]=fma(xlo.z,flo.z,af[i][j]); ag[i][j]=fma(xlo.z,glo.z,ag[i][j]);
+            af[i][j]=fma(xlo.w,flo.w,af[i][j]); ag[i][j]=fma(xlo.w,glo.w,ag[i][j]);
+        }
+        const float4 fhi=float4(as_type<bfloat4>(fp[1])), ghi=float4(as_type<bfloat4>(gp[1]));
+        _Pragma("clang loop unroll(full)")
+        for (int i=0; i<RM; ++i) {
+            const float4 xhi=float4(as_type<bfloat4>(xv[i].zw));
+            af[i][j]=fma(xhi.x,fhi.x,af[i][j]); ag[i][j]=fma(xhi.x,ghi.x,ag[i][j]);
+            af[i][j]=fma(xhi.y,fhi.y,af[i][j]); ag[i][j]=fma(xhi.y,ghi.y,ag[i][j]);
+            af[i][j]=fma(xhi.z,fhi.z,af[i][j]); ag[i][j]=fma(xhi.z,ghi.z,ag[i][j]);
+            af[i][j]=fma(xhi.w,fhi.w,af[i][j]); ag[i][j]=fma(xhi.w,ghi.w,ag[i][j]);
+        }
+    }
+}
+"""
+        } else {
+            kLoop = """
 _Pragma("clang loop unroll(disable)")
 for (int k8=0; k8<K8; ++k8) {
     float4 flo[RN], fhi[RN], glo[RN], ghi[RN];
@@ -1174,7 +1311,7 @@ for (int k8=0; k8<K8; ++k8) {
     }
     _Pragma("clang loop unroll(full)")
     for (int i=0; i<RM; ++i) {
-        \(loadSg)
+        const uint4 xu=\(loadSgExpr);
         const float4 xlo=float4(as_type<bfloat4>(xu.xy)), xhi=float4(as_type<bfloat4>(xu.zw));
         _Pragma("clang loop unroll(full)")
         for (int j=0; j<RN; ++j) {
@@ -1187,6 +1324,21 @@ for (int k8=0; k8<K8; ++k8) {
         }
     }
 }
+"""
+        }
+        return """
+#pragma clang fp contract(off)
+constexpr int K=64, K8=8, BM=64, BN=32, RM=4, RN=2, TX=16, NT=256;
+\(sel)
+const int tx=int(thread_position_in_threadgroup.x), ty=int(thread_position_in_threadgroup.y);
+const int tid=ty*TX+tx, m0=int(threadgroup_position_in_grid.y)*BM, n0=nblk*BN, gn0=n0+tx*RN;
+threadgroup uint4 sg[BM*K8], swf[K8*BN], swg[K8*BN];
+\(stageSg)
+\(stageW)
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (gn0>=C) return;
+float af[RM][RN]={{0,0},{0,0},{0,0},{0,0}}, ag[RM][RN]={{0,0},{0,0},{0,0},{0,0}};
+\(kLoop)
 _Pragma("clang loop unroll(full)")
 for (int i=0; i<RM; ++i) {
     const int gm=m0+ty*RM+i;
@@ -1208,13 +1360,13 @@ for (int i=0; i<RM; ++i) {
         name: "inkling2_stage_msggate_fact1",
         inputNames: ["g", "wf", "wg", "h", "s0", "s1", "inv0", "inv1", "mw"],
         outputNames: ["tmp"],
-        source: makeFactoredStagedBody(threeGates: false, reindex: mgReindexEnabled),
+        source: makeFactoredStagedBody(threeGates: false, reindex: mgReindexEnabled, lowGpr: mgLowGprEnabled),
         ensureRowContiguous: true)
 
     static let messageGateFactored3Kernel = MLXFast.metalKernel(
         name: "inkling2_stage_msggate_fact3",
         inputNames: ["g0", "g1", "g2", "wf0", "wg0", "wf1", "wg1", "wf2", "wg2", "h", "s0", "s1", "inv0", "inv1", "mw"],
         outputNames: ["t0", "t1", "t2"],
-        source: makeFactoredStagedBody(threeGates: true, reindex: mgReindexEnabled),
+        source: makeFactoredStagedBody(threeGates: true, reindex: mgReindexEnabled, lowGpr: mgLowGprEnabled),
         ensureRowContiguous: true)
 }

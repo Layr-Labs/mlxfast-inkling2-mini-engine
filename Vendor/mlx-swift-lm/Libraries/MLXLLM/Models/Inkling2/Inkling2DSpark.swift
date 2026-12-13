@@ -568,6 +568,7 @@ public final class Inkling2DSparkModel: Module {
 
     private static let q2Hoist = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_Q2_HOIST")
     private static let slcTouch = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_SLC_TOUCH")
+    private static let slcTouchR3 = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_TOUCH_R3")
     private static let slcTouchQKV = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_SLC_TOUCH_QKV")
     /// Fuse `addNorm` + `prepareAffQ4InputKernel` on `M=8` layers (`DARKBLOOM_INKLING2_DSPARK_FUSE_ADDNORM_PREP`, default ON).
     static let fuseAddNormPrepEnabled: Bool = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_FUSE_ADDNORM_PREP")
@@ -4708,7 +4709,9 @@ public final class Inkling2DSparkModel: Module {
 
     private func finalNorm(_ down: MLXArray, residual: MLXArray) -> MLXArray {
         let hidden = addNorm(down, residual, norm.weight, writeSum: false).0
-        guard canTouch(down, rows: 2), let prepared = shortlistTouchWeights else { return hidden }
+        guard canTouch(down, rows: 2) || (Self.slcTouchR3 && canTouch(down, rows: 3)),
+            let prepared = shortlistTouchWeights
+        else { return hidden }
         let touch = Inkling2CertifiedHead.touchDSparkShortlist(prepared.weights, after: down)
         // The hidden input carries the touch into Q3 without a dispatch. The normal
         // norm-to-consumer buffer barrier covers both producers on the concurrent encoder.

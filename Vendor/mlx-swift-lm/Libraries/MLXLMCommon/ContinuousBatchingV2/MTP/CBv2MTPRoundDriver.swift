@@ -959,6 +959,26 @@ final class CBv2MTPRoundDriver {
         return raw.flatMap(Int.init) ?? 3
     }()
 
+    /// Promote burst depth to 3 immediately after `burstThreshold` consecutive full rounds
+    /// (sequence `2, 2, 2, 3, ...` instead of `2, 2, 2, 2, 3, ...`) by optimistically drafting
+    /// `burstDepth(run + 1)` behind an in-flight round and slicing to 2 on a miss.
+    /// `DARKBLOOM_INKLING2_BURST_FAST_PROMOTE=0` restores the 1-round lag.
+    private static let burstFastPromote: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_BURST_FAST_PROMOTE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+
+    /// Partial burst recovery: on a 2-of-3 miss while already at/above `burstThreshold`,
+    /// keep `burstPlan = 2` for the next round but set `burstRun = burstThreshold - 1`
+    /// so one full depth-2 round immediately re-promotes to depth 3.
+    /// `DARKBLOOM_INKLING2_BURST_RECOVER=0` restores full reset to 0 on every miss.
+    private static let burstRecover: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_BURST_RECOVER"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+
     var usesBurstDepth: Bool {
         Self.burstThreshold >= 0 && CBv2MTPFastAdaptiveConfig.envAdaptiveDepth == nil
             && config.fixedDraftTokens == 3 && config.maxDraftTokens == 3
@@ -968,12 +988,10 @@ final class CBv2MTPRoundDriver {
             && EngineLoopV2.mtpLookupExtendK <= 3
     }
 
-    private static func burstDepth(_ run: Int) -> Int {
-        burstThreshold > 0 && run >= burstThreshold ? 3 : 2
-    }
-
-    func nextBurstDepth(for id: CBv2RequestID) -> Int {
-        Self.burstDepth(fastAdaptiveStates[id]?.burstRun ?? 0)
+    func nextBurstDepth(for id: CBv2RequestID, inFlightDrafted k: Int = 2) -> Int {
+        let state = fastAdaptiveStates[id] ?? CBv2MTPFastAdaptiveRequestState()
+        return state.nextBurstDepth(
+            inFlightDrafted: k, threshold: Self.burstThreshold, fastPromote: Self.burstFastPromote)
     }
 
     var usesFastAdaptiveDepth: Bool {
@@ -1036,9 +1054,11 @@ final class CBv2MTPRoundDriver {
         if usesBurstDepth {
             // The next draft is already in flight. On a miss consume only
             // its first two proposals. Never add a row the draft did not make.
-            let full = !endedByTruncation && draftedDepth >= 2 && acceptedDepth == draftedDepth
-            state.burstPlan = full ? Self.burstDepth(state.burstRun) : 2
-            state.burstRun = full ? state.burstRun + 1 : 0
+            state.observeBurst(
+                draftedDepth: draftedDepth, acceptedDepth: acceptedDepth,
+                endedByTruncation: endedByTruncation,
+                threshold: Self.burstThreshold, fastPromote: Self.burstFastPromote,
+                partialRecover: Self.burstRecover)
             fastAdaptiveStates[id] = state
             return
         }

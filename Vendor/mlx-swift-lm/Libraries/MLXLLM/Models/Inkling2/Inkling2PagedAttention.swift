@@ -89,6 +89,15 @@ public enum Inkling2PagedAttention {
         return found ? bits : 0
     }()
 
+    /// `DARKBLOOM_INKLING2_PREFILL_ATTN_OPT` (default 3; 0 = record): dense r8 prefill bit 0 = cross-tile
+    /// relative-bias Pass-2 carry (`prev_a0`), bit 1 = TG-staged `Q` (`4 KB`). Bit-identical.
+    nonisolated(unsafe) public static var prefillAttnOpt: Int = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_ATTN_OPT"],
+            let v = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines))
+        else { return 3 }
+        return v & 3
+    }()
+
     /// Inputs for fused `attentionPrep` + `fused8Body` decode/verify attention (`KS == 4`, `L <= 4`).
     public struct FusedPrepInputs {
         public let products: MLXArray
@@ -701,6 +710,7 @@ public enum Inkling2PagedAttention {
             combinePrefillValueStages: densePrefill && tokenMajor && dtype == .bfloat16
                 && headDim == 128 && gqa == 3 && densePrefillValueStagesEnabled,
             prefillGrid: densePrefill && prefillReg8 ? Self.prefillAttnGrid : 0,
+            prefillOpt: densePrefill && prefillReg8 ? Self.prefillAttnOpt : 0,
             u4Opt: (pass == .fused || pass == .split) && passPSUB == 8 ? (Self.fused8U4Opt & 1) : 0)
         if pass == .fused {
             let (counters, states) = plan.workspace.buffers(
@@ -1233,6 +1243,8 @@ public enum Inkling2PagedAttention {
         var combinePrefillValueStages: Bool = false
         /// Dense r8 prefill: the `prefillAttnGrid` bits applied to its source.
         var prefillGrid: Int = 0
+        /// Dense r8 prefill: `prefillAttnOpt` bits (1 = cross-tile bias carry, 2 = TG-staged Q).
+        var prefillOpt: Int = 0
         var u4Opt: Int = 0
         var prep: PrepVariant? = nil
 
@@ -1261,6 +1273,7 @@ public enum Inkling2PagedAttention {
                     ("NS", prefillSimdgroups), ("REL", extent), ("DREL", relativeWidth),
                     ("BIAS", 1), ("HAS_WRITE", write), ("TM", tokenMajor),
                     ("DENSE_PREFILL", densePrefill), ("PREFILL_REG8", prefillReg8),
+                    ("PREFILL_OPT", prefillOpt),
                 ]
             }
             if pass == .fusedPrep, let p = prep {
@@ -1313,6 +1326,7 @@ public enum Inkling2PagedAttention {
                     + (prefillReg8 ? "_r8" : "")
                     + (combinePrefillValueStages ? "_pv_stage" : "")
                     + (prefillGrid & 1 != 0 ? "_qb" : "") + (prefillGrid & 2 != 0 ? "_ve" : "")
+                    + (prefillOpt != 0 ? "_po\(prefillOpt)" : "")
                     + (u4Opt != 0 ? "_u\(u4Opt)" : "")
             }
         }
