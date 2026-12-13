@@ -2066,14 +2066,16 @@ const uint wrow0 = uint(first0) + fm;
 constexpr uint STEP_BITS = NSB <= 10 * SK ? 3u : (NSB <= 16 * SK ? 2u : 1u);
 constexpr uint SEARCH_TAG = (1u << STEP_BITS) - 1u;
 uint em = escMask[gtile * SK + ks];
-constexpr int O_STRIDE = O_COMPACT ? 48 : 128;
+constexpr bool O_WAVE = O_COMPACT && OHOIST && PAREPI && SK == 8;
+// W11_O_SWIZZLE: bank-conflict-free SEG_COMPACT == 2 partial tile for O_WAVE (0-ULP).
+constexpr bool O_C2 = O_SWZ && PAREPI && O_WAVE;
+constexpr int O_STRIDE = O_C2 ? 64 : (O_COMPACT ? 48 : 128);
 constexpr int O_ROW_STEP = O_COMPACT ? 16 : 1;
-threadgroup float buf[SK * O_STRIDE];
+alignas(O_C2 ? 16 : 4) threadgroup float buf[SK * O_STRIDE];
 // OHOIST: the epilogue's conv weights, residual and conv-state reads, issued before the K loop.
 float4 oh_c4 = float4(0.0f);
 float oh_hv = 0.0f;
 bfloat oh_hh[3] = {bfloat(0), bfloat(0), bfloat(0)};
-constexpr bool O_WAVE = O_COMPACT && OHOIST && PAREPI && SK == 8;
 const int outCh = int(lane & 7u);
 const int token = int(lane >> 3u);
 const int waveN = first0 + 8 * ks + outCh;
@@ -2153,7 +2155,13 @@ if (ks < NSB) {
     }
 }
 threadgroup float* mine = buf + ks * O_STRIDE;
-if constexpr (O_COMPACT) {
+if constexpr (O_C2) {
+    if (fn < 4u) {
+        const uint at = fm * 4u + fn;
+        *((threadgroup float2*)(mine + at)) = float2(a0.thread_elements()[0], a0.thread_elements()[1]);
+        *((threadgroup float2*)(mine + (at ^ 2u) + 32u)) = float2(a1.thread_elements()[0], a1.thread_elements()[1]);
+    }
+} else if constexpr (O_COMPACT) {
     // Keep the three token columns, with adjacent channels for the parallel
     // convolution. Each lane owns row fm and a pair of columns fn, fn + 1.
     if (fn < 4u) {
@@ -2176,7 +2184,7 @@ if constexpr (O_WAVE) {
     if (ks < 2) {
         bfloat cur = bfloat(0);
         if (token < lr) {
-            const int at = token * 16 + ks * 8 + outCh;
+            const int at = O_C2 ? ks * 32 + outCh * 4 + (token ^ (ks << 1)) : token * 16 + ks * 8 + outCh;
             float v = buf[at];
             #pragma unroll
             for (int s = 1; s < SK; ++s) v += buf[s * O_STRIDE + at];
@@ -2231,13 +2239,14 @@ if constexpr (O_WAVE) {
             if (q < 3) {
                 hh[j] = OHOIST ? oh_hh[j] : ap[eb + q * aps1];
             } else {
-                const int atq = baseAt + ((r - t) + (q - 3)) * O_ROW_STEP;
+                const int rq = (r - t) + (q - 3);
+                const int atq = O_C2 ? h * 32 + nl * 4 + (rq ^ (h << 1)) : baseAt + rq * O_ROW_STEP;
                 float vq = buf[atq];
                 for (int s = 1; s < SK; s++) vq += buf[s * O_STRIDE + atq];
                 hh[j] = static_cast<bfloat>(vq);
             }
         }
-        const int at = baseAt + r * O_ROW_STEP;
+        const int at = O_C2 ? h * 32 + nl * 4 + (r ^ (h << 1)) : baseAt + r * O_ROW_STEP;
         float v = buf[at];
         for (int s = 1; s < SK; s++) v += buf[s * O_STRIDE + at];
         const bfloat h3 = static_cast<bfloat>(v);
@@ -2537,6 +2546,15 @@ public enum Inkling2BytesProjection {
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_OPROJ_PAR_ROWS"] != "0"
     private static let oProjCompact =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_O_COMPACT"] != "0"
+    /// `DARKBLOOM_INKLING2_W11_O_SWIZZLE` (default 1): `O_WAVE` uses bank-conflict-free `O_C2` partial tile (0-ULP).
+    private static let oProjSwizzle =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_W11_O_SWIZZLE"] != "0"
+    /// `DARKBLOOM_INKLING2_FUSE_QKV_TOUCH` (default 1): fuses target QKV `slcTouch` into the norm/scale producer (0-ULP).
+    static let fuseQkvTouchEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FUSE_QKV_TOUCH"] != "0"
+    /// `DARKBLOOM_INKLING2_FUSE_O_TOUCH` (default 1): fuses target O-proj `slcTouch` into `attendFusedPrep` (0-ULP).
+    static let fuseOTouchEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FUSE_O_TOUCH"] != "0"
     /// `DARKBLOOM_INKLING2_OPROJ_EPI_HOIST` (default 1): the parallel epilogue's conv weights,
     /// residual and conv-state reads are issued before the K loop. Same values: same bits. 0 = record.
     static let oProjEpilogueHoist =
@@ -2600,6 +2618,15 @@ public enum Inkling2BytesProjection {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SLC_TOUCH_TGS"]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return max(1, min(raw.flatMap(Int.init) ?? 16, 128))
+    }()
+
+    /// `INK2_TARGET_SLC_STRIDE=1|2|4|8` (default `8`): 128-byte SLC cache-line stride for target
+    /// QKV / O-projection / certified-head touches (cuts 192+ MiB/round redundant shader loads by 8x, 0-ULP).
+    static let targetSlcStride: Int = {
+        let raw = ProcessInfo.processInfo.environment["INK2_TARGET_SLC_STRIDE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let raw, let n = Int(raw), [1, 2, 4, 8].contains(n) { return n }
+        return 8
     }()
 
     /// `DARKBLOOM_INKLING2_SLC_DSPARK_MB`: MB of DSpark O-proj + MLP weights to pre-load during
@@ -3031,11 +3058,8 @@ public enum Inkling2BytesProjection {
             self.planes = planes
         }
 
-        func product(_ pairs: MLXArray, touch: (bytes: Int, orderDep: MLXArray)?) -> MLXArray? {
-            guard projectionPairsEnabled, pairs.dtype == .bfloat16, pairs.ndim == 3,
-                pairs.dim(0) == planes, pairs.dim(1) == 4, pairs.dim(2) == spec.k
-            else { return nil }
-            let bound: Binding? = lock.withLock {
+        private func resolveBinding() -> Binding? {
+            lock.withLock {
                 if let binding, binding.matches(spec.segments) { return binding }
                 binding = nil
                 for i in spec.segments.indices {
@@ -3061,9 +3085,25 @@ public enum Inkling2BytesProjection {
                 binding = result
                 return result
             }
-            guard let bound else { return nil }
+        }
+
+        func touchTile() -> MLXArray? {
+            projectionPairsEnabled ? resolveBinding()?.tile : nil
+        }
+
+        func product(
+            _ pairs: MLXArray, touch: (bytes: Int, orderDep: MLXArray)?, preFusedDep: MLXArray? = nil
+        ) -> MLXArray? {
+            guard projectionPairsEnabled, pairs.dtype == .bfloat16, pairs.ndim == 3,
+                pairs.dim(0) == planes, pairs.dim(1) == 4, pairs.dim(2) == spec.k,
+                let bound = resolveBinding()
+            else { return nil }
             var args = [pairs, pairs, pairs] + bound.bankInputs + [Inkling2Kernels.liveRowsScalar()]
-            if let touch, let dep = slcTouch(bound.tile, byteCount: touch.bytes, orderDep: touch.orderDep) {
+            if let preFusedDep {
+                args.append(preFusedDep)
+                return bound.launchWithTouch(args)[0]
+            }
+            if let touch, let dep = slcTouch(bound.tile, byteCount: touch.bytes, orderDep: touch.orderDep, strideOverride: targetSlcStride) {
                 args.append(dep)
                 return bound.launchWithTouch(args)[0]
             }
@@ -3338,6 +3378,7 @@ public enum Inkling2BytesProjection {
                 | (parRows ? 1 << 23 : 0)
                 | (prepacked ? 1 << 24 : 0)
                 | (oProjEpilogueHoist ? 1 << 25 : 0)
+                | (oProjSwizzle ? 1 << 26 : 0)
             let key = LaunchKey(
                 kind: hasTouch ? 18 : 11, k: k, rows: rows, total: n, base: bank.base, sk: sk,
                 sizesHash: pntot, sourcesHash: offset, flags: flags)
@@ -3356,6 +3397,7 @@ public enum Inkling2BytesProjection {
                         ("BOUNDARY", boundary), ("CAP", capture), ("PREGATED", pregated),
                         ("PREPACKED", prepacked), ("OHOIST", oProjEpilogueHoist),
                         ("O_COMPACT", compact),
+                        ("O_SWZ", oProjSwizzle && parRows && compact && oProjEpilogueHoist),
                     ],
                     grid: (tiles * 32 * sk, 1, 1), threadGroup: (32 * sk, 1, 1),
                     outputShapes: [[rows, n], [outStateRows, 3, n]],

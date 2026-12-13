@@ -3952,29 +3952,38 @@ public final class EngineLoopV2: @unchecked Sendable {
     func eagerCacheInnerState(_ caches: [CBv2AttendingLayerCache]) -> [MLXArray] {
         var result: [MLXArray] = []
         result.reserveCapacity(8)
-        var seen = Set<ObjectIdentifier>()
-        seen.reserveCapacity(8)
+        var seen: Set<ObjectIdentifier>? = nil
+        @inline(__always)
+        func appendUnique(_ inner: [MLXArray]) {
+            guard !inner.isEmpty else { return }
+            if inner.count == 1, result.count < 8, seen == nil {
+                let root = inner[0]
+                if !result.contains(where: { $0 === root }) { result.append(root) }
+                return
+            }
+            if seen == nil {
+                var s = Set<ObjectIdentifier>()
+                s.reserveCapacity(max(8, result.count + inner.count))
+                for arr in result { s.insert(ObjectIdentifier(arr)) }
+                seen = s
+            }
+            for arr in inner where seen!.insert(ObjectIdentifier(arr)).inserted {
+                result.append(arr)
+            }
+        }
         if let bank = cacheProvider as? CBv2LayerCacheBank,
             let kvs = bank.kvCaches, kvs.count == caches.count
         {
             for kv in kvs {
-                let inner = kv.innerState()
-                for arr in inner where seen.insert(ObjectIdentifier(arr)).inserted {
-                    result.append(arr)
-                }
+                appendUnique(kv.innerState())
             }
             return result
         }
         for cache in caches {
             if let paged = cache as? PagedLayerCache {
-                let inner = paged.innerState()
-                for arr in inner where seen.insert(ObjectIdentifier(arr)).inserted {
-                    result.append(arr)
-                }
-            } else if let inner = (cache as? KVCache)?.innerState(), !inner.isEmpty {
-                for arr in inner where seen.insert(ObjectIdentifier(arr)).inserted {
-                    result.append(arr)
-                }
+                appendUnique(paged.innerState())
+            } else if let inner = (cache as? KVCache)?.innerState() {
+                appendUnique(inner)
             }
         }
         return result

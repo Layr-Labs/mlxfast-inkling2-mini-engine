@@ -1289,9 +1289,43 @@ extension Inkling2Kernels {
         }
         """
 
-    private static func mixKernel(convolved: Bool, gates: Bool, projectionPairs: Bool = false, hoist: Bool = false, deferLiveRows: Bool = false) -> MLXFast.MLXFastKernel {
+    private static let qkvTouchPrefix = """
+        if (threadgroup_position_in_grid.z != 0u) {
+            const uint tg = (threadgroup_position_in_grid.z - 1u) * uint(ROWS * NY)
+                + threadgroup_position_in_grid.y * uint(ROWS) + threadgroup_position_in_grid.x;
+            if (tg < 4u) {
+                const device uint4* src = reinterpret_cast<const device uint4*>(touchBuf);
+                const uint gid = tg * 1024u + thread_index_in_threadgroup;
+                constexpr uint stride = 4096u;
+                uint acc0 = 0u, acc1 = 0u, acc2 = 0u, acc3 = 0u;
+                uint i = gid;
+                const uint end = uint(TOUCH_NVEC4);
+                for (; i + stride * 3u < end; i += stride * 4u) {
+                    const uint4 v0 = src[i * uint(TOUCH_STRIDE)];
+                    const uint4 v1 = src[(i + stride) * uint(TOUCH_STRIDE)];
+                    const uint4 v2 = src[(i + stride * 2u) * uint(TOUCH_STRIDE)];
+                    const uint4 v3 = src[(i + stride * 3u) * uint(TOUCH_STRIDE)];
+                    acc0 ^= v0.x ^ v0.y ^ v0.z ^ v0.w;
+                    acc1 ^= v1.x ^ v1.y ^ v1.z ^ v1.w;
+                    acc2 ^= v2.x ^ v2.y ^ v2.z ^ v2.w;
+                    acc3 ^= v3.x ^ v3.y ^ v3.z ^ v3.w;
+                }
+                for (; i < end; i += stride) {
+                    const uint4 v = src[i * uint(TOUCH_STRIDE)];
+                    acc0 ^= v.x ^ v.y ^ v.z ^ v.w;
+                }
+                const uint acc = simd_xor((acc0 ^ acc1) ^ (acc2 ^ acc3));
+                if (thread_index_in_simdgroup == 0u) {
+                    touchOut[tg * 32u + simdgroup_index_in_threadgroup] = acc;
+                }
+            }
+            return;
+        }
+        """
+
+    private static func mixKernel(convolved: Bool, gates: Bool, projectionPairs: Bool = false, hoist: Bool = false, deferLiveRows: Bool = false, touch: Bool = false) -> MLXFast.MLXFastKernel {
         let partialInputs = convolved ? ["a", "ap", "cw", "hid"] : ["p"]
-        let outputs = (gates ? ["pre", "hg"] : ["out"]) + (convolved ? ["res", "an"] : []) + (projectionPairs ? ["packedX"] : [])
+        let outputs = (gates ? ["pre", "hg"] : ["out"]) + (convolved ? ["res", "an"] : []) + (projectionPairs ? ["packedX"] : []) + (touch ? ["touchOut"] : [])
         var head = mixPartial
         var body = mixOnceEnabled ? mixBodyOnce : mixBody
         var tail = gates ? mixGatePrep : (mixOnceEnabled ? mixNormsOnce : mixNorms)
@@ -1354,12 +1388,12 @@ extension Inkling2Kernels {
                 """
         }
         return MLXFast.metalKernel(
-            name: "inkling2_layer_mix_\(convolved ? "conv" : "given")_\(gates ? "gates" : "norms")" + (projectionPairs ? "_pairs" : "") + (hoist ? (deferLiveRows ? "_h2" : "_h") : ""),
+            name: "inkling2_layer_mix_\(convolved ? "conv" : "given")_\(gates ? "gates" : "norms")" + (projectionPairs ? "_pairs" : "") + (hoist ? (deferLiveRows ? "_h2" : "_h") : "") + (touch ? "_touch" : ""),
             inputNames: partialInputs + [
                 "b0", "b1", "b2", "b3", "b4", "b5", "qy", "nw0", "nw1", "nw2", "m", "prm",
-            ] + (convolved ? ["lp", "liveRows"] : ["liveRows"]),
+            ] + (convolved ? ["lp", "liveRows"] : ["liveRows"]) + (touch ? ["touchBuf"] : []),
             outputNames: outputs,
-            source: head + pre + (convolved ? mixPartialConvolved : mixPartialGiven) + body + tail,
+            source: (touch ? qkvTouchPrefix + "\n" : "") + head + pre + (convolved ? mixPartialConvolved : mixPartialGiven) + body + tail,
             header: rowHeader + (projectionPairs ? "\n" + projectionPairHeader : ""),
             // The post-attention mix reads its conv state (a column view of the
             // packed state) and the messages through strides; every other input
@@ -1372,6 +1406,12 @@ extension Inkling2Kernels {
     private static let pairedProjectionMixHoistV2Kernel = mixKernel(convolved: false, gates: false, projectionPairs: true, hoist: true, deferLiveRows: true)
     private static let givenNormsMixHoistKernel = mixKernel(convolved: false, gates: false, hoist: true)
     private static let givenNormsMixHoistV2Kernel = mixKernel(convolved: false, gates: false, hoist: true, deferLiveRows: true)
+    private static let pairedProjectionMixTouchKernel = mixKernel(convolved: false, gates: false, projectionPairs: true, touch: true)
+    private static let pairedProjectionMixHoistTouchKernel = mixKernel(convolved: false, gates: false, projectionPairs: true, hoist: true, touch: true)
+    private static let pairedProjectionMixHoistV2TouchKernel = mixKernel(convolved: false, gates: false, projectionPairs: true, hoist: true, deferLiveRows: true, touch: true)
+    private static let givenNormsMixTouchKernel = mixKernel(convolved: false, gates: false, touch: true)
+    private static let givenNormsMixHoistTouchKernel = mixKernel(convolved: false, gates: false, hoist: true, touch: true)
+    private static let givenNormsMixHoistV2TouchKernel = mixKernel(convolved: false, gates: false, hoist: true, deferLiveRows: true, touch: true)
 
     private static let mixKernels: [[MLXFast.MLXFastKernel]] = [
         [mixKernel(convolved: false, gates: false), mixKernel(convolved: false, gates: true)],
@@ -2544,6 +2584,9 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
             if constexpr (PACK_PLAN && ROWS == 3 && TOPK == 8) {
                 const uint left = uint(i_off) & ~1u;
                 pairWidth = left < c1 ? 3u : (left < c1 + c2 ? 2u : 1u);
+            } else if constexpr (PACK_PLAN && ROWS == 4) {
+                const uint left = uint(i_off) & ~1u;
+                pairWidth = left < c0 ? 4u : (left < c0 + c1 ? 3u : (left < c0 + c1 + c2 ? 2u : 1u));
             }
         } else {
             const int act = cnt > 0 ? 1 : 0;
@@ -2566,12 +2609,21 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
             if (tid < E && cnt > 0) {
                 uint mm = m0;
                 const uint p0 = ctz(mm); mm &= mm - 1u;
-                constexpr bool sharedWidth = ROWS == 3 && TOPK == 8;
-                const uint pad = sharedWidth ? p0 : 0u;
-                const uint p1 = (mm != 0u) ? ctz(mm) : pad; mm &= mm - 1u;
-                const uint p2 = (mm != 0u) ? ctz(mm) : pad;
-                items[i_off] = int(uint(tid) | (uint(cnt) << 7u) | (p0 << 9u) | (p1 << 14u)
-                    | (p2 << 19u) | (sharedWidth ? (pairWidth << 24u) : 0u));
+                if constexpr (ROWS == 4) {
+                    // W4: 7-bit expert | 3-bit count | 4 x 5-bit pair (p0 pads) | 2-bit DT16 width - 1.
+                    const uint p1 = (mm != 0u) ? ctz(mm) : p0; mm &= mm - 1u;
+                    const uint p2 = (mm != 0u) ? ctz(mm) : p0; mm &= mm - 1u;
+                    const uint p3 = (mm != 0u) ? ctz(mm) : p0;
+                    items[i_off] = int(uint(tid) | (uint(cnt) << 7u) | (p0 << 10u) | (p1 << 15u)
+                        | (p2 << 20u) | (p3 << 25u) | ((pairWidth - 1u) << 30u));
+                } else {
+                    constexpr bool sharedWidth = ROWS == 3 && TOPK == 8;
+                    const uint pad = sharedWidth ? p0 : 0u;
+                    const uint p1 = (mm != 0u) ? ctz(mm) : pad; mm &= mm - 1u;
+                    const uint p2 = (mm != 0u) ? ctz(mm) : pad;
+                    items[i_off] = int(uint(tid) | (uint(cnt) << 7u) | (p0 << 9u) | (p1 << 14u)
+                        | (p2 << 19u) | (sharedWidth ? (pairWidth << 24u) : 0u));
+                }
             }
             for (int row = nitems + tid; row < ITEMS; row += NT) {
                 items[row] = 0;
@@ -2904,6 +2956,10 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
     private static let pairedProjectionScaleKernel = gateTailScaleReduce(projectionPairs: true)
     private static let gateTailScaleReduceHoistKernel = gateTailScaleReduce(projectionPairs: false, hoist: true)
     private static let pairedProjectionScaleHoistKernel = gateTailScaleReduce(projectionPairs: true, hoist: true)
+    private static let gateTailScaleReduceTouchKernel = gateTailScaleReduce(projectionPairs: false, touch: true)
+    private static let pairedProjectionScaleTouchKernel = gateTailScaleReduce(projectionPairs: true, touch: true)
+    private static let gateTailScaleReduceHoistTouchKernel = gateTailScaleReduce(projectionPairs: false, hoist: true, touch: true)
+    private static let pairedProjectionScaleHoistTouchKernel = gateTailScaleReduce(projectionPairs: true, hoist: true, touch: true)
 
     /// `DARKBLOOM_INKLING2_SCALE_NW_FIRST` (default 1): `inkling2_gate_tail_scale_reduce(_pairs)`
     /// reads each thread's norm weights (an input) with its `vals` before the row sum instead of
@@ -2913,7 +2969,7 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
     static let scaleReduceNwFirst =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SCALE_NW_FIRST"] != "0"
 
-    private static func gateTailScaleReduce(projectionPairs: Bool, hoist: Bool = false) -> MLXFast.MLXFastKernel {
+    private static func gateTailScaleReduce(projectionPairs: Bool, hoist: Bool = false, touch: Bool = false) -> MLXFast.MLXFastKernel {
         let baseSrc = """
 constexpr int NT = 1024, NSGP = NT / 32, EPT = (H + NT - 1) / NT;
 threadgroup float red[NSGP + 1];
@@ -3009,10 +3065,10 @@ for (int i = 0; i < EPT; i++) {
                 "const T value = static_cast<T>(float(nv[i]) * (vs[i] * scale));")
         }
         return MLXFast.metalKernel(
-            name: "inkling2_gate_tail_scale_reduce" + (projectionPairs ? "_pairs" : "") + (hoist ? "_h" : ""),
-            inputNames: ["vals", "nw0", "nw1", "nw2", "prm", "liveRows"],
-            outputNames: projectionPairs ? ["out", "packedX"] : ["out"],
-            source: (projectionPairs ? "#define INK2_PROJECTION_PAIRS 1\n" : "") + bodySrc,
+            name: "inkling2_gate_tail_scale_reduce" + (projectionPairs ? "_pairs" : "") + (hoist ? "_h" : "") + (touch ? "_touch" : ""),
+            inputNames: ["vals", "nw0", "nw1", "nw2", "prm", "liveRows"] + (touch ? ["touchBuf"] : []),
+            outputNames: (projectionPairs ? ["out", "packedX"] : ["out"]) + (touch ? ["touchOut"] : []),
+            source: (projectionPairs ? "#define INK2_PROJECTION_PAIRS 1\n" : "") + (touch ? qkvTouchPrefix + "\n" : "") + bodySrc,
             header: rowHeader + (projectionPairs ? "\n" + projectionPairHeader : ""))
     }
 
@@ -3789,7 +3845,9 @@ extension Inkling2Kernels {
         messages: MLXArray?, msg0: Int, eps: Float, dtype: DType, rows: Int, hidden: Int,
         capture: Bool = false, flatWeight: MLXArray? = nil, convKernel: Int? = nil,
         epsParams: MLXArray? = nil, tokensParams: MLXArray? = nil, launchCache: LocalLaunchCache? = nil,
-        onProjectionPairs: ((MLXArray) -> Void)? = nil
+        onProjectionPairs: ((MLXArray) -> Void)? = nil,
+        qkvTouch: (tile: MLXArray, bytes: Int, stride: Int)? = nil,
+        onQkvTouchDep: ((MLXArray) -> Void)? = nil
     ) -> [MLXArray] {
         let s = blocks.count + 1, nq = queries.map { $0.ndim == 1 ? 1 : $0.dim(0) } ?? 0, nn = norms.count
         let splitQ = convolved == nil && !gates && nq == 3 && nn == 3
@@ -3797,22 +3855,32 @@ extension Inkling2Kernels {
         let gateInputType: DType = referenceRounding ? dtype : .float32
         let ks = convKernel ?? convolved?.weight.dim(-1) ?? 0
         let pairs = onProjectionPairs != nil && convolved == nil && !gates && rows == 3 && dtype == .bfloat16 && hidden % 32 == 0
+        let touchNV4 = (convolved == nil && !gates && qkvTouch != nil)
+            ? min(qkvTouch!.tile.nbytes / 16, qkvTouch!.bytes / 16) / max(1, qkvTouch!.stride) : 0
+        let hasTouch = touchNV4 > 0
+        let ny = splitQ ? nn : 1
+        let extraZ = hasTouch ? (4 + rows * ny - 1) / (rows * ny) : 0
         let mixHoist = (skHoist & 32) != 0 && convolved == nil && !gates
         let mixHoistV2 = mixHoist && (skHoist & 64) != 0
-        let kernel = mixHoistV2 ? (pairs ? pairedProjectionMixHoistV2Kernel : givenNormsMixHoistV2Kernel)
-            : mixHoist ? (pairs ? pairedProjectionMixHoistKernel : givenNormsMixHoistKernel)
-            : pairs ? pairedProjectionMixKernel : mixKernels[convolved == nil ? 0 : 1][gates ? 1 : 0]
+        let kernel = hasTouch
+            ? (mixHoistV2 ? (pairs ? pairedProjectionMixHoistV2TouchKernel : givenNormsMixHoistV2TouchKernel)
+                : mixHoist ? (pairs ? pairedProjectionMixHoistTouchKernel : givenNormsMixHoistTouchKernel)
+                : pairs ? pairedProjectionMixTouchKernel : givenNormsMixTouchKernel)
+            : (mixHoistV2 ? (pairs ? pairedProjectionMixHoistV2Kernel : givenNormsMixHoistV2Kernel)
+                : mixHoist ? (pairs ? pairedProjectionMixHoistKernel : givenNormsMixHoistKernel)
+                : pairs ? pairedProjectionMixKernel : mixKernels[convolved == nil ? 0 : 1][gates ? 1 : 0])
         var key = LaunchKey(kernel: 30, dtype: dtype, weightType: normType, a: hidden, b: rows)
         key.c = s * 1000 + nq * 100 + nn * 10 + msg0
         key.d = (convolved == nil ? 0 : 1) + (gates ? 2 : 0) + (convolved?.boundary == true ? 4 : 0)
             + (partialType == .float32 ? 8 : 0) + (capture ? 16 : 0) + (splitQ ? 32 : 0) + (pairs ? 64 : 0)
         key.e = (convolved?.tokens ?? 0) + 1000 * ks
-        key.f = (messageType == .float32 ? 0 : messageType == .bfloat16 ? 1 : 2) + (mixHoistV2 ? (2 << 20) : (mixHoist ? (1 << 20) : 0))
+        key.f = (messageType == .float32 ? 0 : messageType == .bfloat16 ? 1 : 2)
+            + (mixHoistV2 ? (2 << 20) : (mixHoist ? (1 << 20) : 0)) + (hasTouch ? (1 << 22) : 0)
         let launch = (launchCache ?? LocalLaunchCache.current).launch(key) {
             let outs = (gates ? [[nn, rows, 2 * hidden], [nn, rows, hidden]] : [[nn, rows, hidden]])
                 + (convolved.map { [[rows, hidden], [capture ? rows : rows / $0.tokens, $0.state.dim(1), hidden]] } ?? [])
-                + (pairs ? [[nn, 4, hidden]] : [])
-            let oTypes: [DType] = (gates ? [gateInputType, .float32] : [dtype]) + (convolved == nil ? [] : [.float32, dtype]) + (pairs ? [dtype] : [])
+                + (pairs ? [[nn, 4, hidden]] : []) + (hasTouch ? [[128]] : [])
+            let oTypes: [DType] = (gates ? [gateInputType, .float32] : [dtype]) + (convolved == nil ? [] : [.float32, dtype]) + (pairs ? [dtype] : []) + (hasTouch ? [.uint32] : [])
             var t: [(String, any KernelTemplateArg)] = [
                 ("T", dtype), ("NWT", normType), ("H", hidden), ("S", s),
                 ("NQ", splitQ ? 1 : nq), ("NN", splitQ ? 1 : nn),
@@ -3821,17 +3889,22 @@ extension Inkling2Kernels {
             if convolved == nil && !gates { t.append(("SPLIT_Q", splitQ)) }
             if let c = convolved { t += [("KS", ks), ("LC", c.tokens == 1 ? 1 : 0), ("RR", referenceRounding), ("BOUNDARY", c.boundary), ("CAP", capture)] }
             else { t.append(("PT", partialType)) }
-            return kernel.prepare(template: t, grid: (rowThreads * rows, splitQ ? nn : 1, 1), threadGroup: (rowThreads, 1, 1), outputShapes: outs, outputDTypes: oTypes)
+            if hasTouch, let qkvTouch {
+                t += [("ROWS", rows), ("NY", ny), ("TOUCH_NVEC4", touchNV4), ("TOUCH_STRIDE", max(1, qkvTouch.stride))]
+            }
+            return kernel.prepare(template: t, grid: (rowThreads * rows, ny, 1 + extraZ), threadGroup: (rowThreads, 1, 1), outputShapes: outs, outputDTypes: oTypes)
         }
         let dT = layerConstants.dummy(dtype), dF = layerConstants.dummy(.float32), ln = nn - 1
         var inp: [MLXArray] = convolved.map { [$0.a, $0.state, flatWeight ?? $0.weight.reshaped(-1), $0.hidden] } ?? [partial!]
-        inp.reserveCapacity(convolved == nil ? 14 : 18)
+        inp.reserveCapacity(convolved == nil ? 15 : 18)
         for i in 0 ..< 6 { inp.append(i < blocks.count ? blocks[i] : dT) }
         inp += [queries ?? dF, norms[0], norms[min(1, ln)], norms[min(2, ln)], messages ?? dF, epsParams ?? layerConstants.param(eps)]
         if let c = convolved { inp.append(tokensParams ?? layerConstants.tokenCount(c.tokens)) }
         inp.append(liveRowsScalar(allowSkip: rows > 1))
+        if hasTouch, let qkvTouch { inp.append(qkvTouch.tile) }
         let values = launch(inp)
         if pairs { onProjectionPairs?(values[1]) }
+        if hasTouch { onQkvTouchDep?(values.last!) }
         return values
     }
 
@@ -3880,7 +3953,9 @@ extension Inkling2Kernels {
         precomputedFG: (arrays: [MLXArray], dtype: DType, rank: Int)? = nil,
         epsParams: MLXArray? = nil, launchCache: LocalLaunchCache? = nil,
         onProjectionPairs: ((MLXArray) -> Void)? = nil,
-        onVals: ((MLXArray) -> Void)? = nil
+        onVals: ((MLXArray) -> Void)? = nil,
+        qkvTouch: (tile: MLXArray, bytes: Int, stride: Int)? = nil,
+        onQkvTouchDep: ((MLXArray) -> Void)? = nil
     ) -> MLXArray? {
         guard gateTailCoalescedEnabled, rows >= 1, rows <= 8, (rows == 1 || gateTailSharedEnabled) else { return nil }
         let nn = gates.count, rank: Int, fg: [MLXArray], gateType: DType
@@ -3914,16 +3989,29 @@ extension Inkling2Kernels {
         var skey = LaunchKey(kernel: 62, dtype: dtype, weightType: norms[0].dtype, a: hidden, b: rows); skey.c = nn
         let pairs = onProjectionPairs != nil && rows == 3 && dtype == .bfloat16 && hidden % 32 == 0
         let scaleHoist = (skHoist & 16) != 0
-        skey.d = (pairs ? 1 : 0) + (scaleHoist ? 2 : 0)
+        let touchNV4 = qkvTouch.map { min($0.tile.nbytes / 16, $0.bytes / 16) / max(1, $0.stride) } ?? 0
+        let hasTouch = touchNV4 > 0
+        let extraZ = hasTouch ? (4 + rows * nn - 1) / (rows * nn) : 0
+        skey.d = (pairs ? 1 : 0) + (scaleHoist ? 2 : 0) + (hasTouch ? 4 : 0)
+        if hasTouch, let qkvTouch { skey.f = max(1, qkvTouch.stride) }
+        let scaleKernel = hasTouch
+            ? (scaleHoist ? (pairs ? pairedProjectionScaleHoistTouchKernel : gateTailScaleReduceHoistTouchKernel)
+                          : (pairs ? pairedProjectionScaleTouchKernel : gateTailScaleReduceTouchKernel))
+            : (scaleHoist ? (pairs ? pairedProjectionScaleHoistKernel : gateTailScaleReduceHoistKernel)
+                          : (pairs ? pairedProjectionScaleKernel : gateTailScaleReduceKernel))
         let scaled = lc.launch(skey) {
-            (scaleHoist ? (pairs ? pairedProjectionScaleHoistKernel : gateTailScaleReduceHoistKernel)
-                        : (pairs ? pairedProjectionScaleKernel : gateTailScaleReduceKernel)).prepare(
-                template: [("T", dtype), ("NWT", norms[0].dtype), ("H", hidden)],
-                grid: (rowThreads * rows, nn, 1), threadGroup: (rowThreads, 1, 1),
-                outputShapes: [[nn, rows, hidden]] + (pairs ? [[nn, 4, hidden]] : []),
-                outputDTypes: pairs ? [dtype, dtype] : [dtype])
-        }([vals, norms[0], norms[min(1, ln)], norms[min(2, ln)], epsParams ?? layerConstants.param(eps), lrScalar])
+            var t: [(String, any KernelTemplateArg)] = [("T", dtype), ("NWT", norms[0].dtype), ("H", hidden)]
+            if hasTouch, let qkvTouch {
+                t += [("ROWS", rows), ("NY", nn), ("TOUCH_NVEC4", touchNV4), ("TOUCH_STRIDE", max(1, qkvTouch.stride))]
+            }
+            return scaleKernel.prepare(
+                template: t,
+                grid: (rowThreads * rows, nn, 1 + extraZ), threadGroup: (rowThreads, 1, 1),
+                outputShapes: [[nn, rows, hidden]] + (pairs ? [[nn, 4, hidden]] : []) + (hasTouch ? [[128]] : []),
+                outputDTypes: [dtype] + (pairs ? [dtype] : []) + (hasTouch ? [.uint32] : []))
+        }([vals, norms[0], norms[min(1, ln)], norms[min(2, ln)], epsParams ?? layerConstants.param(eps), lrScalar] + (hasTouch ? [qkvTouch!.tile] : []))
         if pairs { onProjectionPairs?(scaled[1]) }
+        if hasTouch { onQkvTouchDep?(scaled.last!) }
         return scaled[0]
     }
 
@@ -3949,7 +4037,7 @@ extension Inkling2Kernels {
         let slots = expertSlots(experts: experts, pairs: pairs)
         let descItems = (expertMoeR3Opt & 4) != 0
         let opg = fusedMlpRouterOPG
-        let packed = packPlan && rows <= 3 && topK == 8
+        let packed = packPlan && (rows <= 3 || (rows == 4 && w12Rows4FastEnabled)) && topK == 8
         var key = LaunchKey(kernel: 68, dtype: dtype, weightType: norm.dtype, a: hidden, b: rows, c: s * 1000 + nq * 100 + topK)
         key.d = slot + (descItems ? 4 : 0) + (packed ? 8 : 0)
         key.e = experts + 1000 * opg
@@ -4008,7 +4096,7 @@ extension Inkling2Kernels {
         let slots = expertSlots(experts: experts, pairs: pairs)
         let descItems = (expertMoeR3Opt & 4) != 0
         let opg = fusedMlpRouterOPG
-        let packed = packPlan && rows <= 3 && topK == 8
+        let packed = packPlan && (rows <= 3 || (rows == 4 && w12Rows4FastEnabled)) && topK == 8
         var key = LaunchKey(kernel: 65, dtype: dtype, weightType: norm.dtype, a: hidden, b: rows, c: s * 1000 + nq * 100 + topK)
         key.d = (convolved.boundary ? 1 : 0) + (capture ? 2 : 0) + (referenceRounding ? 4 : 0)
             + (convolved.tokens == 1 ? 8 : 0) + 16 * slot + (descItems ? 64 : 0) + (packed ? 128 : 0)
@@ -4092,7 +4180,7 @@ extension Inkling2Kernels {
         let slots = expertSlots(experts: experts, pairs: pairs)
         let descItems = (expertMoeR3Opt & 4) != 0
         let opg = fusedMlpRouterOPG
-        let packed = packPlan && rows <= 3 && topK == 8
+        let packed = packPlan && (rows <= 3 || (rows == 4 && w12Rows4FastEnabled)) && topK == 8
         var rkey = LaunchKey(kernel: 66, dtype: dtype, weightType: norm.dtype, a: hidden, b: rows, c: experts * 100 + topK)
         rkey.d = slot + (descItems ? 4 : 0) + (packed ? 8 : 0)
         rkey.e = opg
@@ -4388,6 +4476,17 @@ extension Inkling2Kernels {
             && Inkling2BytesProjection.slcTouchQkvMB > 0)
             ? (Inkling2BytesProjection.slcTouchQkvMB * 1024 * 1024) : 0
         var qkvSlcOrderDep: MLXArray? = nil
+        var qkvFusedTouchDep: MLXArray? = nil
+        let qkvDistinctHint = prep.mixNorms.count > 1 || prep.tailNorms.count > 1 || prep.inputNorms.count > 1
+        let qkvProjHint = qkvDistinctHint ? prep.projDistinct : prep.projShared
+        let qkvPairedHint = qkvDistinctHint ? prep.pairedDistinct : prep.pairedShared
+        let qkvFuseTile: MLXArray? = (qkvSlcBytes > 0 && Inkling2BytesProjection.fuseQkvTouchEnabled)
+            ? (qkvPairedHint?.touchTile()
+                ?? qkvProjHint.flatMap { Inkling2BytesProjection.cachedPreTile($0.segments.map(\.weight)) })
+            : nil
+        let qkvProducerTouch = qkvFuseTile.map {
+            (tile: $0, bytes: qkvSlcBytes, stride: Inkling2BytesProjection.targetSlcStride)
+        }
 
         var projectionPairs: MLXArray?
         let keepPairs: ((MLXArray) -> Void)?
@@ -4413,7 +4512,9 @@ extension Inkling2Kernels {
                 hg: fusedDown?[0] ?? prepOut[1], messages: msg, msg0: 0, norms: prep.tailNorms, eps: eps,
                 dtype: dtype, rows: rows, hidden: h, precomputedFG: prep.attnGateFG,
                 epsParams: prep.epsParams, launchCache: lc, onProjectionPairs: keepPairs,
-                onVals: qkvSlcBytes > 0 ? { qkvSlcOrderDep = $0 } : nil)
+                onVals: (qkvSlcBytes > 0 && qkvProducerTouch == nil) ? { qkvSlcOrderDep = $0 } : nil,
+                qkvTouch: qkvProducerTouch,
+                onQkvTouchDep: { qkvFusedTouchDep = $0 })
             {
                 normed = flatNormed
             } else {
@@ -4429,8 +4530,9 @@ extension Inkling2Kernels {
             normed = rowMix(
                 partial: flat, convolved: nil, blocks: blocks, queries: prep.attnQueryFP32, norms: prep.inputNorms,
                 gates: false, messages: nil, msg0: 0, eps: eps, dtype: dtype, rows: rows, hidden: h,
-                epsParams: prep.epsParams, launchCache: lc, onProjectionPairs: keepPairs)[0]
-            if qkvSlcBytes > 0 { qkvSlcOrderDep = flat }
+                epsParams: prep.epsParams, launchCache: lc, onProjectionPairs: keepPairs,
+                qkvTouch: qkvProducerTouch, onQkvTouchDep: { qkvFusedTouchDep = $0 })[0]
+            if qkvSlcBytes > 0 && qkvFusedTouchDep == nil { qkvSlcOrderDep = flat }
         }
         let distinct = normed.dim(0) > 1
         Inkling2Diagnostics.section?("inputs", [normed])
@@ -4446,15 +4548,17 @@ extension Inkling2Kernels {
         let pairedPlan = distinct ? prep.pairedDistinct : prep.pairedShared
         let products: MLXArray
         if let transformed { products = transformed }
-        else if let projectionPairs, let paired = pairedPlan?.product(projectionPairs, touch: qkvTouch) {
+        else if let projectionPairs, let paired = pairedPlan?.product(projectionPairs, touch: qkvTouch, preFusedDep: qkvFusedTouchDep) {
             products = paired
         } else {
             let viaScale = tailInputs.map { gateTailScale($0.partial, norms: $0.norms, eps: eps, dtype: dtype, rows: rows, hidden: h, epsParams: prep.epsParams, launchCache: lc) } ?? normed
             let inputs = distinct ? [plane(viaScale, 0), plane(viaScale, 1), plane(viaScale, 2)] : [plane(viaScale, 0)]
             guard let projSpec else { preconditionFailure("Inkling2 fused layer: projection shapes changed after the check") }
-            let qkvSlcDep = qkvTouch.flatMap { touch in
+            let qkvSlcDep: MLXArray? = qkvFusedTouchDep ?? qkvTouch.flatMap { touch in
                 Inkling2BytesProjection.cachedPreTile(projSpec.segments.map(\.weight)).flatMap {
-                    Inkling2BytesProjection.slcTouch($0, byteCount: touch.bytes, orderDep: touch.orderDep)
+                    Inkling2BytesProjection.slcTouch(
+                        $0, byteCount: touch.bytes, orderDep: touch.orderDep,
+                        strideOverride: Inkling2BytesProjection.targetSlcStride)
                 }
             }
             products = segmentedProduct(inputs, prepared: projSpec, dtype: dtype, rows: rows, outType: dtype, launchCache: lc, projectionPairs: projectionPairs, slcDep: qkvSlcDep)
@@ -4489,6 +4593,7 @@ extension Inkling2Kernels {
         let convOut: MLXArray
         var attPregated = false
         var attPrepacked = false
+        var fusedOTouchDep: MLXArray? = nil
         let postAttnPrevEarly = convSlot?.postAttention ?? state.convState(slot: slot, .postAttention) ?? MLXArray.zeros([b, convKernel - 1, h], dtype: dtype)
         // Pregate only when the fused oProj below is certain to take it (same predicate).
         let cachedOProjBank = (engine != nil && Inkling2Diagnostics.section == nil
@@ -4506,6 +4611,9 @@ extension Inkling2Kernels {
                 Inkling2BytesProjection.oProjPostAttnWillUsePre(
                     bank: $0, k: heads * headDim, n: attention.outputProjection.weight.dim(0))
             } ?? false)
+        let oProjSlcBytes = (rows >= 1 && rows <= 4 && engine != nil && Inkling2Diagnostics.section == nil
+            && Inkling2BytesProjection.slcTouchOProjMB > 0)
+            ? (Inkling2BytesProjection.slcTouchOProjMB * 1024 * 1024) : 0
         if Inkling2PagedAttention.fusedAttnPrepActive, let engine, let convSlot,
             convKernel == 4, l <= 4, rel <= Inkling2PagedAttention.maximumRelativeDim,
             Inkling2PagedAttention.supportedHeadDims.contains(headDim),
@@ -4523,6 +4631,11 @@ extension Inkling2Kernels {
                         referenceRounding: referenceRounding, capture: capture)
                     fp.gateOffset = pregateGO
                     fp.prepackOProj = oProjPrepack
+                    if Inkling2BytesProjection.fuseOTouchEnabled, oProjSlcBytes > 0 {
+                        fp.oProjTouch = cachedOProjBank?.packedPreTile
+                        fp.oProjTouchBytes = oProjSlcBytes
+                        fp.oProjTouchStride = Inkling2BytesProjection.targetSlcStride
+                    }
                     return fp
                 }(),
                 fallback: {
@@ -4545,6 +4658,7 @@ extension Inkling2Kernels {
             convOut = fusedRes.convState
             attPregated = fusedRes.gated
             attPrepacked = fusedRes.prepacked
+            fusedOTouchDep = fusedRes.oProjTouchDep
         } else {
             let prepared = runUnfusedPrep()
             if engine == nil {
@@ -4575,14 +4689,13 @@ extension Inkling2Kernels {
         let canPackPlan = b == 1 && convKernel == 4
             && canUsePackedPlan(dtype: dtype, rows: rows, experts: prep.gateUp.experts, topK: router.topK,
                                 gateUp: prep.gateUp, down: prep.downBank)
-        let oProjSlcBytes = (rows >= 1 && rows <= 4 && engine != nil && Inkling2Diagnostics.section == nil
-            && Inkling2BytesProjection.slcTouchOProjMB > 0)
-            ? (Inkling2BytesProjection.slcTouchOProjMB * 1024 * 1024) : 0
-        let oProjSlcDep: MLXArray? = (oProjSlcBytes > 0)
+        let oProjSlcDep: MLXArray? = fusedOTouchDep ?? ((oProjSlcBytes > 0)
             ? cachedOProjBank?.packedPreTile.flatMap {
-                Inkling2BytesProjection.slcTouch($0, byteCount: oProjSlcBytes, orderDep: products)
+                Inkling2BytesProjection.slcTouch(
+                    $0, byteCount: oProjSlcBytes, orderDep: products,
+                    strideOverride: Inkling2BytesProjection.targetSlcStride)
             }
-            : nil
+            : nil)
         var moeSlcDep: MLXArray? = nil
         let moeSlcActive = rows >= 2 && rows <= 4 && Inkling2Diagnostics.section == nil
             && Inkling2BytesProjection.slcMoeExp > 0

@@ -2882,7 +2882,7 @@ enum Inkling2PagedAttentionMetal {
             const uint tid = thread_position_in_threadgroup.x;
             const int b = (int)threadgroup_position_in_grid.y;
             const int z = (int)threadgroup_position_in_grid.z;
-            const int maxparts = (int)threadgroups_per_grid.z;
+            O_TOUCH_BLOCK
             const int nrows = (int)threadgroups_per_grid.y;
             const int L = prod_shape[0] / nrows;
             PAGES_DECL
@@ -3371,8 +3371,44 @@ extension Inkling2PagedAttentionMetal {
     /// partition per step, kept rolled (the record's step of two runs the same per-partition merges,
     /// `merge_partition_scalars` then `fma`, in the same order on the same values: same bits, 0.57 KB
     /// less kernel text on g17s).
-    static func fusedPrepBodyCS(bits: Int, directPrefix: Bool = false) -> String {
-        var b = fused8PrepBody
+    private static let oTouchDisjointBlock = """
+            const int maxparts = rowinfo[5];
+            if (z >= maxparts) {
+                const uint tg = uint(z - maxparts) * threadgroups_per_grid.x * threadgroups_per_grid.y
+                    + threadgroup_position_in_grid.y * threadgroups_per_grid.x
+                    + threadgroup_position_in_grid.x;
+                if (tg < 16u) {
+                    const device uint4* src = reinterpret_cast<const device uint4*>(oTouchBuf);
+                    const uint gid = tg * 256u + thread_position_in_threadgroup.x;
+                    constexpr uint stride = 4096u;
+                    uint acc0 = 0u, acc1 = 0u, acc2 = 0u, acc3 = 0u;
+                    uint i = gid;
+                    const uint end = uint(O_TOUCH_NVEC4);
+                    for (; i + stride * 3u < end; i += stride * 4u) {
+                        const uint4 v0 = src[i * uint(O_TOUCH_STRIDE)];
+                        const uint4 v1 = src[(i + stride) * uint(O_TOUCH_STRIDE)];
+                        const uint4 v2 = src[(i + stride * 2u) * uint(O_TOUCH_STRIDE)];
+                        const uint4 v3 = src[(i + stride * 3u) * uint(O_TOUCH_STRIDE)];
+                        acc0 ^= v0.x ^ v0.y ^ v0.z ^ v0.w;
+                        acc1 ^= v1.x ^ v1.y ^ v1.z ^ v1.w;
+                        acc2 ^= v2.x ^ v2.y ^ v2.z ^ v2.w;
+                        acc3 ^= v3.x ^ v3.y ^ v3.z ^ v3.w;
+                    }
+                    for (; i < end; i += stride) {
+                        const uint4 v = src[i * uint(O_TOUCH_STRIDE)];
+                        acc0 ^= v.x ^ v.y ^ v.z ^ v.w;
+                    }
+                    const uint acc = simd_xor((acc0 ^ acc1) ^ (acc2 ^ acc3));
+                    if (lane == 0u) oTouchOut[tg * 8u + sg] = acc;
+                }
+                return;
+            }
+            """
+
+    static func fusedPrepBodyCS(bits: Int, directPrefix: Bool = false, oTouch: Bool = false) -> String {
+        var b = fused8PrepBody.replacingOccurrences(
+            of: "O_TOUCH_BLOCK",
+            with: oTouch ? oTouchDisjointBlock : "const int maxparts = (int)threadgroups_per_grid.z;")
         if bits & 64 != 0 {
             // The final merge takes one partition per step (the record's step of two runs the same
             // per-partition merges in the same order).
