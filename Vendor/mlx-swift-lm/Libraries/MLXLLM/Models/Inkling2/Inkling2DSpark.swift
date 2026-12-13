@@ -446,7 +446,7 @@ public final class Inkling2DSparkModel: Module {
     private var kvCtxAllKind: Int = 0
     private var featureNormAll: MLXArray?
     private var kNormCtxAll: MLXArray?
-    private var shortlistTouchWeights: (head: Inkling2CertifiedHead, weights: Inkling2CertifiedHead.ShortlistQ3)?
+    private var shortlistTouchWeights: (head: Inkling2CertifiedHead, weights: Inkling2CertifiedHead.DSparkShortlistWeights)?
 
     /// In-memory quantized linear projection (group_size = 64): `fastKind == 4` (2-step LS affine Q4),
     /// `fastKind == 8` (zero-shuffle symmetric int8), or `fastKind == 0` (MLX affine Q4/Q8).
@@ -568,7 +568,10 @@ public final class Inkling2DSparkModel: Module {
 
     private static let q2Hoist = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_Q2_HOIST")
     private static let slcTouch = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_SLC_TOUCH")
+    private static let slcTouchR3 = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_TOUCH_R3")
     private static let slcTouchQKV = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_SLC_TOUCH_QKV")
+    /// Software prefetch for `markovContextSymQ6Kernel` at `S == 3` and `S == 4` (`DARKBLOOM_INKLING2_DSPARK_MARKOV_PF3`, default ON; 0-ULP).
+    private static let markovPF3Enabled = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_MARKOV_PF3")
     /// Fuse `addNorm` + `prepareAffQ4InputKernel` on `M=8` layers (`DARKBLOOM_INKLING2_DSPARK_FUSE_ADDNORM_PREP`, default ON).
     static let fuseAddNormPrepEnabled: Bool = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_FUSE_ADDNORM_PREP")
 
@@ -2080,6 +2083,10 @@ public final class Inkling2DSparkModel: Module {
     private static let sdpaNoKVStagingEnabled =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_NOSTG"] != "0"
 
+    /// Hoist `Q` lane operands (`bfloat2 q0...q7`) out of the KV tile loop in `sdpaPartKernel`
+    /// (`DARKBLOOM_INKLING2_DSPARK_SDPA_QHOIST=0` restores per-tile `qRowPtr` loads; default ON, 0-ULP).
+    private static let sdpaQHoistEnabled = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_SDPA_QHOIST")
+
     /// Fused FlashDecoding Stage 1 (`B = 1`, `Q_ROWS ∈ 2...8`, `BLOCK = 8`, `D = 128`, `2 * GQA`
     /// simdgroups splitting `D` in half; `DIRECT_KV` enables direct device `simdgroup_load` for
     /// 8-row-aligned KV tiles on M5/NAX: 78 GPR / 0 B spill on `g17s`; TG-staged 62 GPR on `g15d`).
@@ -2089,9 +2096,11 @@ public final class Inkling2DSparkModel: Module {
         outputNames: ["pOut", "pMax", "pSum"],
         source: """
         constexpr int D = 128, BLOCK = 8, BK = 16;
+        static_assert((D & 1) == 0);
         static_assert(!SEPARATE_PROBABILITIES || (DIRECT_KV && GQA == 3));
         static_assert(!LANE_OPERANDS || SEPARATE_PROBABILITIES);
         static_assert(!NO_KV_STAGING || LANE_OPERANDS);
+        static_assert(!Q_HOIST || LANE_OPERANDS);
         const uint tg = threadgroup_position_in_grid.x;
         const uint kvh = tg / uint(SPLIT_K), sp = tg % uint(SPLIT_K);
         const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
@@ -2122,6 +2131,14 @@ public final class Inkling2DSparkModel: Module {
         #undef OINIT
         if constexpr (!SEPARATE_PROBABILITIES) {
             threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        [[maybe_unused]] bfloat2 q0 = bfloat2(0), q1 = bfloat2(0), q2 = bfloat2(0), q3 = bfloat2(0);
+        [[maybe_unused]] bfloat2 q4 = bfloat2(0), q5 = bfloat2(0), q6 = bfloat2(0), q7 = bfloat2(0);
+        if constexpr (Q_HOIST) {
+            // `q` is row-contiguous with even `D = 128`, `dh * 64` even, `fn in {0, 2, 4, 6}` even -> 4-byte aligned.
+            const device bfloat2* qRow2 = (const device bfloat2*)qRowPtr;
+            q0 = qRow2[0];  q1 = qRow2[4];  q2 = qRow2[8];  q3 = qRow2[12];
+            q4 = qRow2[16]; q5 = qRow2[20]; q6 = qRow2[24]; q7 = qRow2[28];
         }
         for (int t0 = tStart; t0 < tEnd; t0 += BK) {
             const int tileLen = min(BK, tEnd - t0);
@@ -2191,34 +2208,65 @@ public final class Inkling2DSparkModel: Module {
                 const device bfloat16_t* k01 = resolveK(t0 + fn + 1);
                 const device bfloat16_t* k10 = resolveK(t0 + 8 + fn);
                 const device bfloat16_t* k11 = resolveK(t0 + 8 + fn + 1);
-                #pragma clang loop unroll(disable)
-                for (int c = 0; c < 8; c++) {
-                    simdgroup_matrix<bfloat16_t, 8, 8> qm, k0, k1;
-                    qm.thread_elements()[0] = qRowPtr[c * 8];
-                    qm.thread_elements()[1] = qRowPtr[c * 8 + 1];
-                    k0.thread_elements()[0] = (k00 != nullptr) ? k00[c * 8] : bfloat16_t(0);
-                    k0.thread_elements()[1] = (k01 != nullptr) ? k01[c * 8] : bfloat16_t(0);
-                    k1.thread_elements()[0] = (k10 != nullptr) ? k10[c * 8] : bfloat16_t(0);
-                    k1.thread_elements()[1] = (k11 != nullptr) ? k11[c * 8] : bfloat16_t(0);
-                    simdgroup_multiply_accumulate(s0, qm, k0, s0);
-                    simdgroup_multiply_accumulate(s1, qm, k1, s1);
+                if constexpr (Q_HOIST) {
+                    #define QSTEP_NOSTG(ci, qv) { \
+                        simdgroup_matrix<bfloat16_t, 8, 8> qm, k0, k1; \
+                        qm.thread_elements()[0] = (qv).x; \
+                        qm.thread_elements()[1] = (qv).y; \
+                        k0.thread_elements()[0] = (k00 != nullptr) ? k00[(ci) * 8] : bfloat16_t(0); \
+                        k0.thread_elements()[1] = (k01 != nullptr) ? k01[(ci) * 8] : bfloat16_t(0); \
+                        k1.thread_elements()[0] = (k10 != nullptr) ? k10[(ci) * 8] : bfloat16_t(0); \
+                        k1.thread_elements()[1] = (k11 != nullptr) ? k11[(ci) * 8] : bfloat16_t(0); \
+                        simdgroup_multiply_accumulate(s0, qm, k0, s0); \
+                        simdgroup_multiply_accumulate(s1, qm, k1, s1); \
+                    }
+                    QSTEP_NOSTG(0, q0) QSTEP_NOSTG(1, q1) QSTEP_NOSTG(2, q2) QSTEP_NOSTG(3, q3)
+                    QSTEP_NOSTG(4, q4) QSTEP_NOSTG(5, q5) QSTEP_NOSTG(6, q6) QSTEP_NOSTG(7, q7)
+                    #undef QSTEP_NOSTG
+                } else {
+                    #pragma clang loop unroll(disable)
+                    for (int c = 0; c < 8; c++) {
+                        simdgroup_matrix<bfloat16_t, 8, 8> qm, k0, k1;
+                        qm.thread_elements()[0] = qRowPtr[c * 8];
+                        qm.thread_elements()[1] = qRowPtr[c * 8 + 1];
+                        k0.thread_elements()[0] = (k00 != nullptr) ? k00[c * 8] : bfloat16_t(0);
+                        k0.thread_elements()[1] = (k01 != nullptr) ? k01[c * 8] : bfloat16_t(0);
+                        k1.thread_elements()[0] = (k10 != nullptr) ? k10[c * 8] : bfloat16_t(0);
+                        k1.thread_elements()[1] = (k11 != nullptr) ? k11[c * 8] : bfloat16_t(0);
+                        simdgroup_multiply_accumulate(s0, qm, k0, s0);
+                        simdgroup_multiply_accumulate(s1, qm, k1, s1);
+                    }
                 }
             } else {
                 const device bfloat16_t* qPtr = q + size_t(qh) * BLOCK * D + dh * 64u;
                 const device bfloat16_t* kFirst = (ctx0 ? ctxK : blkK) + off0;
                 const device bfloat16_t* kHigh = (ctx1 ? ctxK : blkK) + off1;
-                #pragma clang loop unroll(disable)
-                for (int c = 0; c < 8; c++) {
-                    simdgroup_matrix<bfloat16_t, 8, 8> qm, k0, k1;
-                    if constexpr (Q_ROWS == 8 && !LANE_OPERANDS) {
-                        simdgroup_load(qm, qPtr + c * 8, D);
-                    } else {
-                        qm.thread_elements()[0] = qRowPtr[c * 8];
-                        qm.thread_elements()[1] = qRowPtr[c * 8 + 1];
+                if constexpr (Q_HOIST) {
+                    #define QSTEP_STG(ci, qv) { \
+                        simdgroup_matrix<bfloat16_t, 8, 8> qm, k0, k1; \
+                        qm.thread_elements()[0] = (qv).x; \
+                        qm.thread_elements()[1] = (qv).y; \
+                        LOAD_PAIR(k0, k1, kFirst, kHigh, ((ci) * 8), true) \
+                        simdgroup_multiply_accumulate(s0, qm, k0, s0); \
+                        simdgroup_multiply_accumulate(s1, qm, k1, s1); \
                     }
-                    LOAD_PAIR(k0, k1, kFirst, kHigh, (c * 8), true)
-                    simdgroup_multiply_accumulate(s0, qm, k0, s0);
-                    simdgroup_multiply_accumulate(s1, qm, k1, s1);
+                    QSTEP_STG(0, q0) QSTEP_STG(1, q1) QSTEP_STG(2, q2) QSTEP_STG(3, q3)
+                    QSTEP_STG(4, q4) QSTEP_STG(5, q5) QSTEP_STG(6, q6) QSTEP_STG(7, q7)
+                    #undef QSTEP_STG
+                } else {
+                    #pragma clang loop unroll(disable)
+                    for (int c = 0; c < 8; c++) {
+                        simdgroup_matrix<bfloat16_t, 8, 8> qm, k0, k1;
+                        if constexpr (Q_ROWS == 8 && !LANE_OPERANDS) {
+                            simdgroup_load(qm, qPtr + c * 8, D);
+                        } else {
+                            qm.thread_elements()[0] = qRowPtr[c * 8];
+                            qm.thread_elements()[1] = qRowPtr[c * 8 + 1];
+                        }
+                        LOAD_PAIR(k0, k1, kFirst, kHigh, (c * 8), true)
+                        simdgroup_multiply_accumulate(s0, qm, k0, s0);
+                        simdgroup_multiply_accumulate(s1, qm, k1, s1);
+                    }
                 }
             }
             threadgroup float* myS = tgS + (dh * GQA + qIdx) * BLOCK * BK;
@@ -2951,41 +2999,102 @@ public final class Inkling2DSparkModel: Module {
         if (lane == 0u) { const size_t ob = size_t(b) * SR * uint(C) + c; out[ob] = v0; out[ob + uint(C)] = v1; }
     } else if (S == 3u) {
         float fAcc = 0.0f, a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
-        for (uint i = lane; i < H8; i += 32u) {
-            const uint g = i >> 3, sub = i & 7u;
-            const float fsc = float(fs[g]), rsc = float(rs[g]);
-            const uint flo = fw[g * 12u + sub], fhi = uint(((const device ushort*)(fw + g * 12u + 8u))[sub]);
-            const uint rlo = rw[g * 12u + sub], rhi = uint(((const device ushort*)(rw + g * 12u + 8u))[sub]);
-            float4 x0, x1;
-            dspark_u4_bf16(f4[i], x0, x1);
-            fAcc = fma(fsc, dot(float4(as_type<char4>(((flo << 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(fhi & 0xFFu))), float4(x0.x, x0.z, x1.x, x1.z))
-                          + dot(float4(as_type<char4>(((flo >> 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(fhi >> 8))), float4(x0.y, x0.w, x1.y, x1.w)), fAcc);
-            const float4 we = float4(as_type<char4>(((rlo << 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(rhi & 0xFFu)));
-            const float4 wo = float4(as_type<char4>(((rlo >> 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(rhi >> 8)));
-            dspark_u4_bf16(r4[i], x0, x1); a0 = fma(rsc, dot(we, float4(x0.x, x0.z, x1.x, x1.z)) + dot(wo, float4(x0.y, x0.w, x1.y, x1.w)), a0);
-            dspark_u4_bf16(r4[H8 + i], x0, x1); a1 = fma(rsc, dot(we, float4(x0.x, x0.z, x1.x, x1.z)) + dot(wo, float4(x0.y, x0.w, x1.y, x1.w)), a1);
-            dspark_u4_bf16(r4[2u * H8 + i], x0, x1); a2 = fma(rsc, dot(we, float4(x0.x, x0.z, x1.x, x1.z)) + dot(wo, float4(x0.y, x0.w, x1.y, x1.w)), a2);
+        if constexpr (PREFETCH && PREFETCH3) {
+            if (lane < H8) {
+                uint gC = lane >> 3, subC = lane & 7u;
+                half fscC = fs[gC], rscC = rs[gC];
+                uint floC = fw[gC * 12u + subC], fhiC = uint(((const device ushort*)(fw + gC * 12u + 8u))[subC]);
+                uint rloC = rw[gC * 12u + subC], rhiC = uint(((const device ushort*)(rw + gC * 12u + 8u))[subC]);
+                #pragma clang loop unroll(disable)
+                for (uint i = lane; i < H8; i += 32u) {
+                    const float fsc = float(fscC), rsc = float(rscC);
+                    const uint flo = floC, fhi = fhiC, rlo = rloC, rhi = rhiC;
+                    const uint iN = i + 32u;
+                    if (iN < H8) {
+                        const uint gN = iN >> 3, subN = iN & 7u;
+                        fscC = fs[gN]; rscC = rs[gN];
+                        floC = fw[gN * 12u + subN]; fhiC = uint(((const device ushort*)(fw + gN * 12u + 8u))[subN]);
+                        rloC = rw[gN * 12u + subN]; rhiC = uint(((const device ushort*)(rw + gN * 12u + 8u))[subN]);
+                    }
+                    float4 x0, x1;
+                    dspark_u4_bf16(f4[i], x0, x1);
+                    fAcc = fma(fsc, dot(float4(as_type<char4>(((flo << 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(fhi & 0xFFu))), float4(x0.x, x0.z, x1.x, x1.z))
+                                  + dot(float4(as_type<char4>(((flo >> 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(fhi >> 8))), float4(x0.y, x0.w, x1.y, x1.w)), fAcc);
+                    const float4 we = float4(as_type<char4>(((rlo << 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(rhi & 0xFFu)));
+                    const float4 wo = float4(as_type<char4>(((rlo >> 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(rhi >> 8)));
+                    dspark_u4_bf16(r4[i], x0, x1); a0 = fma(rsc, dot(we, float4(x0.x, x0.z, x1.x, x1.z)) + dot(wo, float4(x0.y, x0.w, x1.y, x1.w)), a0);
+                    dspark_u4_bf16(r4[H8 + i], x0, x1); a1 = fma(rsc, dot(we, float4(x0.x, x0.z, x1.x, x1.z)) + dot(wo, float4(x0.y, x0.w, x1.y, x1.w)), a1);
+                    dspark_u4_bf16(r4[2u * H8 + i], x0, x1); a2 = fma(rsc, dot(we, float4(x0.x, x0.z, x1.x, x1.z)) + dot(wo, float4(x0.y, x0.w, x1.y, x1.w)), a2);
+                }
+            }
+        } else {
+            for (uint i = lane; i < H8; i += 32u) {
+                const uint g = i >> 3, sub = i & 7u;
+                const float fsc = float(fs[g]), rsc = float(rs[g]);
+                const uint flo = fw[g * 12u + sub], fhi = uint(((const device ushort*)(fw + g * 12u + 8u))[sub]);
+                const uint rlo = rw[g * 12u + sub], rhi = uint(((const device ushort*)(rw + g * 12u + 8u))[sub]);
+                float4 x0, x1;
+                dspark_u4_bf16(f4[i], x0, x1);
+                fAcc = fma(fsc, dot(float4(as_type<char4>(((flo << 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(fhi & 0xFFu))), float4(x0.x, x0.z, x1.x, x1.z))
+                              + dot(float4(as_type<char4>(((flo >> 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(fhi >> 8))), float4(x0.y, x0.w, x1.y, x1.w)), fAcc);
+                const float4 we = float4(as_type<char4>(((rlo << 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(rhi & 0xFFu)));
+                const float4 wo = float4(as_type<char4>(((rlo >> 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(rhi >> 8)));
+                dspark_u4_bf16(r4[i], x0, x1); a0 = fma(rsc, dot(we, float4(x0.x, x0.z, x1.x, x1.z)) + dot(wo, float4(x0.y, x0.w, x1.y, x1.w)), a0);
+                dspark_u4_bf16(r4[H8 + i], x0, x1); a1 = fma(rsc, dot(we, float4(x0.x, x0.z, x1.x, x1.z)) + dot(wo, float4(x0.y, x0.w, x1.y, x1.w)), a1);
+                dspark_u4_bf16(r4[2u * H8 + i], x0, x1); a2 = fma(rsc, dot(we, float4(x0.x, x0.z, x1.x, x1.z)) + dot(wo, float4(x0.y, x0.w, x1.y, x1.w)), a2);
+            }
         }
         const float baseVal = bias[c] + simd_sum(fAcc);
         const float v0 = baseVal + simd_sum(a0), v1 = baseVal + simd_sum(a1), v2 = baseVal + simd_sum(a2);
         if (lane == 0u) { const size_t ob = size_t(b) * SR * uint(C) + c; out[ob] = v0; out[ob + uint(C)] = v1; out[ob + 2u * uint(C)] = v2; }
     } else if (S == 4u) {
         float fAcc = 0.0f, a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-        for (uint i = lane; i < H8; i += 32u) {
-            const uint g = i >> 3, sub = i & 7u;
-            const float fsc = float(fs[g]), rsc = float(rs[g]);
-            const uint flo = fw[g * 12u + sub], fhi = uint(((const device ushort*)(fw + g * 12u + 8u))[sub]);
-            const uint rlo = rw[g * 12u + sub], rhi = uint(((const device ushort*)(rw + g * 12u + 8u))[sub]);
-            float4 x0, x1;
-            dspark_u4_bf16(f4[i], x0, x1);
-            fAcc = fma(fsc, dot(float4(as_type<char4>(((flo << 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(fhi & 0xFFu))), float4(x0.x, x0.z, x1.x, x1.z))
-                          + dot(float4(as_type<char4>(((flo >> 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(fhi >> 8))), float4(x0.y, x0.w, x1.y, x1.w)), fAcc);
-            const float4 we = float4(as_type<char4>(((rlo << 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(rhi & 0xFFu)));
-            const float4 wo = float4(as_type<char4>(((rlo >> 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(rhi >> 8)));
-            dspark_u4_bf16(r4[i], x0, x1); a0 = fma(rsc, dot(we, float4(x0.x, x0.z, x1.x, x1.z)) + dot(wo, float4(x0.y, x0.w, x1.y, x1.w)), a0);
-            dspark_u4_bf16(r4[H8 + i], x0, x1); a1 = fma(rsc, dot(we, float4(x0.x, x0.z, x1.x, x1.z)) + dot(wo, float4(x0.y, x0.w, x1.y, x1.w)), a1);
-            dspark_u4_bf16(r4[2u * H8 + i], x0, x1); a2 = fma(rsc, dot(we, float4(x0.x, x0.z, x1.x, x1.z)) + dot(wo, float4(x0.y, x0.w, x1.y, x1.w)), a2);
-            dspark_u4_bf16(r4[3u * H8 + i], x0, x1); a3 = fma(rsc, dot(we, float4(x0.x, x0.z, x1.x, x1.z)) + dot(wo, float4(x0.y, x0.w, x1.y, x1.w)), a3);
+        if constexpr (PREFETCH && PREFETCH3) {
+            if (lane < H8) {
+                uint gC = lane >> 3, subC = lane & 7u;
+                half fscC = fs[gC], rscC = rs[gC];
+                uint floC = fw[gC * 12u + subC], fhiC = uint(((const device ushort*)(fw + gC * 12u + 8u))[subC]);
+                uint rloC = rw[gC * 12u + subC], rhiC = uint(((const device ushort*)(rw + gC * 12u + 8u))[subC]);
+                #pragma clang loop unroll(disable)
+                for (uint i = lane; i < H8; i += 32u) {
+                    const float fsc = float(fscC), rsc = float(rscC);
+                    const uint flo = floC, fhi = fhiC, rlo = rloC, rhi = rhiC;
+                    const uint iN = i + 32u;
+                    if (iN < H8) {
+                        const uint gN = iN >> 3, subN = iN & 7u;
+                        fscC = fs[gN]; rscC = rs[gN];
+                        floC = fw[gN * 12u + subN]; fhiC = uint(((const device ushort*)(fw + gN * 12u + 8u))[subN]);
+                        rloC = rw[gN * 12u + subN]; rhiC = uint(((const device ushort*)(rw + gN * 12u + 8u))[subN]);
+                    }
+                    float4 x0, x1;
+                    dspark_u4_bf16(f4[i], x0, x1);
+                    fAcc = fma(fsc, dot(float4(as_type<char4>(((flo << 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(fhi & 0xFFu))), float4(x0.x, x0.z, x1.x, x1.z))
+                                  + dot(float4(as_type<char4>(((flo >> 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(fhi >> 8))), float4(x0.y, x0.w, x1.y, x1.w)), fAcc);
+                    const float4 we = float4(as_type<char4>(((rlo << 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(rhi & 0xFFu)));
+                    const float4 wo = float4(as_type<char4>(((rlo >> 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(rhi >> 8)));
+                    dspark_u4_bf16(r4[i], x0, x1); a0 = fma(rsc, dot(we, float4(x0.x, x0.z, x1.x, x1.z)) + dot(wo, float4(x0.y, x0.w, x1.y, x1.w)), a0);
+                    dspark_u4_bf16(r4[H8 + i], x0, x1); a1 = fma(rsc, dot(we, float4(x0.x, x0.z, x1.x, x1.z)) + dot(wo, float4(x0.y, x0.w, x1.y, x1.w)), a1);
+                    dspark_u4_bf16(r4[2u * H8 + i], x0, x1); a2 = fma(rsc, dot(we, float4(x0.x, x0.z, x1.x, x1.z)) + dot(wo, float4(x0.y, x0.w, x1.y, x1.w)), a2);
+                    dspark_u4_bf16(r4[3u * H8 + i], x0, x1); a3 = fma(rsc, dot(we, float4(x0.x, x0.z, x1.x, x1.z)) + dot(wo, float4(x0.y, x0.w, x1.y, x1.w)), a3);
+                }
+            }
+        } else {
+            for (uint i = lane; i < H8; i += 32u) {
+                const uint g = i >> 3, sub = i & 7u;
+                const float fsc = float(fs[g]), rsc = float(rs[g]);
+                const uint flo = fw[g * 12u + sub], fhi = uint(((const device ushort*)(fw + g * 12u + 8u))[sub]);
+                const uint rlo = rw[g * 12u + sub], rhi = uint(((const device ushort*)(rw + g * 12u + 8u))[sub]);
+                float4 x0, x1;
+                dspark_u4_bf16(f4[i], x0, x1);
+                fAcc = fma(fsc, dot(float4(as_type<char4>(((flo << 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(fhi & 0xFFu))), float4(x0.x, x0.z, x1.x, x1.z))
+                              + dot(float4(as_type<char4>(((flo >> 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(fhi >> 8))), float4(x0.y, x0.w, x1.y, x1.w)), fAcc);
+                const float4 we = float4(as_type<char4>(((rlo << 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(rhi & 0xFFu)));
+                const float4 wo = float4(as_type<char4>(((rlo >> 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(rhi >> 8)));
+                dspark_u4_bf16(r4[i], x0, x1); a0 = fma(rsc, dot(we, float4(x0.x, x0.z, x1.x, x1.z)) + dot(wo, float4(x0.y, x0.w, x1.y, x1.w)), a0);
+                dspark_u4_bf16(r4[H8 + i], x0, x1); a1 = fma(rsc, dot(we, float4(x0.x, x0.z, x1.x, x1.z)) + dot(wo, float4(x0.y, x0.w, x1.y, x1.w)), a1);
+                dspark_u4_bf16(r4[2u * H8 + i], x0, x1); a2 = fma(rsc, dot(we, float4(x0.x, x0.z, x1.x, x1.z)) + dot(wo, float4(x0.y, x0.w, x1.y, x1.w)), a2);
+                dspark_u4_bf16(r4[3u * H8 + i], x0, x1); a3 = fma(rsc, dot(we, float4(x0.x, x0.z, x1.x, x1.z)) + dot(wo, float4(x0.y, x0.w, x1.y, x1.w)), a3);
+            }
         }
         const float baseVal = bias[c] + simd_sum(fAcc);
         const float v0 = baseVal + simd_sum(a0), v1 = baseVal + simd_sum(a1), v2 = baseVal + simd_sum(a2), v3 = baseVal + simd_sum(a3);
@@ -4683,7 +4792,8 @@ public final class Inkling2DSparkModel: Module {
                 tgsOverride: 16, strideOverride: 8)
         } else {
             slcDep =
-                index == 2 && gateUp.fastKind == 4 && canTouch(attended, rows: 2)
+                index == 2 && gateUp.fastKind == 4
+                && (canTouch(attended, rows: 2) || (Self.slcTouchR3 && canTouch(attended, rows: 3)))
                 ? Inkling2BytesProjection.slcTouch(gateUp.weight, byteCount: 415 * 1024, orderDep: attended)
                 : nil
         }
@@ -4691,7 +4801,7 @@ public final class Inkling2DSparkModel: Module {
         return (quantizedLinear(mid, down), sum)
     }
 
-    /// Pre-builds the Q3 shortlist SLC-touch PSO (first used by the first speculated round).
+    /// Pre-builds the shortlist SLC-touch PSO (first used by the first speculated round).
     func prewarmShortlistTouch() {
         guard let prepared = shortlistTouchWeights else { return }
         let dep = MLXArray.zeros([1, 2, 2304], dtype: .bfloat16)
@@ -4701,16 +4811,18 @@ public final class Inkling2DSparkModel: Module {
     func prepareShortlistTouch(head: Inkling2DSparkFoldedHead) {
         guard Self.slcTouch, head.certified == nil, let shortlist = head.shortlist,
             let approx = head.approxBaseHead,
-            let weights = approx.prepareDSparkShortlistQ3(bits: Self.dsparkBaseBits, list: shortlist.rows)
+            let weights = approx.prepareDSparkShortlist(bits: Self.dsparkBaseBits, list: shortlist.rows)
         else { return }
         shortlistTouchWeights = (approx, weights)
     }
 
     private func finalNorm(_ down: MLXArray, residual: MLXArray) -> MLXArray {
         let hidden = addNorm(down, residual, norm.weight, writeSum: false).0
-        guard canTouch(down, rows: 2), let prepared = shortlistTouchWeights else { return hidden }
+        guard (canTouch(down, rows: 2) || (Self.slcTouchR3 && canTouch(down, rows: 3))),
+            let prepared = shortlistTouchWeights
+        else { return hidden }
         let touch = Inkling2CertifiedHead.touchDSparkShortlist(prepared.weights, after: down)
-        // The hidden input carries the touch into Q3 without a dispatch. The normal
+        // The hidden input carries the touch into shortlist unembed without a dispatch. The normal
         // norm-to-consumer buffer barrier covers both producers on the concurrent encoder.
         return depends(input: hidden, dependencies: [touch])
     }
@@ -4852,9 +4964,10 @@ public final class Inkling2DSparkModel: Module {
                 useMMA && directKV && gqa == 3 && Self.sdpaSeparateProbabilitiesEnabled
             let laneOperands = separateProbabilities && Self.sdpaLaneOperandsEnabled
             let noKVStaging = laneOperands && Self.sdpaNoKVStagingEnabled
+            let qHoist = laneOperands && Self.sdpaQHoistEnabled
             let partFlags = (sk << 1) | (useMMA && directKV ? 1 : 0)
                 | (separateProbabilities ? 256 : 0) | (laneOperands ? 512 : 0)
-                | (noKVStaging ? 1024 : 0)
+                | (noKVStaging ? 1024 : 0) | (qHoist ? 2048 : 0)
             let part = Self.runCached(
                 useMMA ? 7 : 8, c.numAttentionHeads, c.numKeyValueHeads,
                 (qRows << 8) | block, partFlags, [q, ctx.keys, ctx.values, k, v, meta]
@@ -4864,7 +4977,7 @@ public final class Inkling2DSparkModel: Module {
                     template: [
                         ("GQA", gqa), ("SPLIT_K", sk), ("Q_ROWS", qRows), ("DIRECT_KV", directKV),
                         ("SEPARATE_PROBABILITIES", separateProbabilities), ("LANE_OPERANDS", laneOperands),
-                        ("NO_KV_STAGING", noKVStaging),
+                        ("NO_KV_STAGING", noKVStaging), ("Q_HOIST", qHoist),
                     ],
                     grid: (c.numKeyValueHeads * sk * 2 * gqa * 32, 1, 1), threadGroup: (2 * gqa * 32, 1, 1),
                     outputShapes: [
@@ -4926,10 +5039,10 @@ public final class Inkling2DSparkModel: Module {
         {
             let tgsPerB = (outCols + 3) / 4
             if q.fastKind == 6 {
-                let pf = true
-                return Self.runCached(30, batch, steps, hidden, (pf ? 1 << 28 : 0) | colsKey, [rows, markovFeatures, q.weight, q.scales, rnnBias!]) {
+                let pf = true, pf3 = Self.markovPF3Enabled
+                return Self.runCached(30, batch, steps, hidden, (pf ? 1 << 28 : 0) | (pf3 ? 1 << 29 : 0) | colsKey, [rows, markovFeatures, q.weight, q.scales, rnnBias!]) {
                     Self.markovContextSymQ6Kernel.prepare(
-                        template: [("H", hidden), ("C", outCols), ("TERMINAL", terminal), ("PREFETCH", pf)], grid: (batch * tgsPerB * 128, 1, 1),
+                        template: [("H", hidden), ("C", outCols), ("TERMINAL", terminal), ("PREFETCH", pf), ("PREFETCH3", pf3)], grid: (batch * tgsPerB * 128, 1, 1),
                         threadGroup: (128, 1, 1), outputShapes: [[batch, steps, outCols]], outputDTypes: [.float32])
                 }[0]
             }
@@ -4992,7 +5105,7 @@ public final class Inkling2DSparkModel: Module {
                 if batch * steps <= 5, let prepared = shortlistTouchWeights,
                     prepared.head === approx, prepared.weights.list === shortlist.rows
                 {
-                    listed = approx.dsparkShortlistQ3Logits(flat, weights: prepared.weights)
+                    listed = approx.dsparkShortlistLogits(flat, weights: prepared.weights)
                 } else {
                     listed = approx.approximateBaseLogits(flat, bits: Self.dsparkBaseBits, rows: shortlist.rows)
                 }
