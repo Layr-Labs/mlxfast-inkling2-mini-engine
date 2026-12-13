@@ -298,7 +298,7 @@ extension Inkling2Kernels {
         if constexpr (PACK_PLAN) {
             (void)order;
             ink2_pw = uint(items[ink2_iy]);
-            pairs = int((ink2_pw >> 7u) & 3u);
+            pairs = int((ink2_pw >> 7u) & 7u);
             if (pairs == 0) {
                 return;
             }
@@ -659,7 +659,7 @@ extension Inkling2Kernels {
     nonisolated(unsafe) static var expertMxSc3UpPrefetch = expertGroupKnob(
         "DARKBLOOM_INKLING2_MXFP8_SC3_UP_PF", default: 1)
     nonisolated(unsafe) static var expertMxSc3DownPrefetch = expertGroupKnob(
-        "DARKBLOOM_INKLING2_MXFP8_SC3_DN_PF", default: 0)
+        "DARKBLOOM_INKLING2_MXFP8_SC3_DN_PF", default: 1)
     /// `rows == 1` serial NVFP4-sc4/sc5 + MXFP8-sc3/Pair6 decode (default on).
     static let expertGemv2Sc5Enabled: Bool = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_GEMV2_SC5"]?.lowercased()
@@ -1770,8 +1770,8 @@ extension Inkling2Kernels {
                 }
             }
 
-            // Compact pair list: when PACK_PLAN is true, unpacks 3 x 5-bit pairs directly
-            // from one 32-bit expert descriptor word (bits 9..23) with zero `order` loads;
+            // Compact pair list: when PACK_PLAN is true, unpacks 4 x 5-bit pairs directly
+            // from one 32-bit expert descriptor word (bits 10..29) with zero `order` loads;
             // otherwise indexes `order[off + i]` identically to the baseline plan.
             template <bool PACK_PLAN, typename OrdT>
             struct ink2e_pair_list {
@@ -1780,7 +1780,7 @@ extension Inkling2Kernels {
                 int off;
                 __attribute__((always_inline)) inline int operator[](int i) const {
                     if constexpr (PACK_PLAN) {
-                        return int((word >> uint(9 + (off + i) * 5)) & 31u);
+                        return int((word >> uint(10 + (off + i) * 5)) & 31u);
                     } else {
                         return int(ord[off + i]);
                     }
@@ -1796,7 +1796,7 @@ extension Inkling2Kernels {
                 int off;
                 __attribute__((always_inline)) inline int operator[](int i) const {
                     if constexpr (PACK_PLAN) {
-                        return int((word >> uint(9 + (off + i) * 5)) & 31u);
+                        return int((word >> uint(10 + (off + i) * 5)) & 31u);
                     } else {
                         return int(ord[off + i]);
                     }
@@ -3802,7 +3802,7 @@ inline void ink2e_mxp6_dot_r1(
             int expert = -1, pairs = 0, ink2_off = 0;
             if constexpr (PACK_PLAN) {
                 ink2_pw = uint(items[item]);
-                pairs = int((ink2_pw >> 7u) & 3u);
+                pairs = int((ink2_pw >> 7u) & 7u);
                 expert = (pairs > 0) ? int(ink2_pw & 127u) : -1;
             } else {
                 expert = items[item * 3];
@@ -3811,16 +3811,19 @@ inline void ink2e_mxp6_dot_r1(
                     pairs = items[item * 3 + 2];
                 }
             }
-            const int sgPairs = (DT < 32 && PACK_PLAN && SINGLE) ? simd_max(pairs) : pairs;
-            const int effExpert = (DT < 32 && PACK_PLAN && SINGLE && expert < 0) ? simd_max(expert) : expert;
-            if (effExpert >= 0) {
-                uint effPw = ink2_pw;
-                if constexpr (DT < 32 && PACK_PLAN && SINGLE) {
-                    const uint s0 = (pairs >= 1) ? ((ink2_pw >> 9u) & 31u) : 0u;
-                    if (pairs == 0) effPw = 0u;
-                    else if (pairs == 1) effPw = (ink2_pw & 0x00003FFFu) | (s0 << 14u) | (s0 << 19u);
-                    else if (pairs == 2) effPw = (ink2_pw & 0x0007FFFFu) | (s0 << 19u);
+            int sgPairs = pairs;
+            int effExpert = expert;
+            uint effPw = ink2_pw;
+            if constexpr (DT == 16 && PACK_PLAN && SINGLE) {
+                sgPairs = simd_max(pairs);
+                const int validExpert = simd_max(expert);
+                const uint otherPw = simd_shuffle_xor(ink2_pw, ushort(16));
+                if (expert < 0) {
+                    effExpert = validExpert;
+                    effPw = otherPw;
                 }
+            }
+            if (effExpert >= 0) {
                 const auto ink2_list = ink2e_make_pair_list<PACK_PLAN>(order, effPw, ink2_off);
                 const int sub = int(tid) % SK;
                 const int nl = int(tid) / SK;
@@ -3845,11 +3848,11 @@ inline void ink2e_mxp6_dot_r1(
                         sc + r0 * ink2_scale_stride<1, K>(), scRegs, sub, acc, 1, row % (K == 2304 ? 8u : 4u), firstWeight);
                     #pragma unroll
                     for (int p = 0; p < MAXP; p++) {
-                        if (p >= storePairs) {
+                        if (p >= nb) {
                             break;
                         }
                         const float v = ink2e_chain_total<SK>(acc[p]);
-                        if (valid && sub == 0) {
+                        if (p < storePairs && valid && sub == 0) {
                             ysh[ink2_list[first + p]][nl] = static_cast<T>(v * inv);
                         }
                     }
@@ -4042,8 +4045,8 @@ inline void ink2e_mxp6_dot_r1(
     /// across SIMD group 0 via `simd_shuffle` inside `PARTAIL` when `PT * ROWS <= 32` (default ON; 0-ULP).
     static let fusedDownPostParTailShuf =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PARTAIL_SHUF"] != "0"
-    /// `DARKBLOOM_INKLING2_PACK_PLAN`: packs each `W<=3` expert plan item into one 32-bit word
-    /// (`7-bit expert | 2-bit count | 3 x 5-bit pair`, with `pair = 8*row + ascendingExpertRank`),
+    /// `DARKBLOOM_INKLING2_PACK_PLAN`: packs each `W<=4` expert plan item into one 32-bit word
+    /// (`7-bit expert | 3-bit count | 4 x 5-bit pair`, with `pair = 8*row + ascendingExpertRank`),
     /// scatters exact score-normalized FP32 weights into `pair` order, and removes `order` loads
     /// and rank reconstruction across all 576 `fusedDownPostSc5` / `postMLP*` threadgroups
     /// (default ON when `D7_6` ON, else OFF; `0-ULP`).
@@ -4051,19 +4054,27 @@ inline void ink2e_mxp6_dot_r1(
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PACK_PLAN"]?.lowercased()
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? Inkling2BytesProjection.d76Enabled
     }()
+    static let wave3Pack4 =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_W3_PACK4"] != "0"
 
     static func canUsePackedPlan(
         dtype: DType, rows: Int, experts: Int, topK: Int,
         gateUp: Inkling2ExpertWeights, down: Inkling2ExpertWeights
     ) -> Bool {
         guard packPlanEnabled, Inkling2Diagnostics.section == nil,
-            (2 ... 3).contains(rows), experts == 128, topK == 8,
+            ((2 ... 3).contains(rows) || (rows == 4 && wave3Pack4)),
+            experts == 128, topK == 8,
             expertGroupGemv, expertGroupPlanned, narrowOperands,
             gemvSite("up"), gemvSite("down")
         else { return false }
         let blockForm = [1, 3, 4].contains(expertGroupBlockForm) ? expertGroupBlockForm : 2
         let block = (1 ... (blockForm == 1 ? 8 : 4)).contains(expertGroupBlock)
             && rows >= expertGroupBlockFrom ? expertGroupBlock : 0
+        if rows == 4 {
+            guard block == 4, expertGroupBlockForm == 2,
+                expertGroupTileAt == 0 || expertGroupTileAt > 4
+            else { return false }
+        }
         let groupRows = block > 0 ? max(expertGroupMaxRows, expertGroupBlockRows) : expertGroupMaxRows
         guard rows <= groupRows, block > 0 || rows * topK <= pairsPerChunk else { return false }
         let upOp = operandType(x: dtype, weight: gateUp.weight.dtype, dense: gateUp.format == .dense)
@@ -6374,8 +6385,13 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                     active.sort { (-pairs[$0].count, $0) < (-pairs[$1].count, $1) }
                 }
                 for e in active {
-                    var word = e | (pairs[e].count << 7)
-                    for (i, pair) in pairs[e].enumerated() { word |= pair << (9 + 5 * i) }
+                    let list = pairs[e]
+                    let first = list[0]
+                    var word = e | (list.count << 7)
+                    for i in 0 ..< 4 {
+                        let pair = i < list.count ? list[i] : first
+                        word |= pair << (10 + 5 * i)
+                    }
                     words.append(Int32(word))
                 }
                 words += [Int32](repeating: 0, count: slots - words.count)
