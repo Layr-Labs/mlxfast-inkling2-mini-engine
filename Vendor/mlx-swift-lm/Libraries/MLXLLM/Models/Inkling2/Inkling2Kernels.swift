@@ -36,6 +36,16 @@ public enum Inkling2Kernels {
         var d = 0
         var e = 0
         var f = 0
+
+        // This is a slot hint only. The full key, including both dtypes,
+        // must match before an existing launch can be returned.
+        @inline(__always)
+        var cacheIndex: Int {
+            let shape = a &* 11 &+ b &* 17 &+ c &* 7
+            let flags = d &* 13 &+ e &* 19 &+ f
+            let mixed = (kernel &* 37 &+ shape &+ flags) &* 0x9E3779B1
+            return (mixed >> 24) & 255
+        }
     }
 
     /// Prepared launches keyed by kernel, template and shape.
@@ -43,13 +53,25 @@ public enum Inkling2Kernels {
         private let lock = NSLock()
         private var launches: [LaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
 
+        private struct Entry {
+            let key: LaunchKey
+            let value: MLXFast.MLXFastKernel.Launch
+        }
+        private var slots = [Entry?](repeating: nil, count: 256)
+
         func launch(_ key: LaunchKey, _ make: () -> MLXFast.MLXFastKernel.Launch)
             -> MLXFast.MLXFastKernel.Launch
         {
             lock.withLock {
-                if let launch = launches[key] { return launch }
+                let index = key.cacheIndex
+                if let hit = slots[index], hit.key == key { return hit.value }
+                if let existing = launches[key] {
+                    slots[index] = Entry(key: key, value: existing)
+                    return existing
+                }
                 let launch = make()
                 launches[key] = launch
+                slots[index] = Entry(key: key, value: launch)
                 return launch
             }
         }

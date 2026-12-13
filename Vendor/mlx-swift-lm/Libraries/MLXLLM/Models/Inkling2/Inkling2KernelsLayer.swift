@@ -71,7 +71,13 @@ extension Inkling2Kernels {
 
     final class LocalLaunchCache {
         private static let threadKey = "darkbloom.inkling2.layerLaunchCache"
-        private var table: [LaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
+        // A per-thread front cache for recurring layer shapes. The index is
+        // only a hint. Every hit compares the complete key, including dtypes.
+        private struct Entry {
+            let key: LaunchKey
+            let value: MLXFast.MLXFastKernel.Launch
+        }
+        private var slots = [Entry?](repeating: nil, count: 256)
         static var current: LocalLaunchCache {
             let d = Thread.current.threadDictionary
             if let c = d[threadKey] as? LocalLaunchCache { return c }
@@ -79,8 +85,11 @@ extension Inkling2Kernels {
         }
         @inline(__always)
         func launch(_ key: LaunchKey, _ make: () -> MLXFast.MLXFastKernel.Launch) -> MLXFast.MLXFastKernel.Launch {
-            if let hit = table[key] { return hit }
-            let v = Inkling2Kernels.launches.launch(key, make); table[key] = v; return v
+            let index = key.cacheIndex
+            if let hit = slots[index], hit.key == key { return hit.value }
+            let value = Inkling2Kernels.launches.launch(key, make)
+            slots[index] = Entry(key: key, value: value)
+            return value
         }
     }
 
