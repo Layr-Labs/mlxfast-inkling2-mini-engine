@@ -124,9 +124,26 @@ enum Inkling2EarlySubmit {
         else if rowExact {
             s = length >= 2 ? verifyStride : serialStride
             // Only default multi-token verification takes the longer late interval (12).
+            //
+            // Measured lineage of this constant, all official paired M5 runs:
+            // a uniform stride of 6 everywhere was the control; switching the
+            // post-halfway interval to 8 read about +8 bips of composite against
+            // that control, and the 12 that ships here was the next step along
+            // the same monotone direction. The direction says fewer late
+            // flushes win, so the open question on this knob is where it turns
+            // around -- 16, 24, or dropping the late flush entirely. None of
+            // those three has an official measurement yet.
+            //
+            // Counted in flushes rather than in stride, the measured series is
+            // 8 flushes (uniform 6: 2,8,14,20,26,32,38,44), then 7 (late 8:
+            // 2,8,14,20,26,34,42), then the 6 that ship (late 12:
+            // 2,8,14,20,26,38). Each step removed one late flush and each step
+            // measured better, so this takes the next one: any late stride at
+            // or past 23 drops the sixth flush and leaves 5 (2,8,14,20,26).
+            // 24 is used rather than 0 so the arithmetic stays a stride.
             useLate = length >= 2 && d74Enabled && requestedStride == nil
         } else { return nil }
-        return s > 0 ? (prefill ? s : (firstFlush ?? s), s, useLate ? 12 : s) : nil
+        return s > 0 ? (prefill ? s : (firstFlush ?? s), s, useLate ? 24 : s) : nil
     }
 }
 
