@@ -147,12 +147,12 @@ public final class Inkling2TextModel: Module {
             if h % 32 == 0, rows > 0 {
                 let fq = finalInput.query
                 let out = Inkling2Kernels.rowMix(
-                    partial: hidden.reshaped(rows, h), convolved: nil,
-                    blocks: blocks.map { $0.reshaped(rows, h) },
+                    partial: hidden.ndim == 2 ? hidden : hidden.reshaped(rows, h), convolved: nil,
+                    blocks: blocks.map { $0.ndim == 2 ? $0 : $0.reshaped(rows, h) },
                     queries: fq.dtype == .float32 ? fq : fq.asType(.float32),
                     norms: [norm.weight], gates: false, messages: nil, msg0: 0,
                     eps: norm.eps, dtype: dtype, rows: rows, hidden: h)[0]
-                return out.squeezed(axis: 0).reshaped(hidden.shape)
+                return hidden.ndim == 2 ? out.squeezed(axis: 0) : out.squeezed(axis: 0).reshaped(hidden.shape)
             }
         }
         if !Inkling2RowExact.active,
@@ -180,9 +180,26 @@ public final class Inkling2TextModel: Module {
         return v > 0 ? GPU.CommandBufferLimits(operations: v, megabytes: 1 << 20) : nil
     }()
 
-    /// Periodic prefill flush cadence: stride (default 12; 0 = single flush at visit 8)
+    /// Periodic prefill flush cadence: stride (default 6; 0 = single flush at visit 8)
     /// and first visit (default 2 when periodic, 8 when single; 0 disables early flushes).
-    static let prefillEarlyStride: Int = max(0, envInt("DARKBLOOM_INKLING2_PREFILL_EARLY_STRIDE") ?? 12)
+    ///
+    /// This is the cadence the scored 512-token prefill actually uses. The other
+    /// early-submit cadence in `Inkling2EarlySubmit` has a `prefillStride` that
+    /// reads like its counterpart but is unreachable: `plan` has exactly one
+    /// caller and it passes `prefill: false`, so every ledger entry that reports
+    /// "prefill cadence unchanged" while moving `verifyStride` was right, and
+    /// nothing has ever moved the real prefill cadence.
+    ///
+    /// Decode measured its own cadence three ways on the same base and the
+    /// winner was dense early with a sparse tail: a uniform 6 gave 7071.729
+    /// us/token, a uniform 8 gave 7067.941, and 6 until the midpoint then 8 gave
+    /// 7063.942, the best of the three. At stride 12 prefill flushes only at
+    /// visits 2, 14, 26 and 38 -- a 12-visit gap in exactly the early region
+    /// where decode wanted density, and each prefill visit carries 512 rows of
+    /// encode work rather than a decode round's four, so there is more behind
+    /// each submission here to overlap with, not less. 6 puts the flushes at
+    /// 2, 8, 14, 20, 26, 32, 38, 44.
+    static let prefillEarlyStride: Int = max(0, envInt("DARKBLOOM_INKLING2_PREFILL_EARLY_STRIDE") ?? 6)
     static let prefillEarlyFirst: Int = {
         if let v = envInt("DARKBLOOM_INKLING2_PREFILL_EARLY_FIRST") { return max(0, v) }
         return prefillEarlyStride == 0 ? 8 : 2
@@ -219,6 +236,11 @@ public final class Inkling2TextModel: Module {
             lastRowOnly && Inkling2PromptTail.enabled && !rowExact && capture.isEmpty
             && visitOutput == nil && inputs.ndim == 3 && inputs.dim(1) > 1
             && Inkling2Diagnostics.section == nil
+        let stayFlat = stepCtx != nil && snap != nil && capture.isEmpty && visitOutput == nil
+            && !dropPrefix && Inkling2Diagnostics.section == nil
+        if let step = stepCtx, stayFlat {
+            hidden = inputs.reshaped(step.rows, step.h)
+        }
         let early = (rowExact && engine != nil && Inkling2Diagnostics.section == nil)
             ? Inkling2EarlySubmit.plan(length: inputs.dim(1), prefill: false, rowExact: true) : nil
         var nextFlush = early?.first ?? 0
@@ -250,21 +272,37 @@ public final class Inkling2TextModel: Module {
             if let step = stepCtx, let prep,
                 let y = Inkling2Kernels.decoderLayer(
                     decoder, prepared: prep, hidden, blocks: blocks,
-                    flatMessages: flatMessages, messages: messages, slot: slot, state: state, step: step)
+                    flatMessages: flatMessages, messages: messages, slot: slot, state: state, step: step,
+                    returnFlat: stayFlat)
             {
                 next = y
             } else {
+                let h3d = (stayFlat && hidden.ndim == 2) ? hidden.reshaped(inputs.dim(0), inputs.dim(1), inputs.dim(2)) : hidden
+                let b3d = (stayFlat && blocks.contains(where: { $0.ndim == 2 }))
+                    ? blocks.map { $0.ndim == 2 ? $0.reshaped(inputs.dim(0), inputs.dim(1), inputs.dim(2)) : $0 } : blocks
                 let full = messages ?? flatMessages?.reshaped(inputs.dim(0), inputs.dim(1), 4, inputs.dim(2))
                 if dropPrefix && visit == totalVisits - 1 {
                     next = Inkling2PromptTail.$dropPrefix.withValue(true) {
                         decoder(
-                            hidden, blocks: blocks, messages: full,
+                            h3d, blocks: b3d, messages: full,
                             factoredMessages: factoredMessages, slot: slot, state: state)
                     }
                 } else {
                     next = decoder(
-                        hidden, blocks: blocks, messages: full,
+                        h3d, blocks: b3d, messages: full,
                         factoredMessages: factoredMessages, slot: slot, state: state)
+                }
+                if stayFlat, let step = stepCtx, next.ndim == 3 {
+                    let nextFlat = next.reshaped(step.rows, step.h)
+                    if decoder.isBlockBoundary { blocks.append(hidden) }
+                    hidden = nextFlat
+                    visitOutput?(visit, nextFlat)
+                    visit += 1
+                    if nextFlush > 0 && visit == nextFlush && visit < totalVisits {
+                        engine?.flushEarly(hidden: nextFlat)
+                        nextFlush += visit >= totalVisits - visit ? lateFlushStride : flushStride
+                    }
+                    return
                 }
             }
             if decoder.isBlockBoundary { blocks.append(hidden) }
@@ -297,20 +335,33 @@ public final class Inkling2TextModel: Module {
                 snap.flatMap {
                     Inkling2Kernels.loopMessagesFlat(
                         queries: $0.messageQueryFP32, blocks: previousBlocks,
-                        partial: previousHidden, launchCache: step.launchCache)
+                        partial: previousHidden, batch: step.b, length: step.l, launchCache: step.launchCache)
                 }
             }
-            let precomputed: MLXArray? = (precomputedFlat == nil && rowExact)
-                ? Inkling2Kernels.loopMessages(queries: messageInput.query, blocks: previousBlocks, partial: previousHidden) : nil
-            let precomputedFactored =
-                (!rowExact && precomputedFlat == nil && precomputed == nil
+            let precomputed: MLXArray?
+            let precomputedFactored: (s0: MLXArray, s1: MLXArray, inv0: MLXArray, inv1: MLXArray, weights: MLXArray)?
+            let loopPrevBlocks: [MLXArray]
+            let loopPrevHidden: MLXArray
+            if precomputedFlat == nil {
+                loopPrevBlocks = stayFlat ? previousBlocks.map { $0.ndim == 2 ? $0.reshaped(inputs.dim(0), inputs.dim(1), inputs.dim(2)) : $0 } : previousBlocks
+                loopPrevHidden = (stayFlat && previousHidden.ndim == 2) ? previousHidden.reshaped(inputs.dim(0), inputs.dim(1), inputs.dim(2)) : previousHidden
+                precomputed = rowExact
+                    ? Inkling2Kernels.loopMessages(queries: messageInput.query, blocks: loopPrevBlocks, partial: loopPrevHidden) : nil
+                if !rowExact && precomputed == nil
                     && Inkling2StageFusion.active && Inkling2StageFusion.messageGateNormFuseEnabled
                     && Inkling2StageFusion.rmsNormCastFuseEnabled && Inkling2GateInput.enabled
                     && Inkling2ExactFP32.active && Inkling2Diagnostics.section == nil
-                    && previousBlocks.count == 1)
-                ? Inkling2ResidualMix.prepareLoopMessages(
-                    queries: messageInput.query, s0: previousBlocks[0], s1: previousHidden)
-                : nil
+                    && loopPrevBlocks.count == 1
+                {
+                    precomputedFactored = Inkling2ResidualMix.prepareLoopMessages(
+                        queries: messageInput.query, s0: loopPrevBlocks[0], s1: loopPrevHidden)
+                } else {
+                    precomputedFactored = nil
+                }
+            } else {
+                loopPrevBlocks = previousBlocks; loopPrevHidden = previousHidden
+                precomputed = nil; precomputedFactored = nil
+            }
             for (i, layer) in (c.loop.coreStart ..< c.loop.coreEnd).enumerated() {
                 if let precomputedFlat {
                     run(layer, pass: pass, messages: nil, flatMessages: Inkling2Kernels.plane(precomputedFlat, i))
@@ -325,12 +376,12 @@ public final class Inkling2TextModel: Module {
                         messages = Inkling2Kernels.plane(precomputed, i)
                     } else if !rowExact {
                         let q = messageInput.query[i ..< i + 1].squeezed(axis: 0)
-                        let states = previousBlocks + [previousHidden]
+                        let states = loopPrevBlocks + [loopPrevHidden]
                         messages = Inkling2ResidualMix.supported(queries: q, states: states)
                             ? Inkling2ResidualMix.mix(queries: q, states: states)
-                            : messageInput(layer: i, blocks: previousBlocks, partial: previousHidden)
+                            : messageInput(layer: i, blocks: loopPrevBlocks, partial: loopPrevHidden)
                     } else {
-                        messages = messageInput(layer: i, blocks: previousBlocks, partial: previousHidden)
+                        messages = messageInput(layer: i, blocks: loopPrevBlocks, partial: loopPrevHidden)
                     }
                     run(layer, pass: pass, messages: messages)
                 }
@@ -338,15 +389,20 @@ public final class Inkling2TextModel: Module {
         }
         for layer in c.loop.coreEnd ..< c.hiddenLayers { run(layer, pass: 0, messages: nil) }
 
-        let output: MLXArray
+        let rawOut: MLXArray
         if dropPrefix, hidden.ndim == 3 {
-            output = finalNorm(
+            rawOut = finalNorm(
                 blocks: blocks.map { $0[0..., ($0.dim(1) - 1)..., 0...] },
                 hidden: hidden.dim(1) > 1 ? hidden[0..., (hidden.dim(1) - 1)..., 0...] : hidden,
                 dtype: inputs.dtype)
         } else {
-            output = finalNorm(blocks: blocks, hidden: hidden, dtype: inputs.dtype)
+            let fnBlocks = (!Inkling2RowExact.active && stayFlat)
+                ? blocks.map { $0.ndim == 2 ? $0.reshaped(inputs.dim(0), inputs.dim(1), inputs.dim(2)) : $0 } : blocks
+            let fnHidden = (!Inkling2RowExact.active && stayFlat && hidden.ndim == 2)
+                ? hidden.reshaped(inputs.dim(0), inputs.dim(1), inputs.dim(2)) : hidden
+            rawOut = finalNorm(blocks: fnBlocks, hidden: fnHidden, dtype: inputs.dtype)
         }
+        let output = rawOut.ndim == 3 ? rawOut : rawOut.reshaped(inputs.dim(0), inputs.dim(1), inputs.dim(2))
         if !capture.isEmpty, capture.contains(c.visitCount) { captured[c.visitCount] = output }
         if isLongPrefill, let engine {
             Self.withPrefillLimits { engine.flushEarly(hidden: output) }

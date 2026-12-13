@@ -3914,7 +3914,9 @@ inline void ink2e_mxp6_dot_r1(
                         const T h3_r0 = as_type<T>(simd_shuffle(h3_bits, ushort(j)));
                         const T h3_r1 = as_type<T>(simd_shuffle(h3_bits, ushort(PT + j)));
                         if (!valid_lane) return;
-                        const int mps1 = int(mp_strides[1]), mpe = e * int(mp_strides[2]);
+                        const int mr = mpRow[0];
+                        const int mps1 = int(mp_strides[1]);
+                        const int64_t mpe = int64_t(mr & 255) * mp_strides[0] + int64_t((mr >> 8) * H + e) * mp_strides[2];
                         hh[0] = mp[q0 * mps1 + mpe];
                         hh[1] = (q0 + 1 < 3) ? mp[(q0 + 1) * mps1 + mpe] : h3_r0;
                         hh[2] = (q0 + 2 < 3) ? mp[(q0 + 2) * mps1 + mpe] : ((q0 + 2 == 3) ? h3_r0 : h3_r1);
@@ -3926,7 +3928,9 @@ inline void ink2e_mxp6_dot_r1(
                             shuf[u] = simd_shuffle(h3_bits, ushort((q >= 3 ? (q - 3) : 0) * PT + j));
                         }
                         if (!valid_lane) return;
-                        const int mps1 = int(mp_strides[1]), mpe = e * int(mp_strides[2]);
+                        const int mr = mpRow[0];
+                        const int mps1 = int(mp_strides[1]);
+                        const int64_t mpe = int64_t(mr & 255) * mp_strides[0] + int64_t((mr >> 8) * H + e) * mp_strides[2];
                         #pragma unroll
                         for (int u = 0; u < 3; u++) {
                             const int q = q0 + u;
@@ -3954,7 +3958,9 @@ inline void ink2e_mxp6_dot_r1(
                 const int t = int(gtid) / PT, j = int(gtid) - t * PT;
                 const int e = int(threadgroup_position_in_grid.x) * PT + j;
                 if (e >= H) return;
-                const int mps1 = int(mp_strides[1]), mpe = e * int(mp_strides[2]);
+                const int mr = mpRow[0];
+                const int mps1 = int(mp_strides[1]);
+                const int64_t mpe = int64_t(mr & 255) * mp_strides[0] + int64_t((mr >> 8) * H + e) * mp_strides[2];
                 const float4 c4 = ((const device float4*)cw)[e];
                 const float norm = 1.0f / metal::precise::sqrt(float(5));
                 const int q0 = (sib && t == 2) ? 1 : t;
@@ -4001,7 +4007,9 @@ inline void ink2e_mxp6_dot_r1(
             if (int(gtid) >= PT) return;
             const int e = int(threadgroup_position_in_grid.x) * PT + int(gtid);
             if (e >= H) return;
-            const int mps1 = int(mp_strides[1]), mpe = e * int(mp_strides[2]);
+            const int mr = mpRow[0];
+            const int mps1 = int(mp_strides[1]);
+            const int64_t mpe = int64_t(mr & 255) * mp_strides[0] + int64_t((mr >> 8) * H + e) * mp_strides[2];
             const float4 c4 = ((const device float4*)cw)[e];
             const float norm = 1.0f / metal::precise::sqrt(float(5));
             T h0 = mp[mpe], h1 = mp[mps1 + mpe], h2 = mp[2 * mps1 + mpe];
@@ -4037,6 +4045,48 @@ inline void ink2e_mxp6_dot_r1(
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SC5_DIRECT_DOWN"] != "0"
     private static let fusedDownPostSc5Kernel = makeFusedDownPostSc5Kernel(direct: false)
     private static let directDownPostSc5Kernel = makeFusedDownPostSc5Kernel(direct: true)
+    private static let fusedMxDownPostEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FUSED_MX_DOWN_POST"] != "0"
+    private static let fusedDownPostMxSc3Kernel = makeFusedDownPostMxSc3Kernel()
+
+    private static func makeFusedDownPostMxSc3Kernel() -> MLXFast.MLXFastKernel {
+        var source = fusedDownPostSc5Source
+        guard let start = source.range(of: "const int sgPairs ="),
+            let end = source.range(of: "threadgroup_barrier(mem_flags::mem_threadgroup);", range: start.upperBound ..< source.endIndex)
+        else { preconditionFailure("fusedDownPostSc5Source anchor changed") }
+        let mxBlock = """
+            const auto ink2_list = ink2e_make_pair_list<PACK_PLAN, ROWS == 4>(order, ink2_pw, ink2_off);
+            const int sub = int(tid) % SK;
+            const int nl = int(tid) / SK;
+            const int n = int(threadgroup_position_in_grid.x) * (int(nt) / SK) + nl;
+            const bool valid = n < N;
+            const uint row = valid ? uint(n) : 0u;
+            const size_t r0 = size_t(expert) * uint(N) + row;
+            const auto tileBase = sc3 + (size_t(expert) * uint(N / 4) + (row >> 2)) * 32u;
+            const ink2e_mxsc3_regs scRegs = ink2e_mxsc3_preload<MODE>(tileBase, row & 3u, uint(sub));
+            for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
+                const int nb = SINGLE ? pairs : min(MAXP, pairs - first);
+                float acc[MAXP];
+                ink2e_group_mxfp8_sc3_r1<T, WT, K, SK, MAXP, 1, PF1, ALL_FIT, MXOPT, MX_U4>(
+                    x, ink2_list + first, nb, w + r0 * ink2_row_stride<2, K>(),
+                    sc + r0 * ink2_scale_stride<2, K>(), scRegs, sub, acc, 1);
+                #pragma unroll
+                for (int p = 0; p < MAXP; p++) {
+                    if (p >= nb) break;
+                    const float v = ink2e_chain_total<SK>(acc[p]);
+                    if (valid && sub == 0) ysh[ink2_list[first + p]][nl] = static_cast<T>(v);
+                }
+            }
+        }
+        """
+        source.replaceSubrange(start.lowerBound ..< end.lowerBound, with: mxBlock)
+        return MLXFast.metalKernel(
+            name: "inkling2_experts_down_post_mxsc3",
+            inputNames: ["x", "items", "order", "w", "sc3", "sc", "liveRows",
+                         "idx", "wts", "mp", "cw", "res", "an", "sibFlag", "mpRow"],
+            outputNames: ["out", "rt", "sn"],
+            source: source, header: expertsGemvHeader, ensureRowContiguous: false)
+    }
 
     private static func makeFusedDownPostSc5Kernel(direct: Bool) -> MLXFast.MLXFastKernel {
         var source = fusedDownPostSc5Source
@@ -4090,9 +4140,33 @@ inline void ink2e_mxp6_dot_r1(
         return MLXFast.metalKernel(
             name: direct ? "inkling2_experts_down_post_sc5_direct" : "inkling2_experts_down_post_sc5",
             inputNames: ["x", "items", "order", "w", "sc5", "sc", "gs", "liveRows",
-                         "idx", "wts", "mp", "cw", "res", "an", "sibFlag"],
+                         "idx", "wts", "mp", "cw", "res", "an", "sibFlag", "mpRow"],
             outputNames: ["out", "rt", "sn"],
             source: source, header: header, ensureRowContiguous: false)
+    }
+
+    struct RoutedPlan {
+        let indices: MLXArray
+        let items: MLXArray
+        let order: MLXArray
+        let experts: Int
+        let topK: Int
+        let rows: Int
+        let slots: Int
+        let packed: Bool
+    }
+
+    nonisolated(unsafe) private static let mpRowPlainScalars: [MLXArray] = (0 ..< 8).map {
+        let a = MLXArray([Int32($0)], [1]); eval(a); return a
+    }
+    nonisolated(unsafe) private static let mpRowPackedScalars: [MLXArray] = (0 ..< 8).map {
+        let a = MLXArray([Int32(256 + $0)], [1]); eval(a); return a
+    }
+    static func mpRowScalar(row: Int, packed: Bool) -> MLXArray {
+        if (0 ..< 8).contains(row) {
+            return packed ? mpRowPackedScalars[row] : mpRowPlainScalars[row]
+        }
+        return MLXArray([Int32((packed ? 256 : 0) + row)], [1])
     }
 
     /// The capture post-MLP's inputs for one verify layer visit. When bound, the NVFP4 sc5 down
@@ -4101,15 +4175,18 @@ inline void ink2e_mxp6_dot_r1(
     final class FusedPostRequest: @unchecked Sendable {
         let indices: MLXArray, routeWeights: MLXArray, postMLPPrev: MLXArray, convFlat: MLXArray
         let residual: MLXArray, postAttnState: MLXArray, liveRows: MLXArray, sibling: MLXArray
+        let mpRow: MLXArray, routedPlan: RoutedPlan?
         let rows: Int, writeRT: Bool, referenceRounding: Bool
         var result: [MLXArray]? = nil
-        init(indices: MLXArray, routeWeights: MLXArray, postMLPPrev: MLXArray, convFlat: MLXArray,
-             residual: MLXArray, postAttnState: MLXArray, liveRows: MLXArray, sibling: MLXArray,
-             rows: Int, writeRT: Bool, referenceRounding: Bool) {
+        init(indices: MLXArray, routeWeights: MLXArray, postMLPPrev: MLXArray, mpRow: MLXArray,
+             convFlat: MLXArray, residual: MLXArray, postAttnState: MLXArray, liveRows: MLXArray,
+             sibling: MLXArray, rows: Int, writeRT: Bool, referenceRounding: Bool,
+             routedPlan: RoutedPlan? = nil) {
             self.indices = indices; self.routeWeights = routeWeights; self.postMLPPrev = postMLPPrev
-            self.convFlat = convFlat; self.residual = residual; self.postAttnState = postAttnState
-            self.liveRows = liveRows; self.sibling = sibling; self.rows = rows; self.writeRT = writeRT
-            self.referenceRounding = referenceRounding
+            self.mpRow = mpRow; self.convFlat = convFlat; self.residual = residual
+            self.postAttnState = postAttnState; self.liveRows = liveRows; self.sibling = sibling
+            self.rows = rows; self.writeRT = writeRT; self.referenceRounding = referenceRounding
+            self.routedPlan = routedPlan
         }
     }
     @TaskLocal static var fusedPostRequest: FusedPostRequest? = nil
@@ -4945,6 +5022,11 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                 if let planeProbe {
                     groupRouting = [planeProbe.items, planeProbe.order]
                     packedPlan = true
+                } else if let rp = fusedPostRequest?.routedPlan, rp.indices === idx,
+                    rp.experts == experts, rp.topK == topK, rp.rows == rows, rp.slots == slots
+                {
+                    groupRouting = [rp.items, rp.order]
+                    packedPlan = rp.packed
                 } else if let cached = fusedPlans.lookup(
                     indices: idx, experts: experts, topK: topK, rows: rows, slots: slots)
                 {
@@ -5088,6 +5170,40 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                 let pIn = expertRoutingInputs(
                     p6.map { [weight, ps.packed, down.scales!, $0.packed, $0.warpOff, $0.escapes, $0.lut32] }
                         ?? (isMx ? [weight, ps.packed, down.scales!] : [weight, ps.packed, down.scales!, down.globalScale ?? constants.one]))
+                if isMx, p6 == nil, fusedMxDownPostEnabled, fusedDownPostEnabled, Inkling2RowSkip.enabled,
+                    let req = fusedPostRequest, req.rows == rows, groupRouting.count == 2, singleBlock,
+                    downThreads == 32, downPerTile == 4, slots * downThreads <= 1024,
+                    hidden % downPerTile == 0, (2 ... 4).contains(rows)
+                {
+                    let mxKey = LaunchKey(
+                        kernel: 185 + flags, dtype: x.dtype, weightType: down.weight.dtype,
+                        a: downKey.a,
+                        b: hidden, c: intermediate, d: experts, e: topK,
+                        f: rows + 100 * slots + 10_000 * (req.writeRT ? 1 : 0)
+                            + 20_000 * (req.referenceRounding ? 1 : 0)
+                            + 40_000 * (fusedDownPostParallelRows ? 1 : 0))
+                    let mxLaunch = localLaunches.launch(mxKey) {
+                        let extra: [(String, any KernelTemplateArg)] =
+                            [("MAXP", maxPairs), ("SINGLE", singleBlock), ("MODE", ps.mode), ("PF1", pf),
+                             ("ALL_FIT", ps.allFit), ("MXOPT", mpOpt), ("MX_U4", moeBit4),
+                             ("PACK_PLAN", packedPlan),
+                             ("DT", downThreads), ("PT", downPerTile), ("H", hidden),
+                             ("RR", req.referenceRounding), ("WRITE_RT", req.writeRT),
+                             ("PARTAIL", fusedDownPostParallelRows), ("PARTAIL_SHUF", false)]
+                        return fusedDownPostMxSc3Kernel.prepare(
+                            template: template(down, n: hidden, k: intermediate, pf: 1, shared: true) + extra,
+                            grid: ((hidden / downPerTile) * slots * downThreads, 1, 1),
+                            threadGroup: (slots * downThreads, 1, 1),
+                            outputShapes: [[rows, hidden], req.writeRT ? [rows, hidden] : [1], [rows, 3, 2 * hidden]],
+                            outputDTypes: [x.dtype, x.dtype, x.dtype])
+                    }
+                    let outs = mxLaunch(
+                        [activated] + groupRouting + pIn
+                            + [req.indices, req.routeWeights, req.postMLPPrev, req.convFlat, req.residual,
+                               req.postAttnState, req.sibling, req.mpRow])
+                    req.result = outs
+                    return outs[0]
+                }
                 if !isMx, fusedDownPostEnabled, Inkling2RowSkip.enabled, let req = fusedPostRequest,
                     req.rows == rows, groupRouting.count == 2, slots * downThreads <= 1024,
                     downThreads % 32 == 0, hidden % downPerTile == 0
@@ -5132,7 +5248,7 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                     let outs = fusedLaunch(
                         [activated] + groupRouting + pIn
                             + [req.indices, req.routeWeights, req.postMLPPrev, req.convFlat, req.residual,
-                               req.postAttnState, req.sibling])
+                               req.postAttnState, req.sibling, req.mpRow])
                     req.result = outs
                     return outs[0]
                 }

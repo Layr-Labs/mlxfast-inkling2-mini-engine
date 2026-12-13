@@ -64,6 +64,15 @@ public enum Inkling2PagedAttention {
     private static let directPrefixEnabled =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ATTN_DIRECT_PREFIX"] != "0"
 
+    nonisolated(unsafe) private static let convRowScalars: [MLXArray] = (0 ..< 8).map {
+        let a = MLXArray([Int32($0)], [1])
+        eval(a)
+        return a
+    }
+    private static func convRowScalar(_ row: Int) -> MLXArray {
+        (0 ..< convRowScalars.count).contains(row) ? convRowScalars[row] : MLXArray([Int32(row)], [1])
+    }
+
     /// Coalesced `uint4` K/Q in-warp transpose for `fused8Body`/`fused8PrepBody`/`split8Core`
     /// (`DARKBLOOM_INKLING2_FUSED8_U4_OPT`, default `3`: bit 0 = K/Q `uint4` ON for the full key pages;
     /// bit 1 = the page holding `qstart` in the same `uint4` form in the fused-prep attention; `1` = the
@@ -92,6 +101,9 @@ public enum Inkling2PagedAttention {
         return found ? bits : 0
     }()
 
+    /// Dense prefill only. Reuse the eight overlapping relative distances in threadgroup storage.
+    private static let prefillRingBias = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_RING_BIAS"] != "0"
+
     /// Inputs for fused `attentionPrep` + `fused8Body` decode/verify attention (`KS == 4`, `L <= 4`).
     public struct FusedPrepInputs {
         public let products: MLXArray
@@ -117,6 +129,8 @@ public enum Inkling2PagedAttention {
         /// When true (with `gateOffset != nil`, BF16, `b * l <= 4`), stores the pregated output directly
         /// in W3 pair layout `[4, queryHeads * headDim]` for single-`uint4` zero-shuffle `oProj` loads.
         public var prepackOProj: Bool = false
+        /// Row index inside `convPrev` when reading an unsliced `[P, 3, 2 * kvHeads * headDim]` backing (`b == 1`).
+        public var convPrevRow: Int = 0
 
         public init(
             products: MLXArray, queryScale: MLXArray, relativeScale: MLXArray,
@@ -721,6 +735,9 @@ public enum Inkling2PagedAttention {
             combinePrefillValueStages: densePrefill && tokenMajor && dtype == .bfloat16
                 && headDim == 128 && gqa == 3 && densePrefillValueStagesEnabled,
             prefillGrid: densePrefill && prefillReg8 ? Self.prefillAttnGrid : 0,
+            ringBias: prefillReg8 && Self.prefillRingBias && b == 1 && tokenMajor
+                && dtype == .bfloat16 && qpt == 16 && gqa == 3 && relativeWidth == 16
+                && extent == 1024 && l >= 64 && l <= extent,
             u4Opt: (pass == .fused || pass == .split) && passPSUB == 8 ? (Self.fused8U4Opt & 1) : 0)
         if pass == .fused {
             let (counters, states) = plan.workspace.buffers(
@@ -970,7 +987,8 @@ public enum Inkling2PagedAttention {
             prep.products.dtype == dtype, prep.products.ndim == 2,
             prep.products.dim(0) == b * l, prep.products.dim(1) == prep.ntot,
             prep.convPrev.dtype == dtype, prep.convPrev.ndim == 3,
-            prep.convPrev.dim(0) == b, prep.convPrev.dim(1) == 3,
+            (prep.convPrev.dim(0) == b || (b == 1 && prep.convPrevRow >= 0 && prep.convPrevRow < prep.convPrev.dim(0))),
+            prep.convPrev.dim(1) == 3,
             prep.convPrev.dim(2) == 2 * kvHeads * headDim
         else { return nil }
         let gqa = queryHeads / kvHeads
@@ -1038,7 +1056,7 @@ public enum Inkling2PagedAttention {
                 outputDTypes: [dtype, .int32, dtype])
         }
         var args = [MLXArray]()
-        args.reserveCapacity(14 + storageInputs.count)
+        args.reserveCapacity(15 + storageInputs.count)
         args.append(proj); args.append(prep.products); args.append(prep.queryScale)
         args.append(prep.relativeScale); args.append(prep.keyStatic); args.append(prep.valueStatic)
         args.append(prep.convPrev); args.append(prep.params)
@@ -1046,6 +1064,7 @@ public enum Inkling2PagedAttention {
         args.append(cache.tables); args.append(plan.rowInfo); args.append(cache.writeFence)
         args.append(counters); args.append(states)
         if rowLimited, let liveRows { args.append(liveRows) }
+        args.append(Self.convRowScalar(prep.convPrevRow))
         let outputs = launch(args, stream: stream)
         return FusedPrepOutput(
             output: outputs[0], convState: outputs[2], writeFence: outputs[1],
@@ -1271,6 +1290,7 @@ public enum Inkling2PagedAttention {
         var combinePrefillValueStages: Bool = false
         /// Dense r8 prefill: the `prefillAttnGrid` bits applied to its source.
         var prefillGrid: Int = 0
+        var ringBias: Bool = false
         var u4Opt: Int = 0
         var prep: PrepVariant? = nil
 
@@ -1356,7 +1376,7 @@ public enum Inkling2PagedAttention {
                     + (psub > 1 ? "_p\(psub)" : "")
                     + (densePrefill ? "_dense" : "") + (rowLimited ? "_lr" : "")
                     + (hasGate ? (hasGateLut ? "_oglut" : "_og") : "")
-                    + (prefillReg8 ? "_r8" : "")
+                    + (prefillReg8 ? (ringBias ? "_r8_rb40" : "_r8") : "")
                     + (combinePrefillValueStages ? "_pv_stage" : "")
                     + (prefillGrid & 1 != 0 ? "_qb" : "") + (prefillGrid & 2 != 0 ? "_ve" : "")
                     + (u4Opt != 0 ? "_u\(u4Opt)" : "")
@@ -1423,7 +1443,7 @@ public enum Inkling2PagedAttention {
                 case .fusedPrep:
                     let binding = storageBinding(variant.storageBindings, mapped: false)
                     let pageInputs = binding.names.filter { $0 != "segoff" }
-                    let extra = ["counters", "work"] + (variant.rowLimited ? ["liveRows"] : [])
+                    let extra = ["counters", "work"] + (variant.rowLimited ? ["liveRows"] : []) + ["convRow"]
                     made = MLXFast.metalKernel(
                         name: name,
                         inputNames: ["proj", "prod", "qs", "rsc", "kw", "vw", "convPrev", "prm"]
@@ -1456,7 +1476,7 @@ public enum Inkling2PagedAttention {
                             : Inkling2PagedAttentionMetal.fusedBody
                     case .prefill:
                         let record = Inkling2PagedAttentionMetal.prefillSource(
-                            combineValueStages: variant.combinePrefillValueStages)
+                            combineValueStages: variant.combinePrefillValueStages, ringBias: variant.ringBias)
                         body = Inkling2PagedAttentionMetal.prefillGridSource(record, bits: variant.prefillGrid) ?? record
                     default:
                         body =

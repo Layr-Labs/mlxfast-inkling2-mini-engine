@@ -1245,13 +1245,15 @@ extension Inkling2Kernels {
     }
 
     static func loopMessagesFlat(
-        queries: MLXArray, blocks: [MLXArray], partial: MLXArray, launchCache: LocalLaunchCache? = nil
+        queries: MLXArray, blocks: [MLXArray], partial: MLXArray,
+        batch: Int? = nil, length: Int? = nil, launchCache: LocalLaunchCache? = nil
     ) -> MLXArray? {
+        let isFlat = partial.ndim == 2 && batch != nil && length != nil
         guard active, fusedLayerActive, queries.ndim == 3, queries.dtype == .float32,
-            partial.ndim == 3, blocks.count <= 6, supportsActivation(partial.dtype),
+            (partial.ndim == 3 || isFlat), blocks.count <= 6, supportsActivation(partial.dtype),
             blocks.allSatisfy({ $0.shape == partial.shape && $0.dtype == partial.dtype })
         else { return nil }
-        let (b, l, h) = (partial.dim(0), partial.dim(1), partial.dim(2))
+        let (b, l, h) = isFlat ? (batch!, length!, partial.dim(1)) : (partial.dim(0), partial.dim(1), partial.dim(2))
         let (layers, nq) = (queries.dim(0), queries.dim(1))
         guard queries.dim(2) == h, nq <= 4, l <= 16 else { return nil }
         let rows = b * l, s = blocks.count + 1, dtype = partial.dtype
@@ -1264,9 +1266,9 @@ extension Inkling2Kernels {
                 outputShapes: [[layers, rows, nq, h]], outputDTypes: [.float32])
         }
         let d = layerConstants.dummy(dtype)
-        var args = [partial.reshaped(rows, h)]
+        var args = [partial.ndim == 2 ? partial : partial.reshaped(rows, h)]
         args.reserveCapacity(10)
-        for i in 0 ..< 6 { args.append(i < blocks.count ? blocks[i].reshaped(rows, h) : d) }
+        for i in 0 ..< 6 { args.append(i < blocks.count ? (blocks[i].ndim == 2 ? blocks[i] : blocks[i].reshaped(rows, h)) : d) }
         args.append(queries); args.append(layerConstants.param(1e-6))
         args.append(liveRowsScalar(allowSkip: b == 1 && l > 1))
         return launch(args)[0]
@@ -3467,7 +3469,7 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
     /// `(mp, cw)` across rows (`0 B` spill); skips unused `rt` writes when `WRITE_RT == false`.
     private static let postMLPSlidingKernel = MLXFast.metalKernel(
         name: "inkling2_post_mlp_sliding",
-        inputNames: ["y", "idx", "wts", "mp", "cw", "res", "an"],
+        inputNames: ["y", "idx", "wts", "mp", "cw", "res", "an", "mpRow"],
         outputNames: ["out", "rt", "sn"],
         source: """
             const int e = int(thread_position_in_grid.x);
@@ -3494,7 +3496,8 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
             else threadgroup_barrier(mem_flags::mem_threadgroup);
             if (e >= H) return;
             const float4 c4 = ((const device float4*)cw)[e];
-            const int64_t mps1 = mp_strides[1], mpe = e * mp_strides[2];
+            const int mr = mpRow[0];
+            const int64_t mps1 = mp_strides[1], mpe = int64_t(mr & 255) * mp_strides[0] + int64_t((mr >> 8) * H + e) * mp_strides[2];
             T h0 = mp[0 * mps1 + mpe], h1 = mp[1 * mps1 + mpe], h2 = mp[2 * mps1 + mpe];
             #pragma unroll
             for (int t = 0; t < ROWS; t++) {
@@ -3528,7 +3531,7 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
     /// branchless combines, sunk `c4` load, and optional `rt` elision (`0 B` spill).
     private static let postMLPCapture2DKernel = MLXFast.metalKernel(
         name: "inkling2_post_mlp_cap2d",
-        inputNames: ["y", "idx", "wts", "mp", "cw", "res", "an", "liveRows", "sibFlag"],
+        inputNames: ["y", "idx", "wts", "mp", "cw", "res", "an", "liveRows", "sibFlag", "mpRow"],
         outputNames: ["out", "rt", "sn"],
         source: """
             const int e = int(thread_position_in_grid.x);
@@ -3560,7 +3563,9 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (e >= H) return;
-            const int mps1 = int(mp_strides[1]), mpe = e * int(mp_strides[2]);
+            const int mr = mpRow[0];
+            const int mps1 = int(mp_strides[1]);
+            const int64_t mpe = int64_t(mr & 255) * mp_strides[0] + int64_t((mr >> 8) * H + e) * mp_strides[2];
             const device T* ye = y + e;
             auto combineRow = [&](int slot) -> T {
                 float sum = 0.0f;
@@ -3602,7 +3607,7 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
     /// redundant expert reads (`45 GPR, 0 B spill` on `applegpu_g17s`, 0-ULP exact with 2D).
     private static let postMLPCapture1DKernel = MLXFast.metalKernel(
         name: "inkling2_post_mlp_cap1d",
-        inputNames: ["y", "idx", "wts", "mp", "cw", "res", "an", "liveRows", "sibFlag"],
+        inputNames: ["y", "idx", "wts", "mp", "cw", "res", "an", "liveRows", "sibFlag", "mpRow"],
         outputNames: ["out", "rt", "sn"],
         source: capture1DSource("""
             const int e = int(thread_position_in_grid.x);
@@ -3642,7 +3647,9 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (e >= H) return;
-            const int mps1 = int(mp_strides[1]), mpe = e * int(mp_strides[2]);
+            const int mr = mpRow[0];
+            const int mps1 = int(mp_strides[1]);
+            const int64_t mpe = int64_t(mr & 255) * mp_strides[0] + int64_t((mr >> 8) * H + e) * mp_strides[2];
             const device T* ye = y + e;
             const float4 c4 = ((const device float4*)cw)[e];
             const float norm = 1.0f / metal::precise::sqrt(float(5));
@@ -3759,7 +3766,7 @@ extension Inkling2Kernels {
     /// 1D single-pass (`tg = 64`, default) or 2D-parallel (`tg = 128`).
     static func postMLPCapture(
         expertOutputs: MLXArray, indices: MLXArray, routeWeights: MLXArray,
-        postMLPPrev: MLXArray, convFlat: MLXArray, residual: MLXArray, postAttnState: MLXArray,
+        postMLPPrev: MLXArray, mpRow: MLXArray? = nil, convFlat: MLXArray, residual: MLXArray, postAttnState: MLXArray,
         liveRows: MLXArray, dtype: DType, hidden h: Int, rows l: Int, topK: Int,
         writeRT: Bool, referenceRounding rr: Bool = referenceRounding,
         packedPlan: Bool = false, launchCache: LocalLaunchCache? = nil
@@ -3782,7 +3789,7 @@ extension Inkling2Kernels {
         }
         let launch = launchCache?.launch(postKey, makeLaunch) ?? Self.launches.launch(postKey, makeLaunch)
         let sibArr = (l == 3 ? Inkling2SiblingVerify.current : nil) ?? Inkling2SiblingVerify.zero
-        return launch([expertOutputs, indices, routeWeights, postMLPPrev, convFlat, residual, postAttnState, liveRows, sibArr])
+        return launch([expertOutputs, indices, routeWeights, postMLPPrev, convFlat, residual, postAttnState, liveRows, sibArr, mpRow ?? mpRowScalar(row: 0, packed: false)])
     }
 
     /// Overrides `fusedLayerEnabled` for the current task (tests and benchmarks).
@@ -3956,8 +3963,8 @@ extension Inkling2Kernels {
         partial: MLXArray, blocks: [MLXArray], queries: MLXArray?, norm: MLXArray,
         router: Inkling2Router, routerWeight w: MLXArray, eps: Float,
         dtype: DType, rows: Int, hidden: Int, epsParams: MLXArray,
-        packPlan: Bool = false, launchCache: LocalLaunchCache
-    ) -> (mlpInput: MLXArray, indices: MLXArray, weights: MLXArray, selection: MLXArray)?
+        packPlan: Bool = false, directPlan: Bool = false, launchCache: LocalLaunchCache
+    ) -> (mlpInput: MLXArray, indices: MLXArray, weights: MLXArray, selection: MLXArray, plan: RoutedPlan)?
     {
         guard fusedMlpRouterEnabled, fusedRouter, fusedRouterMultiRow, narrowOperands,
             rows >= 2, rows <= 8, (dtype == .bfloat16 || dtype == .float16), w.dtype == dtype
@@ -4005,8 +4012,11 @@ extension Inkling2Kernels {
             w, bias, routerParamsArray(router.routeScale), counters,
         ]
         let out = launch(inp)
-        storeFusedPlan(indices: out[1], items: out[5], order: out[6], experts: experts, topK: topK, rows: rows, slots: slots, packed: packed)
-        return (out[0], out[1], out[2], out[3])
+        if !directPlan {
+            storeFusedPlan(indices: out[1], items: out[5], order: out[6], experts: experts, topK: topK, rows: rows, slots: slots, packed: packed)
+        }
+        let plan = RoutedPlan(indices: out[1], items: out[5], order: out[6], experts: experts, topK: topK, rows: rows, slots: slots, packed: packed)
+        return (out[0], out[1], out[2], out[3], plan)
     }
 
     private static func rowMixConvNormRouter(
@@ -4014,9 +4024,9 @@ extension Inkling2Kernels {
         blocks: [MLXArray], queries: MLXArray?, norm: MLXArray, router: Inkling2Router, routerWeight w: MLXArray,
         eps: Float, dtype: DType, rows: Int, hidden: Int, capture: Bool,
         flatWeight: MLXArray, convKernel ks: Int, epsParams: MLXArray, tokensParams: MLXArray,
-        packPlan: Bool = false, launchCache: LocalLaunchCache
+        packPlan: Bool = false, directPlan: Bool = false, launchCache: LocalLaunchCache
     ) -> (mlpInput: MLXArray, residual: MLXArray, postAttnState: MLXArray,
-          indices: MLXArray, weights: MLXArray, selection: MLXArray)?
+          indices: MLXArray, weights: MLXArray, selection: MLXArray, plan: RoutedPlan)?
     {
         guard fusedMlpRouterEnabled, fusedRouter, fusedRouterMultiRow, narrowOperands,
             rows >= 2, rows <= 8, (dtype == .bfloat16 || dtype == .float16), w.dtype == dtype
@@ -4065,8 +4075,11 @@ extension Inkling2Kernels {
             w, bias, routerParamsArray(router.routeScale), counters,
         ]
         let out = launch(inp)
-        storeFusedPlan(indices: out[3], items: out[7], order: out[8], experts: experts, topK: topK, rows: rows, slots: slots, packed: packed)
-        return (out[0], out[1], out[2], out[3], out[4], out[5])
+        if !directPlan {
+            storeFusedPlan(indices: out[3], items: out[7], order: out[8], experts: experts, topK: topK, rows: rows, slots: slots, packed: packed)
+        }
+        let plan = RoutedPlan(indices: out[3], items: out[7], order: out[8], experts: experts, topK: topK, rows: rows, slots: slots, packed: packed)
+        return (out[0], out[1], out[2], out[3], out[4], out[5], plan)
     }
 
     private static func messageGatesFlatScaleAndRouter(
@@ -4075,8 +4088,8 @@ extension Inkling2Kernels {
         router: Inkling2Router, routerWeight w: MLXArray, eps: Float,
         dtype: DType, rows: Int, hidden: Int,
         precomputedFG: (arrays: [MLXArray], dtype: DType, rank: Int)?,
-        epsParams: MLXArray, packPlan: Bool = false, launchCache: LocalLaunchCache
-    ) -> (mlpInput: MLXArray, indices: MLXArray, weights: MLXArray, selection: MLXArray)?
+        epsParams: MLXArray, packPlan: Bool = false, directPlan: Bool = false, launchCache: LocalLaunchCache
+    ) -> (mlpInput: MLXArray, indices: MLXArray, weights: MLXArray, selection: MLXArray, plan: RoutedPlan)?
     {
         guard fusedMlpRouterEnabled, gateTailCoalescedEnabled, gateTailSharedEnabled,
             fusedRouter, fusedRouterMultiRow, narrowOperands,
@@ -4140,8 +4153,11 @@ extension Inkling2Kernels {
         }
         let bias = router.bias.dtype == .float32 ? router.bias : router.bias.asType(.float32)
         let out = launch([vals, norm, epsParams, lrScalar, w, bias, routerParamsArray(router.routeScale), counters])
-        storeFusedPlan(indices: out[1], items: out[5], order: out[6], experts: experts, topK: topK, rows: rows, slots: slots, packed: packed)
-        return (out[0], out[1], out[2], out[3])
+        if !directPlan {
+            storeFusedPlan(indices: out[1], items: out[5], order: out[6], experts: experts, topK: topK, rows: rows, slots: slots, packed: packed)
+        }
+        let plan = RoutedPlan(indices: out[1], items: out[5], order: out[6], experts: experts, topK: topK, rows: rows, slots: slots, packed: packed)
+        return (out[0], out[1], out[2], out[3], plan)
     }
 
     private static func gateTailScale(
@@ -4396,18 +4412,19 @@ extension Inkling2Kernels {
     static func decoderLayer(
         _ layer: Inkling2DecoderLayer, prepared prep: PreparedLayer, _ hidden: MLXArray,
         blocks: [MLXArray], flatMessages: MLXArray?, messages: MLXArray?, slot: Int,
-        state: Inkling2StepState, step: StepContext
+        state: Inkling2StepState, step: StepContext, returnFlat: Bool = false
     ) -> MLXArray? {
         guard fusedLayerActive else { return nil }
         let (b, l, h, rows, dtype) = (step.b, step.l, step.h, step.rows, step.dtype)
         let attention = layer.attention, isFull = layer.isFull, topK = layer.mlp.router.topK
-        let mlpBlocks = layer.isBlockBoundary ? blocks + [hidden] : blocks
+        let flat = hidden.ndim == 2 ? hidden : hidden.reshaped(rows, h)
+        let mlpBlocks = layer.isBlockBoundary ? blocks + [flat] : blocks
         guard rows <= maximumExpertRows, rows * topK <= Int(UInt16.max), blocks.count <= 6, mlpBlocks.count <= 6 else { return nil }
         let msg: MLXArray?
         if let flatMessages { guard flatMessages.shape == [rows, 4, h] else { return nil }; msg = flatMessages }
         else if let messages { guard messages.shape == [b, l, 4, h] else { return nil }; msg = messages.reshaped(rows, 4, h) }
         else { msg = nil }
-        let lc = step.launchCache, eps = attention.eps, flat = hidden.reshaped(rows, h)
+        let lc = step.launchCache, eps = attention.eps
         let convSlot = step.engine?.packedConvStates(slot: slot)
         let qkvSlcBytes = (rows >= 1 && rows <= 4 && Inkling2Diagnostics.section == nil
             && Inkling2BytesProjection.slcTouchQkvMB > 0)
@@ -4519,14 +4536,15 @@ extension Inkling2Kernels {
         let convOut: MLXArray
         var attPregated = false
         var attPrepacked = false
-        let postAttnPrevEarly = convSlot?.postAttention ?? state.convState(slot: slot, .postAttention) ?? MLXArray.zeros([b, convKernel - 1, h], dtype: dtype)
+        let postAttnPrevEarly = convSlot?.ssm ?? state.convState(slot: slot, .postAttention) ?? MLXArray.zeros([b, convKernel - 1, h], dtype: dtype)
+        let postAttnPrevRow = convSlot?.prevSlot ?? 0
         // Pregate only when the fused oProj below is certain to take it (same predicate).
         let cachedOProjBank = (engine != nil && Inkling2Diagnostics.section == nil
             && convKernel == 4 && dtype == .bfloat16)
             ? Inkling2BytesProjection.oProjPostAttnConvBank(
                 rows: rows, k: heads * headDim, products: products, offset: prep.go,
                 weight: attention.outputProjection.weight, convState: postAttnPrevEarly,
-                convWeight: prep.postAttnConvFlat, hidden: flat, tokens: l)
+                convWeight: prep.postAttnConvFlat, hidden: flat, tokens: l, apRow: postAttnPrevRow)
             : nil
         let pregateGO: Int? = Inkling2BytesProjection.attnPregateEnabled && cachedOProjBank != nil
             ? prep.go : nil
@@ -4553,6 +4571,7 @@ extension Inkling2Kernels {
                         referenceRounding: referenceRounding, capture: capture)
                     fp.gateOffset = pregateGO
                     fp.prepackOProj = oProjPrepack
+                    fp.convPrevRow = convSlot.prevSlot
                     return fp
                 }(),
                 fallback: {
@@ -4601,10 +4620,13 @@ extension Inkling2Kernels {
         let mlpGate = layer.controllers?.mlp, mlpEps = layer.mlpNorm.eps, router = layer.mlp.router
         let residual: MLXArray, postAttnState: MLXArray, mlpInput: MLXArray
         var mlpTail: [MLXArray]?
-        var fusedRoute: (indices: MLXArray, weights: MLXArray, selection: MLXArray, packedPlan: Bool)?
+        var fusedRoute: (indices: MLXArray, weights: MLXArray, selection: MLXArray, packedPlan: Bool, plan: RoutedPlan)?
         let canPackPlan = b == 1 && convKernel == 4
             && canUsePackedPlan(dtype: dtype, rows: rows, experts: prep.gateUp.experts, topK: router.topK,
                                 gateUp: prep.gateUp, down: prep.downBank)
+        let writeRT = engine == nil || Inkling2Diagnostics.section != nil
+        let postMLPGated = (b == 1 && capture && convKernel == 4 && (2 ... 8).contains(l))
+        let willUseFusedPost = fusedDownPostEnabled && postMLPGated && postMLPCapture1DActive
         let oProjSlcBytes = (rows >= 1 && rows <= 4 && engine != nil && Inkling2Diagnostics.section == nil
             && Inkling2BytesProjection.slcTouchOProjMB > 0)
             ? (Inkling2BytesProjection.slcTouchOProjMB * 1024 * 1024) : 0
@@ -4634,7 +4656,8 @@ extension Inkling2Kernels {
                 pregated: attPregated,
                 prepacked: attPrepacked,
                 preResolvedBank: cachedOProjBank,
-                slcDep: oProjSlcDep)
+                slcDep: oProjSlcDep,
+                apRow: postAttnPrevRow)
         {
             residual = fusedPost.residual
             postAttnState = fusedPost.convState
@@ -4679,10 +4702,10 @@ extension Inkling2Kernels {
                     hg: gateInput, messages: msg, msg0: 3, norm: prep.mlpNorms[0],
                     router: router, routerWeight: prep.routerHalfWeight, eps: mlpEps,
                     dtype: dtype, rows: rows, hidden: h, precomputedFG: prep.mlpGateFG,
-                    epsParams: prep.mlpEpsParams, packPlan: canPackPlan, launchCache: lc)
+                    epsParams: prep.mlpEpsParams, packPlan: canPackPlan, directPlan: willUseFusedPost, launchCache: lc)
                 {
                     mlpInput = fr.mlpInput
-                    fusedRoute = (fr.indices, fr.weights, fr.selection, canPackPlan)
+                    fusedRoute = (fr.indices, fr.weights, fr.selection, canPackPlan, fr.plan)
                 } else if !(rows == 1 && routerTailOnLoad), let flatMlp = messageGatesFlatAndScale(
                     [mlpGate], pre: postDown == nil ? post[0] : nil, down: postDown?[1],
                     hg: postDown?[0] ?? post[1], messages: msg, msg0: 3, norms: prep.mlpNorms, eps: mlpEps,
@@ -4703,10 +4726,10 @@ extension Inkling2Kernels {
                 partial: residual, blocks: mlpBlocks, queries: prep.mlpQueryFP32, norm: prep.mlpNorms[0],
                 router: router, routerWeight: prep.routerHalfWeight, eps: mlpEps,
                 dtype: dtype, rows: rows, hidden: h, epsParams: prep.mlpEpsParams,
-                packPlan: canPackPlan, launchCache: lc)
+                packPlan: canPackPlan, directPlan: willUseFusedPost, launchCache: lc)
             {
                 mlpInput = fr.mlpInput
-                fusedRoute = (fr.indices, fr.weights, fr.selection, canPackPlan)
+                fusedRoute = (fr.indices, fr.weights, fr.selection, canPackPlan, fr.plan)
             } else {
                 let post = rowMix(
                     partial: residual, convolved: nil, blocks: mlpBlocks, queries: prep.mlpQueryFP32, norms: prep.mlpNorms,
@@ -4744,7 +4767,8 @@ extension Inkling2Kernels {
             }
             Inkling2Diagnostics.section?("attention", [projected])
 
-            let postConv = (a: projected, state: postAttnPrev, weight: layer.postAttentionConvolution.weight, hidden: flat, boundary: layer.isBlockBoundary, tokens: l)
+            let postAttnPrevFallback = engine?.convState(slot: slot, .postAttention) ?? postAttnPrev
+            let postConv = (a: projected, state: postAttnPrevFallback, weight: layer.postAttentionConvolution.weight, hidden: flat, boundary: layer.isBlockBoundary, tokens: l)
             if let mlpGate, let msg {
                 let postDown = rowMixDown(partial: nil, convolved: postConv, blocks: mlpBlocks, queries: prep.mlpQueryFP32, norms: prep.mlpNorms,
                     gates: [mlpGate], messages: msg, msg0: 3, eps: mlpEps, dtype: dtype, rows: rows, hidden: h,
@@ -4762,10 +4786,10 @@ extension Inkling2Kernels {
                     hg: postDown?[0] ?? post[1], messages: msg, msg0: 3, norm: prep.mlpNorms[0],
                     router: router, routerWeight: prep.routerHalfWeight, eps: mlpEps,
                     dtype: dtype, rows: rows, hidden: h, precomputedFG: prep.mlpGateFG,
-                    epsParams: prep.mlpEpsParams, packPlan: canPackPlan, launchCache: lc)
+                    epsParams: prep.mlpEpsParams, packPlan: canPackPlan, directPlan: willUseFusedPost, launchCache: lc)
                 {
                     mlpInput = fr.mlpInput
-                    fusedRoute = (fr.indices, fr.weights, fr.selection, canPackPlan)
+                    fusedRoute = (fr.indices, fr.weights, fr.selection, canPackPlan, fr.plan)
                 } else if !(rows == 1 && routerTailOnLoad), let flatMlp = messageGatesFlatAndScale(
                     [mlpGate], pre: postDown == nil ? post[0] : nil, down: postDown?[1],
                     hg: postDown?[0] ?? post[1], messages: msg, msg0: 3, norms: prep.mlpNorms, eps: mlpEps,
@@ -4788,10 +4812,10 @@ extension Inkling2Kernels {
                 dtype: dtype, rows: rows, hidden: h, capture: capture,
                 flatWeight: prep.postAttnConvFlat, convKernel: convKernel,
                 epsParams: prep.mlpEpsParams, tokensParams: step.tokensParams,
-                packPlan: canPackPlan, launchCache: lc)
+                packPlan: canPackPlan, directPlan: willUseFusedPost, launchCache: lc)
             {
                 mlpInput = fr.mlpInput; residual = fr.residual; postAttnState = fr.postAttnState
-                fusedRoute = (fr.indices, fr.weights, fr.selection, canPackPlan)
+                fusedRoute = (fr.indices, fr.weights, fr.selection, canPackPlan, fr.plan)
                 if engine == nil { state.setConvState(slot: slot, .postAttention, postAttnState, input: projected.reshaped(b, l, h)) }
             } else {
                 let post = rowMix(
@@ -4808,7 +4832,7 @@ extension Inkling2Kernels {
 
         let indices: MLXArray, routeWeights: MLXArray, selection: MLXArray
         let packedPlan: Bool
-        if let fr = fusedRoute { (indices, routeWeights, selection, packedPlan) = fr }
+        if let fr = fusedRoute { (indices, routeWeights, selection, packedPlan) = (fr.indices, fr.weights, fr.selection, fr.packedPlan) }
         else {
             packedPlan = false
             let routerOnLoad = rows == 1 && routerTailOnLoad ? mlpTail.flatMap {
@@ -4825,18 +4849,18 @@ extension Inkling2Kernels {
         }
         Inkling2Diagnostics.routerIndices?(indices); Inkling2Diagnostics.routerSelection?(selection)
         Inkling2Diagnostics.section?("router", [indices, routeWeights])
-        let postMLPPrev = convSlot?.postMLP ?? state.convState(slot: slot, .postMLP) ?? MLXArray.zeros([b, convKernel - 1, h], dtype: dtype)
-        let writeRT = engine == nil || Inkling2Diagnostics.section != nil
-        let postMLPGated = (b == 1 && capture && convKernel == 4 && (2 ... 8).contains(l))
+        let postMLPPrevArr = convSlot?.ssm ?? state.convState(slot: slot, .postMLP) ?? MLXArray.zeros([b, convKernel - 1, h], dtype: dtype)
+        let postMLPMpRow = mpRowScalar(row: convSlot?.prevSlot ?? 0, packed: convSlot != nil)
         // Capture verify visits: let the NVFP4 down launch fold in the 1D capture post-MLP.
         let fusedPost: FusedPostRequest? =
-            fusedDownPostEnabled && postMLPGated && postMLPCapture1DActive
+            willUseFusedPost
             ? FusedPostRequest(
-                indices: indices, routeWeights: routeWeights, postMLPPrev: postMLPPrev,
+                indices: indices, routeWeights: routeWeights, postMLPPrev: postMLPPrevArr, mpRow: postMLPMpRow,
                 convFlat: prep.postMLPConvFlat, residual: residual, postAttnState: postAttnState,
                 liveRows: liveRowsScalar(allowSkip: true),
                 sibling: (l == 3 ? Inkling2SiblingVerify.current : nil) ?? Inkling2SiblingVerify.zero,
-                rows: l, writeRT: writeRT, referenceRounding: referenceRounding)
+                rows: l, writeRT: writeRT, referenceRounding: referenceRounding,
+                routedPlan: fusedRoute?.plan)
             : nil
         if moeSlcActive {
             let curLiveRows = liveRowsScalar(allowSkip: true)
@@ -4861,29 +4885,30 @@ extension Inkling2Kernels {
                     template: [("T", dtype), ("H", h), ("TOPK", topK), ("ROWS", l), ("RR", referenceRounding), ("TG", tg), ("WRITE_RT", writeRT), ("PACK_PLAN", packedPlan)],
                     grid: ((h + tg - 1) / tg * tg, 1, 1), threadGroup: (tg, 1, 1),
                     outputShapes: [[rows, h], writeRT ? [rows, h] : [1], [1, 3, 2 * h]], outputDTypes: [dtype, dtype, dtype])
-            }([expertOutputs, indices, routeWeights, postMLPPrev, prep.postMLPConvFlat, residual, postAttnState])
+            }([expertOutputs, indices, routeWeights, postMLPPrevArr, prep.postMLPConvFlat, residual, postAttnState, postMLPMpRow])
         } else if let fused = fusedPost?.result {
             finished = fused
         } else if b == 1, capture, convKernel == 4, (2 ... 8).contains(l) {
             finished = postMLPCapture(
                 expertOutputs: expertOutputs, indices: indices, routeWeights: routeWeights,
-                postMLPPrev: postMLPPrev, convFlat: prep.postMLPConvFlat, residual: residual,
+                postMLPPrev: postMLPPrevArr, mpRow: postMLPMpRow, convFlat: prep.postMLPConvFlat, residual: residual,
                 postAttnState: postAttnState, liveRows: liveRowsScalar(allowSkip: true),
                 dtype: dtype, hidden: h, rows: l, topK: topK, writeRT: writeRT,
                 packedPlan: packedPlan, launchCache: lc)
         } else {
+            let postMLPPrevFallback = engine?.convState(slot: slot, .postMLP) ?? postMLPPrevArr
             var postKey = LaunchKey(kernel: 34, dtype: dtype, a: h, b: rows, c: l); postKey.d = topK * 100 + convKernel; postKey.e = capture ? 1 : 0
             finished = lc.launch(postKey) {
                 postMLPKernel.prepare(
                     template: [("T", dtype), ("H", h), ("TOPK", topK), ("KS", convKernel), ("LC", l == 1 ? 1 : 0), ("RR", referenceRounding), ("CAP", capture)],
                     grid: ((h + 255) / 256 * 256 * rows, 1, 1), threadGroup: (postMLPThreadgroup, 1, 1),
                     outputShapes: [[rows, h], [rows, h], [capture ? rows : b, convKernel - 1, 2 * h]], outputDTypes: [dtype, dtype, dtype])
-            }([expertOutputs, indices, routeWeights, postMLPPrev, prep.postMLPConvFlat, residual, postAttnState, step.tokensParams])
+            }([expertOutputs, indices, routeWeights, postMLPPrevFallback, prep.postMLPConvFlat, residual, postAttnState, step.tokensParams])
         }
         Inkling2Diagnostics.section?("experts", [finished[1]])
         if let engine { engine.stagePackedConvStates(slot: slot, conv: convOut, ssm: finished[2], length: l) }
         else { state.setConvState(slot: slot, .postMLP, finished[2][.ellipsis, h...], input: finished[1].reshaped(b, l, h)) }
-        let output = finished[0].reshaped(b, l, h)
+        let output = returnFlat ? finished[0] : finished[0].reshaped(b, l, h)
         Inkling2Diagnostics.section?("post-mlp", [output, finished[2]])
         return output
     }

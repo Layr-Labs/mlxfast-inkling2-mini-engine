@@ -138,7 +138,9 @@ enum Inkling2EarlySubmit {
 
 final class Inkling2EngineStepState: Inkling2StepState {
     struct PackedConvSlot {
-        let conv, postAttention, postMLP: MLXArray
+        let conv, ssm: MLXArray
+        let prevSlot: Int
+        fileprivate var splitSSM: (postAttention: MLXArray, postMLP: MLXArray)?
         fileprivate var keyValue: (key: MLXArray, value: MLXArray)?
     }
     let positions: MLXArray
@@ -219,22 +221,48 @@ final class Inkling2EngineStepState: Inkling2StepState {
         let kv = configuration.kvHeads * configuration.headDim, h = configuration.hiddenSize
         let conv, ssm: MLXArray
         if recurrentState.count == 1 {
-            let st = recurrentState[0].inputState(modelLayerIndex: slot)
-            if st == nil {
+            if let (st, slotIdx) = recurrentState[0].rawInputState(modelLayerIndex: slot) {
+                if st.conv == nil && st.ssm == nil {
+                    if let z = zeroSingleRowSlot {
+                        gatheredSlots[slot] = z
+                        return z
+                    }
+                    let zc = MLXArray.zeros([1, k, 2 * kv], dtype: dtype)
+                    let zh2 = MLXArray.zeros([1, k, 2 * h], dtype: dtype)
+                    let z = PackedConvSlot(conv: zc, ssm: zh2, prevSlot: 0)
+                    zeroSingleRowSlot = z
+                    gatheredSlots[slot] = z
+                    return z
+                }
+                let convArr = st.conv ?? MLXArray.zeros([1, k, 2 * kv], dtype: dtype)
+                let ssmArr = st.ssm ?? MLXArray.zeros([1, k, 2 * h], dtype: dtype)
+                let convPrevRow = st.conv != nil ? slotIdx : 0
+                let ssmPrevRow = st.ssm != nil ? slotIdx : 0
+                if convPrevRow == ssmPrevRow {
+                    let res = PackedConvSlot(conv: convArr, ssm: ssmArr, prevSlot: convPrevRow)
+                    gatheredSlots[slot] = res
+                    return res
+                }
+                // Asymmetric missing state: fall back to row-0 alignment on the present tensor.
+                let r = slotIdx ..< (slotIdx + 1)
+                let res = PackedConvSlot(
+                    conv: st.conv.map { $0[r] } ?? convArr,
+                    ssm: st.ssm.map { $0[r] } ?? ssmArr,
+                    prevSlot: 0)
+                gatheredSlots[slot] = res
+                return res
+            } else {
                 if let z = zeroSingleRowSlot {
                     gatheredSlots[slot] = z
                     return z
                 }
                 let zc = MLXArray.zeros([1, k, 2 * kv], dtype: dtype)
-                let (zk, zv) = split(zc, axis: -1)
-                let zh = MLXArray.zeros([1, k, h], dtype: dtype)
-                let z = PackedConvSlot(conv: zc, postAttention: zh, postMLP: zh, keyValue: (zk, zv))
+                let zh2 = MLXArray.zeros([1, k, 2 * h], dtype: dtype)
+                let z = PackedConvSlot(conv: zc, ssm: zh2, prevSlot: 0)
                 zeroSingleRowSlot = z
                 gatheredSlots[slot] = z
                 return z
             }
-            conv = st?.conv ?? MLXArray.zeros([1, k, 2 * kv], dtype: dtype)
-            ssm = st?.ssm ?? MLXArray.zeros([1, k, 2 * h], dtype: dtype)
         } else {
             var cr: [MLXArray] = [], sr: [MLXArray] = []
             cr.reserveCapacity(recurrentState.count); sr.reserveCapacity(recurrentState.count)
@@ -246,9 +274,17 @@ final class Inkling2EngineStepState: Inkling2StepState {
             let p = Inkling2Kernels.gatherRowStates(conv: cr, ssm: sr)
             conv = p?[0] ?? concatenated(cr, axis: 0); ssm = p?[1] ?? concatenated(sr, axis: 0)
         }
-        let (pas, pms) = split(ssm, axis: -1)
-        let res = PackedConvSlot(conv: conv, postAttention: pas, postMLP: pms)
+        let res = PackedConvSlot(conv: conv, ssm: ssm, prevSlot: 0)
         gatheredSlots[slot] = res
+        return res
+    }
+
+    private func ensureSplitSSM(_ packed: inout PackedConvSlot) -> (postAttention: MLXArray, postMLP: MLXArray) {
+        if let views = packed.splitSSM { return views }
+        let s = (recurrentState.count == 1 && packed.ssm.dim(0) > 1)
+            ? packed.ssm[packed.prevSlot ..< (packed.prevSlot + 1)] : packed.ssm
+        let res: (postAttention: MLXArray, postMLP: MLXArray) = split(s, axis: -1)
+        packed.splitSSM = res
         return res
     }
 
@@ -256,7 +292,9 @@ final class Inkling2EngineStepState: Inkling2StepState {
     func keyValueStates(slot: Int) -> (key: MLXArray, value: MLXArray) {
         var packed = packedConvStates(slot: slot)
         if let views = packed.keyValue { return views }
-        let views = split(packed.conv, axis: -1)
+        let c = (recurrentState.count == 1 && packed.conv.dim(0) > 1)
+            ? packed.conv[packed.prevSlot ..< (packed.prevSlot + 1)] : packed.conv
+        let views: (key: MLXArray, value: MLXArray) = split(c, axis: -1)
         packed.keyValue = views
         gatheredSlots[slot] = packed
         return views
@@ -266,8 +304,16 @@ final class Inkling2EngineStepState: Inkling2StepState {
         switch kind {
         case .key: return keyValueStates(slot: slot).key
         case .value: return keyValueStates(slot: slot).value
-        case .postAttention: return packedConvStates(slot: slot).postAttention
-        case .postMLP: return packedConvStates(slot: slot).postMLP
+        case .postAttention:
+            var packed = packedConvStates(slot: slot)
+            let views = ensureSplitSSM(&packed)
+            gatheredSlots[slot] = packed
+            return views.postAttention
+        case .postMLP:
+            var packed = packedConvStates(slot: slot)
+            let views = ensureSplitSSM(&packed)
+            gatheredSlots[slot] = packed
+            return views.postMLP
         }
     }
 
@@ -346,11 +392,13 @@ final class Inkling2EngineStepState: Inkling2StepState {
     }
 
     private func stageCaptured(slot: Int, _ all: [Inkling2ConvKind: (state: MLXArray, input: MLXArray)]) throws {
-        let p = packedConvStates(slot: slot), keep = configuration.convKernelSize - 1
+        let keep = configuration.convKernelSize - 1
         func ctx(_ k: Inkling2ConvKind, _ prev: MLXArray) -> MLXArray { concatenated([prev, all[k]!.input.asType(dtype)], axis: 1) }
         let kv = keyValueStates(slot: slot)
+        let pa = convState(slot: slot, .postAttention)!
+        let pm = convState(slot: slot, .postMLP)!
         let conv = concatenated([ctx(.key, kv.key), ctx(.value, kv.value)], axis: -1)
-        let ssm = concatenated([ctx(.postAttention, p.postAttention), ctx(.postMLP, p.postMLP)], axis: -1)
+        let ssm = concatenated([ctx(.postAttention, pa), ctx(.postMLP, pm)], axis: -1)
         let pos = conv.dim(1) - keep
         let convStrideT = conv.dim(2), ssmStrideT = ssm.dim(2)
         let convStrideB = conv.dim(1) * convStrideT, ssmStrideB = ssm.dim(1) * ssmStrideT

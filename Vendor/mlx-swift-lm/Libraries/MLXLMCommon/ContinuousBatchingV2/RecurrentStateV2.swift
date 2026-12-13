@@ -732,6 +732,13 @@ public final class CBv2RecurrentStateEvaluation {
             ssm: raw.ssm.map { $0[range] })
     }
 
+    public func rawInputState(modelLayerIndex: Int)
+        -> (state: CBv2RecurrentLayerState, prevSlot: Int)?
+    {
+        guard !input.isEmpty, let slot = layout.slot(for: modelLayerIndex) else { return nil }
+        return (input[slot], inputSliceRange?.lowerBound ?? 0)
+    }
+
     public func stage(modelLayerIndex: Int, conv: MLXArray, ssm: MLXArray) throws {
         guard stagedCapturedPositions == nil, stagedPrefixReplayCount == 0 else {
             throw CBv2RecurrentStateError.lifecycleViolation(

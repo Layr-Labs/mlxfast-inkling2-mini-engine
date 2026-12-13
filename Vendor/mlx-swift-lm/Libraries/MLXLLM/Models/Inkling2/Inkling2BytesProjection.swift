@@ -1611,6 +1611,21 @@ for (int e = int(thread_index_in_threadgroup); e < OUTPUTS; e += int(threads_per
         source: "(void)slcDep;\n" + segmentedPreSource,
         header: header + "\n" + Inkling2Kernels.liveRowsLoadHeader)
 
+    /// Dedicated 6-input `FLAT_PAIRS` variant reading only `x0` (`pairs`), saving two redundant `x1/x2` bindings.
+    fileprivate static let segmentedPreFlatPairsKernel = MLXFast.metalKernel(
+        name: "inkling2_bytes_segmented_pre_product_flat_pairs",
+        inputNames: ["x0", "packed", "esc", "offs", "escMask", "liveRows"],
+        outputNames: ["out"],
+        source: "#define x1 x0\n#define x2 x0\n" + segmentedPreSource + "\n#undef x1\n#undef x2\n",
+        header: header + "\n" + Inkling2Kernels.liveRowsLoadHeader)
+
+    fileprivate static let segmentedPreFlatPairsTouchKernel = MLXFast.metalKernel(
+        name: "inkling2_bytes_segmented_pre_product_flat_pairs_touch",
+        inputNames: ["x0", "packed", "esc", "offs", "escMask", "liveRows", "slcDep"],
+        outputNames: ["out"],
+        source: "(void)slcDep;\n#define x1 x0\n#define x2 x0\n" + segmentedPreSource + "\n#undef x1\n#undef x2\n",
+        header: header + "\n" + Inkling2Kernels.liveRowsLoadHeader)
+
     /// Concurrent SLC weight pre-load touch kernel: streams `[0, NVEC4)` strided `uint4` elements in
     /// 4x-unrolled coalesced bursts (`TGS × 256` threads, 0 B TG mem, 0 barriers) on idle GPU cores
     /// alongside an immediately preceding low-occupancy kernel.
@@ -1871,7 +1886,7 @@ for (int e = int(thread_index_in_threadgroup); e < 128; e += int(threads_per_thr
     /// on `applegpu_g17s`, zero-copy strided `ap`, zero `coherent`/atomics/`seq_cst`).
     fileprivate static let oProjPostAttnConvKernel = MLXFast.metalKernel(
         name: "inkling2_bytes_oproj_post_attn_conv",
-        inputNames: ["att", "prod", "packed", "esc", "offs", "ap", "cw", "hid", "lp", "liveRows"],
+        inputNames: ["att", "prod", "packed", "esc", "offs", "ap", "cw", "hid", "lp", "liveRows", "apRow"],
         outputNames: ["res", "an"],
         source: """
 constexpr int NSB = K / 32;
@@ -1970,7 +1985,7 @@ if constexpr (PAREPI) {
         const float norm = 1.0f / metal::precise::sqrt(5.0f);
         const float hv = BOUNDARY ? 0.0f : float(hid[size_t(r) * N + n]);
         const int64_t aps0 = ap_strides[0], aps1 = ap_strides[1], aps2 = ap_strides[2];
-        const int64_t eb = b * aps0 + int64_t(n) * aps2;
+        const int64_t eb = (int64_t(b) + int64_t(apRow[0])) * aps0 + int64_t(n) * aps2;
         // The batch's sequence is [ap0, ap1, ap2, h3(row b*L), h3(row b*L + 1), ...]; row t
         // convolves entries q0 .. q0 + 2 with its own h3: q0 = t, or 1 for a sibling third row
         // (the state after the batch's first row), as the record's shift and sibling copies do.
@@ -2021,7 +2036,7 @@ if constexpr (PAREPI) {
         const int b = LC == 1 ? r : (r / L);
         const int t = LC == 1 ? 0 : (r % L);
         if (t == 0) {
-            const int64_t eb = b * aps0 + int64_t(n) * aps2;
+            const int64_t eb = (int64_t(b) + int64_t(apRow[0])) * aps0 + int64_t(n) * aps2;
             h0 = ap[eb]; h1 = ap[eb + aps1]; h2 = ap[eb + 2 * aps1];
         } else if (sib && t == 2) {
             h0 = sh0; h1 = sh1; h2 = sh2;
@@ -2087,7 +2102,7 @@ if constexpr (O_WAVE) {
     // All three history rows exist, even if only one new token is live.
     if (ks < 2 && token < 3) {
         oh_c4 = ((const device float4*)cw)[waveN];
-        oh_hh[0] = ap[int64_t(waveN) * ap_strides[2] + int64_t(token) * ap_strides[1]];
+        oh_hh[0] = ap[int64_t(apRow[0]) * ap_strides[0] + int64_t(waveN) * ap_strides[2] + int64_t(token) * ap_strides[1]];
         if (!BOUNDARY && token < lr) oh_hv = float(hid[size_t(token) * N + waveN]);
     }
 } else if constexpr (PAREPI && OHOIST) {
@@ -2100,7 +2115,7 @@ if constexpr (O_WAVE) {
         const int t = O_COMPACT ? r : (LC == 1 ? 0 : (r % L));
         oh_c4 = ((const device float4*)cw)[n];
         oh_hv = BOUNDARY ? 0.0f : float(hid[size_t(r) * N + n]);
-        const int64_t eb = b * ap_strides[0] + int64_t(n) * ap_strides[2];
+        const int64_t eb = (int64_t(b) + int64_t(apRow[0])) * ap_strides[0] + int64_t(n) * ap_strides[2];
         const int q0 = (sib && t == 2) ? 1 : t;
         #pragma unroll
         for (int j = 0; j < 3; j++) {
@@ -2235,7 +2250,7 @@ if constexpr (O_WAVE) {
         const float norm = 1.0f / metal::precise::sqrt(5.0f);
         const float hv = OHOIST ? oh_hv : (BOUNDARY ? 0.0f : float(hid[size_t(r) * N + n]));
         const int64_t aps0 = ap_strides[0], aps1 = ap_strides[1], aps2 = ap_strides[2];
-        const int64_t eb = b * aps0 + int64_t(n) * aps2;
+        const int64_t eb = (int64_t(b) + int64_t(apRow[0])) * aps0 + int64_t(n) * aps2;
         const int q0 = (sib && t == 2) ? 1 : t;
         bfloat hh[3];
         #pragma unroll
@@ -2284,7 +2299,7 @@ if constexpr (O_WAVE) {
         const int b = O_COMPACT ? 0 : (LC == 1 ? r : (r / L));
         const int t = O_COMPACT ? r : (LC == 1 ? 0 : (r % L));
         if (t == 0) {
-            const int64_t eb = b * aps0 + int64_t(n) * aps2;
+            const int64_t eb = (int64_t(b) + int64_t(apRow[0])) * aps0 + int64_t(n) * aps2;
             h0 = ap[eb]; h1 = ap[eb + aps1]; h2 = ap[eb + 2 * aps1];
         } else if (sib && t == 2) {
             h0 = sh0; h1 = sh1; h2 = sh2;
@@ -2317,7 +2332,7 @@ if constexpr (O_WAVE) {
     /// uniform `escMask` skipping `simd_any`, 0-ULP identical to `oProjPostAttnConvKernel`).
     fileprivate static let oProjPostAttnConvPreKernel = MLXFast.metalKernel(
         name: "inkling2_bytes_oproj_post_attn_conv_pre",
-        inputNames: ["att", "prod", "packed", "esc", "offs", "escMask", "ap", "cw", "hid", "lp", "liveRows"],
+        inputNames: ["att", "prod", "packed", "esc", "offs", "escMask", "ap", "cw", "hid", "lp", "liveRows", "apRow"],
         outputNames: ["res", "an"],
         source: oProjPostAttnConvPreSource,
         header: transformedHeader,
@@ -2327,7 +2342,7 @@ if constexpr (O_WAVE) {
     /// concurrent `slcTouchKernel` launch in MLX's scheduler (0 extra instructions, 0-ULP).
     fileprivate static let oProjPostAttnConvPreTouchKernel = MLXFast.metalKernel(
         name: "inkling2_bytes_oproj_post_attn_conv_pre_touch",
-        inputNames: ["att", "prod", "packed", "esc", "offs", "escMask", "ap", "cw", "hid", "lp", "liveRows", "slcDep"],
+        inputNames: ["att", "prod", "packed", "esc", "offs", "escMask", "ap", "cw", "hid", "lp", "liveRows", "apRow", "slcDep"],
         outputNames: ["res", "an"],
         source: "(void)slcDep;\n" + oProjPostAttnConvPreSource,
         header: transformedHeader,
@@ -2678,18 +2693,65 @@ public enum Inkling2BytesProjection {
     }
 
     private final class LaunchCache: @unchecked Sendable {
+        private final class Ring {
+            var k0: LaunchKey?; var v0: MLXFast.MLXFastKernel.Launch?
+            var k1: LaunchKey?; var v1: MLXFast.MLXFastKernel.Launch?
+            var k2: LaunchKey?; var v2: MLXFast.MLXFastKernel.Launch?
+            var k3: LaunchKey?; var v3: MLXFast.MLXFastKernel.Launch?
+            var k4: LaunchKey?; var v4: MLXFast.MLXFastKernel.Launch?
+            var k5: LaunchKey?; var v5: MLXFast.MLXFastKernel.Launch?
+            var k6: LaunchKey?; var v6: MLXFast.MLXFastKernel.Launch?
+            var k7: LaunchKey?; var v7: MLXFast.MLXFastKernel.Launch?
+            var hand = 0
+            @inline(__always) func find(_ key: LaunchKey) -> MLXFast.MLXFastKernel.Launch? {
+                if k0 == key { return v0 }
+                if k1 == key { return v1 }
+                if k2 == key { return v2 }
+                if k3 == key { return v3 }
+                if k4 == key { return v4 }
+                if k5 == key { return v5 }
+                if k6 == key { return v6 }
+                if k7 == key { return v7 }
+                return nil
+            }
+            @inline(__always) func insert(_ key: LaunchKey, _ val: MLXFast.MLXFastKernel.Launch) {
+                switch hand {
+                case 0: k0 = key; v0 = val
+                case 1: k1 = key; v1 = val
+                case 2: k2 = key; v2 = val
+                case 3: k3 = key; v3 = val
+                case 4: k4 = key; v4 = val
+                case 5: k5 = key; v5 = val
+                case 6: k6 = key; v6 = val
+                default: k7 = key; v7 = val
+                }
+                hand = (hand + 1) & 7
+            }
+        }
+        private static let tlsKey = "Inkling2BytesProjection.LaunchCache.TLS"
         private let lock = NSLock()
         private var launches: [LaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
 
         func launch(_ key: LaunchKey, _ make: () -> MLXFast.MLXFastKernel.Launch)
             -> MLXFast.MLXFastKernel.Launch
         {
-            lock.withLock {
+            let td = Thread.current.threadDictionary
+            let ring: Ring
+            if let existing = td[Self.tlsKey] as? Ring {
+                if let hit = existing.find(key) { return hit }
+                ring = existing
+            } else {
+                ring = Ring()
+                td[Self.tlsKey] = ring
+            }
+            let resolved = lock.withLock {
                 if let cached = launches[key] { return cached }
                 let created = make()
                 launches[key] = created
                 return created
             }
+            ring.insert(key, resolved)
+            return resolved
         }
     }
 
@@ -3013,7 +3075,9 @@ public enum Inkling2BytesProjection {
             template.append(("N\(i)", i < sizes.count ? sizes[i] : 8))
             template.append(("X\(i)", i < segments.count ? segments[i].input : 0))
         }
-        let kernel = touch ? Inkling2BytesRows.segmentedPreTouchKernel : Inkling2BytesRows.segmentedPreKernel
+        let kernel = flatPairs
+            ? (touch ? Inkling2BytesRows.segmentedPreFlatPairsTouchKernel : Inkling2BytesRows.segmentedPreFlatPairsKernel)
+            : (touch ? Inkling2BytesRows.segmentedPreTouchKernel : Inkling2BytesRows.segmentedPreKernel)
         return kernel.prepare(
             template: template, grid: (bank.preTileCount * 32 * sk, 1, 1),
             threadGroup: (32 * sk, 1, 1), outputShapes: [[rows, total]], outputDTypes: [outType])
@@ -3023,8 +3087,7 @@ public enum Inkling2BytesProjection {
         private struct Binding {
             let ids: [UInt]
             let entry: BankEntry
-            let tile: MLXArray
-            let bankInputs: [MLXArray]
+            let tile, escapes, rowOffsets, mask: MLXArray
             let launch, launchWithTouch: MLXFast.MLXFastKernel.Launch
 
             func matches(_ segments: [Inkling2Kernels.Segment]) -> Bool {
@@ -3081,18 +3144,18 @@ public enum Inkling2BytesProjection {
                         shuf: true, paired: true, flatPairs: true, touch: touch)
                 }
                 let result = Binding(
-                    ids: ids, entry: entry, tile: tile, bankInputs: [tile, bank.escapes, bank.rowOffsets, mask],
+                    ids: ids, entry: entry, tile: tile, escapes: bank.escapes,
+                    rowOffsets: bank.rowOffsets, mask: mask,
                     launch: prepare(touch: false), launchWithTouch: prepare(touch: true))
                 binding = result
                 return result
             }
             guard let bound else { return nil }
-            var args = [pairs, pairs, pairs] + bound.bankInputs + [Inkling2Kernels.liveRowsScalar()]
+            let live = Inkling2Kernels.liveRowsScalar()
             if let touch, let dep = slcTouch(bound.tile, byteCount: touch.bytes, orderDep: touch.orderDep) {
-                args.append(dep)
-                return bound.launchWithTouch(args)[0]
+                return bound.launchWithTouch([pairs, bound.tile, bound.escapes, bound.rowOffsets, bound.mask, live, dep])[0]
             }
-            return bound.launch(args)[0]
+            return bound.launch([pairs, bound.tile, bound.escapes, bound.rowOffsets, bound.mask, live])[0]
         }
     }
 
@@ -3269,9 +3332,19 @@ public enum Inkling2BytesProjection {
 
     /// The coded bank `oProjPostAttnConv` launches with for a BF16 `[rows, k]` attention output,
     /// or nil when it would decline (shared by the call and the attention pregate predicate).
+    nonisolated(unsafe) private static let apRowScalars: [MLXArray] = (0 ..< 8).map {
+        let a = MLXArray([Int32($0)], [1])
+        eval(a)
+        return a
+    }
+    private static func apRowScalar(_ row: Int) -> MLXArray {
+        (0 ..< apRowScalars.count).contains(row) ? apRowScalars[row] : MLXArray([Int32(row)], [1])
+    }
+
     static func oProjPostAttnConvBank(
         rows: Int, k: Int, products: MLXArray, offset: Int, weight: MLXArray,
-        convState: MLXArray, convWeight: MLXArray, hidden: MLXArray, tokens: Int
+        convState: MLXArray, convWeight: MLXArray, hidden: MLXArray, tokens: Int,
+        apRow: Int = 0
     ) -> Inkling2BytesRows? {
         guard oProjPostAttnActive, active, Inkling2Kernels.narrowOperands,
             products.ndim == 2, products.dtype == .bfloat16,
@@ -3282,9 +3355,12 @@ public enum Inkling2BytesProjection {
         else { return nil }
         let n = weight.dim(0)
         let pntot = products.dim(1)
+        let b = rows / max(1, tokens)
+        let validStateWidth = convState.dim(2) == n || (b == 1 && convState.dim(2) == 2 * n)
+        let validStateRows = convState.dim(0) == b || (b == 1 && apRow >= 0 && apRow < convState.dim(0))
         guard (1 ... maxRows).contains(rows), products.dim(0) == rows,
             tokens >= 1, rows % tokens == 0,
-            convState.dim(0) == rows / tokens, convState.dim(2) == n,
+            validStateRows, validStateWidth,
             convWeight.size == n * 4,
             hidden.dim(0) == rows, hidden.dim(1) == n,
             weight.dim(1) == k, k % 32 == 0, k >= 32, n >= 8, n % 8 == 0,
@@ -3328,7 +3404,8 @@ public enum Inkling2BytesProjection {
         pregated: Bool = false,
         prepacked: Bool = false,
         preResolvedBank: Inkling2BytesRows? = nil,
-        slcDep: MLXArray? = nil
+        slcDep: MLXArray? = nil,
+        apRow: Int = 0
     ) -> (residual: MLXArray, convState: MLXArray)? {
         guard attended.ndim == 2, attended.dtype == .bfloat16, products.ndim == 2 else { return nil }
         let rows = products.dim(0)
@@ -3337,7 +3414,7 @@ public enum Inkling2BytesProjection {
             let bank = preResolvedBank ?? oProjPostAttnConvBank(
                 rows: rows, k: k, products: products, offset: offset,
                 weight: weight, convState: convState, convWeight: convWeight, hidden: hidden,
-                tokens: tokens)
+                tokens: tokens, apRow: apRow)
         else { return nil }
         let n = weight.dim(0)
         let pntot = products.dim(1)
@@ -3387,10 +3464,11 @@ public enum Inkling2BytesProjection {
                     outputShapes: [[rows, n], [outStateRows, 3, n]],
                     outputDTypes: [.float32, .bfloat16])
             }
+            let apRowBuf = apRowScalar(apRow)
             var args: [MLXArray] = [
                 attended, products, preTile, bank.escapes, bank.rowOffsets, escMask,
                 convState, convWeight, hidden, tokensParams,
-                Inkling2Kernels.liveRowsScalar(allowSkip: allowLiveRowsSkip),
+                Inkling2Kernels.liveRowsScalar(allowSkip: allowLiveRowsSkip), apRowBuf,
             ]
             if let slcDep { args.append(slcDep) }
             let res = launch(args)
@@ -3432,7 +3510,7 @@ public enum Inkling2BytesProjection {
         let res = launch([
             attended, products, bank.packed, bank.escapes, bank.rowOffsets,
             convState, convWeight, hidden, tokensParams,
-            Inkling2Kernels.liveRowsScalar(allowSkip: allowLiveRowsSkip),
+            Inkling2Kernels.liveRowsScalar(allowSkip: allowLiveRowsSkip), apRowScalar(apRow),
         ])
         return (res[0], res[1])
     }
