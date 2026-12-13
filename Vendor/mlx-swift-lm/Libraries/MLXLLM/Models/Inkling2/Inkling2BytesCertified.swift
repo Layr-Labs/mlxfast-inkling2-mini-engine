@@ -43,14 +43,14 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
     static let naxSimtMaxRows: Int = {
         guard let raw = ProcessInfo.processInfo.environment["INKLING2_CERTIFIED_NAX_SIMT_MAX"],
             let v = Int(raw)
-        else { return 3 }
-        return max(0, min(v, 3))
+        else { return 4 }
+        return max(0, min(v, 4))
     }()
-    /// SIMT Stage-1 simdgroups/TG (`DARKBLOOM_INKLING2_CERT_S1_SG=1|2|4|8`, default `2` for `USE_SIMT`; 0-ULP).
+    /// SIMT Stage-1 simdgroups/TG (`DARKBLOOM_INKLING2_CERT_S1_SG=1|2|4|8`, default `1` for `USE_SIMT`; 0-ULP).
     static let naxS1SimtSG: Int = {
         guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_CERT_S1_SG"],
             let v = Int(raw), v == 1 || v == 2 || v == 4 || v == 8
-        else { return 2 }
+        else { return 1 }
         return v
     }()
     /// Coalesced 32-lane Stage-1 epilogue (`DARKBLOOM_INKLING2_CERT_S1_COAL=0|1`, default `1` for `USE_SIMT`; 0-ULP).
@@ -3376,11 +3376,12 @@ if constexpr (USE_SIMT) {
     const device half4* x4=(const device half4*)xHalf;
     const device uint4* rw=(const device uint4*)pack4d+ulong(n32)*(ulong(nblk)*48ul);
     if (!HAS_LIVE_ROWS || lr >= RC) { ink2_nax_s1_simt_kloop<RC, RC, K>(rw, x4, k0, lane, acc); }
+    else if (RC >= 4 && lr == 3) { ink2_nax_s1_simt_kloop<(RC >= 3 ? 3 : 1), RC, K>(rw, x4, k0, lane, acc); }
     else if (RC >= 3 && lr == 2) { ink2_nax_s1_simt_kloop<(RC >= 2 ? 2 : 1), RC, K>(rw, x4, k0, lane, acc); }
     else { ink2_nax_s1_simt_kloop<1, RC, K>(rw, x4, k0, lane, acc); }
     for (int t=0;t<4;++t) for (int r=0;r<RC;++r) if (!HAS_LIVE_ROWS || r<lr) { acc[t][r]+=SXX(acc[t][r],1u); acc[t][r]+=SXX(acc[t][r],8u); }
   }
-  threadgroup uint tgLb[SG][RC]; threadgroup ulong tgBp[SG][RC];
+  threadgroup uint tgLb[SG > 1 ? SG : 1][RC]; threadgroup ulong tgBp[SG > 1 ? SG : 1][RC];
   if constexpr (COAL_EPI) {
     const uint myT=lane>>3u, myW=lane&7u, ri=row0+lane;
     const ushort srcLane=ushort(((myW&3u)<<1u)|((myW&4u)<<2u));
@@ -3412,7 +3413,11 @@ if constexpr (USE_SIMT) {
       }
       bl=simd_max(bl);
       for (ushort d=16u;d>0u;d>>=1u) bp=max(bp,as_type<ulong>(SXX(as_type<uint2>(bp),d)));
-      if (lane==0u) { tgLb[sgid][r]=bl; tgBp[sgid][r]=bp; }
+      if constexpr (SG == 1) {
+        if (lane==0u && (!HAS_LIVE_ROWS || r<lr)) ink2_nax_s1_commit(bl,bp,uint(r),lower,meta);
+      } else {
+        if (lane==0u) { tgLb[sgid][r]=bl; tgBp[sgid][r]=bp; }
+      }
     }
   } else {
     for (int r=0;r<RC;++r) {
@@ -3426,14 +3431,20 @@ if constexpr (USE_SIMT) {
       }
       bl=max(bl,SXX(bl,2u)); bl=max(bl,SXX(bl,4u)); bl=max(bl,SXX(bl,16u));
       bp=max(bp,as_type<ulong>(SXX(as_type<uint2>(bp),2u))); bp=max(bp,as_type<ulong>(SXX(as_type<uint2>(bp),4u))); bp=max(bp,as_type<ulong>(SXX(as_type<uint2>(bp),16u)));
-      if (lane==0u) { tgLb[sgid][r]=bl; tgBp[sgid][r]=bp; }
+      if constexpr (SG == 1) {
+        if (lane==0u && (!HAS_LIVE_ROWS || r<lr)) ink2_nax_s1_commit(bl,bp,uint(r),lower,meta);
+      } else {
+        if (lane==0u) { tgLb[sgid][r]=bl; tgBp[sgid][r]=bp; }
+      }
     }
   }
-  TGB;
-  if (sgid==0u && int(lane)<lr) {
-    uint ml=tgLb[0][lane]; ulong bp=tgBp[0][lane];
-    for (int s=1;s<SG;++s) { ml=max(ml,tgLb[s][lane]); bp=max(bp,tgBp[s][lane]); }
-    ink2_nax_s1_commit(ml,bp,lane,lower,meta);
+  if constexpr (SG > 1) {
+    TGB;
+    if (sgid==0u && int(lane)<lr) {
+      uint ml=tgLb[0][lane]; ulong bp=tgBp[0][lane];
+      for (int s=1;s<SG;++s) { ml=max(ml,tgLb[s][lane]); bp=max(bp,tgBp[s][lane]); }
+      ink2_nax_s1_commit(ml,bp,lane,lower,meta);
+    }
   }
 } else {
   tensor<device half,dextents<int,2>,tensor_inline> tX(const_cast<device half*>(xHalf),dextents<int,2>(K,8));
@@ -3549,10 +3560,10 @@ dst[lane]=iw;
         #if os(macOS)
         let n = weight.dim(0), k = weight.dim(1)
         let padded = (n + 31) & ~31, stride4 = (n + 3) & ~3
-        guard #available(macOS 26.2, *), naxActive, naxSimtMaxRows == 3,
+        guard #available(macOS 26.2, *), naxActive, naxSimtMaxRows >= 3,
             Device.defaultDevice().deviceType == .gpu, k == 2304, n >= 8192, n <= 262144,
             original.shape == [padded / 32, k / 64, 192],
-            original.dtype == .uint32, naxRc1Cap == 512, naxS1SimtSG == 2, naxS1CoalEpi,
+            original.dtype == .uint32, naxRc1Cap == 512, (naxS1SimtSG == 1 || naxS1SimtSG == 2), naxS1CoalEpi,
             !censusEnabled, ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_STARTUP_TRIAL"] != "0"
         else { return fallback }
         let gpu = GPU.deviceInfo()
@@ -4178,7 +4189,7 @@ for (int c=int(tid);c<lr;c+=NT) {
         let lrIn = liveRows ?? Self.emptyI32
         let sibIn = siblingFlag ?? Self.zeroI32
         let dSmall = (hasDraft && draftsIn.dim(0) < 8) ? 1 : 0
-        let useSimt = r <= Self.naxSimtMaxRows, rc = min(r, 3)
+        let useSimt = r <= Self.naxSimtMaxRows, rc = min(r, Self.naxSimtMaxRows)
         let prepTGs = useSimt ? r : 8
         let prepSK = sk
         let prep = Self.launchCache.launch(
