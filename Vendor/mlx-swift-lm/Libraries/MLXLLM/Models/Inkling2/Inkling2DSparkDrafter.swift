@@ -1724,6 +1724,23 @@ extension Inkling2DSparkDrafter: CBv2MTPEarlyProjecting {
 }
 
 
+extension Inkling2DSparkDrafter: CBv2MTPLookupForkCandidateProviding {
+    /// LOOKUP_FORK: the confirmed depth-2 speculation (a plain round's, not one built
+    /// behind a lookup verify) that a lookup round's `stageExternalDraftRound` adopts
+    /// and drops. Only its ids and row limit leave; drafter state is not touched.
+    public func lookupForkCandidate(
+        requestState: any CBv2MTPRequestState
+    ) -> (ids: MLXArray, rowCount: MLXArray)? {
+        guard Inkling2RowSkip.enabled, Inkling2SiblingVerify.enabled, Inkling2Kernels.fusedLayerActive,
+            hasConfirmedSpeculation(requestState: requestState, depth: 2),
+            let spec = state(requestState).speculation, spec.blockDepth == 2,
+            !spec.afterLookup, let count = spec.rowCount, count.size == 1, spec.ids.size == 2,
+            spec.ids.dtype == .int32, count.dtype == .int32
+        else { return nil }
+        return (spec.ids, count)
+    }
+}
+
 extension Inkling2DSparkDrafter: CBv2MTPVerificationRowLimitProvider {
     public func verificationRowLimit(for requestState: any CBv2MTPRequestState) -> MLXArray? {
         guard Inkling2RowSkip.enabled else { return nil }

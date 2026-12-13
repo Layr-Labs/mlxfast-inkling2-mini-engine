@@ -22,6 +22,9 @@
 import Foundation
 
 enum Inkling2PagedAttentionMetal {
+    /// `DARKBLOOM_INKLING2_SIBLING_LOGICAL=0` restores physical slot-2 staging for sibling attention.
+    static let siblingLogicalEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SIBLING_LOGICAL"] != "0"
 
     static let header = #"""
         #include <metal_stdlib>
@@ -2887,6 +2890,7 @@ enum Inkling2PagedAttentionMetal {
             const device int32_t* table = tables + (size_t)b * maxp;
             const int live_cap = LIVE_CAP_EXPR;
             const bool sib = (L == 3) && (info[7] != 0);
+            const bool sib_alt = sib && (i0 == 2) && (\#(siblingLogicalEnabled ? "true" : "false"));
 
             if (i0 >= live_cap) {
                 if (z == 0) {
@@ -2947,15 +2951,17 @@ enum Inkling2PagedAttentionMetal {
             // Fused attentionPrep preamble (lexically scoped so all prep GPRs die before Phase 1).
             {
                 const int p_est = ink2::lowest_key(qstart, base, window) / PTOK + z;
-                const bool need_kv = (z == 0) || ((p_est + 1) * PTOK > qstart && p_est * PTOK <= qstart + i1);
+                const int q_max_kv = qstart + (sib_alt ? 1 : i1);
+                const bool need_kv = (z == 0) || ((p_est + 1) * PTOK > qstart && p_est * PTOK <= q_max_kv);
                 if (need_kv) {
                     const bool isKey = sg < 4u;
                     const int t = (int)(sg & 3u);
-                    if (t <= i1) {
+                    if (t <= i1 && !(sib_alt && t == 1)) {
                         const int r = b * L + t;
                         const bool r_live = r < live_cap;
                         const int c0 = kvh * D;
-                        threadgroup T* kv_tg = (isKey ? tg_kn : tg_vn) + t * D;
+                        const int kv_slot = (sib_alt && t == 2) ? 1 : t;
+                        threadgroup T* kv_tg = (isKey ? tg_kn : tg_vn) + kv_slot * D;
                         device T* pg_dst = nullptr;
                         if (HAS_WRITE && z == 0 && t >= i0) {
                             const int pos = qstart + t;
@@ -3109,7 +3115,7 @@ enum Inkling2PagedAttentionMetal {
 
             const int pfirst = ink2::lowest_key(qstart, base, window) / PTOK;
             const int p = pfirst + z;
-            const int q0 = qstart + ((sib && i0 == 2) ? 1 : i0), q_max = qstart + i1;
+            const int q0 = qstart + ((sib && i0 == 2) ? 1 : i0), q_max = qstart + (sib_alt ? 1 : i1);
             const int lo_min = ink2::lowest_key(q0, base, window);
             const int klo = max(p * PTOK, lo_min), khi = min((p + 1) * PTOK - 1, q_max);
             const bool part_active = klo <= khi;
@@ -3130,8 +3136,8 @@ enum Inkling2PagedAttentionMetal {
             const int qi_log = (sib && qi_row == 2) ? 1 : qi_row;
             const int qpos_row = present ? (qstart + qi_log) : -1;
             const int lo_row = present ? ink2::lowest_key(qpos_row, base, window) : 0;
-            const int sib_skip_k = (sib && i0 == 2) ? (qstart + 1) : -1;
-            const int sib_self_k = (sib && i0 == 2) ? (qstart + 2) : -1;
+            const int sib_skip_k = (!sib_alt && sib && i0 == 2) ? (qstart + 1) : -1;
+            const int sib_self_k = (!sib_alt && sib && i0 == 2) ? (qstart + 2) : -1;
             const int h_idx = (int)(sg >> 2);
             const int pk = (int)(sg & 3u);
             const size_t head = (size_t)kvh * S * D;
@@ -3159,7 +3165,7 @@ enum Inkling2PagedAttentionMetal {
                     const threadgroup T* rel_ptr = present ? (tg_rel + fc.y * DREL) : tg_rel;
                     const float tmax = ink2::page_qk_bias_tmax_tg<NF, REL, DREL, BIAS, D, GQA, 8, ((U4_OPT & 1) != 0), ((U4_OPT & 2) != 0)>(
                         s0, s1, my_kp0, is_fast, pages.key_page(pg_entry) + head, tg_kn,
-                        qptr, sc_l2e, q0, has_second, qpos_row, lo_row, qstart, base, i1 + 1, rel_ptr, present, proj, lane,
+                        qptr, sc_l2e, q0, has_second, qpos_row, lo_row, qstart, base, sib_alt ? 2 : (i1 + 1), rel_ptr, present, proj, lane,
                         sib_skip_k, sib_self_k);
                     if (fc.x == 0) tg_tmax[sg * 8 + fc.y] = tmax;
                 } else if (fc.x == 0) {
@@ -3273,7 +3279,7 @@ enum Inkling2PagedAttentionMetal {
             const int sg_qi = i0 + (QPT > 1 ? ((int)sg / GQA) : 0);
             const int sg_h = kvh * GQA + (QPT > 1 ? ((int)sg % GQA) : (int)sg);
             const int sg_qpos = qstart + ((sib && sg_qi == 2) ? 1 : sg_qi);
-            const int sg_qpos_hi = qstart + sg_qi;
+            const int sg_qpos_hi = sib_alt ? sg_qpos : (qstart + sg_qi);
             const int sg_lo = ink2::lowest_key(sg_qpos, base, window);
             const bool sg_valid = ((int)sg < pairs) && part_active && (sg_lo <= (p + 1) * PTOK - 1) && (sg_qpos_hi >= p * PTOK);
             if (sg_valid) {

@@ -1,4 +1,4 @@
-// Derived from submission 000e11c2-83bd-4beb-b8d7-83ff5fee56c9's EngineLoopV2+MTPExecution.swift (Apache 2.0). Changed for: none; taken unchanged into terrapinelf's union entry.
+// Derived from submission 000e11c2-83bd-4beb-b8d7-83ff5fee56c9's EngineLoopV2+MTPExecution.swift (Apache 2.0). Changed for: LOOKUP_FORK (a short prompt-lookup hit that disagrees with DSpark's confirmed first token is verified as the W=3 sibling fork [carry, lookup0, DSpark0]).
 // EngineLoopV2+MTPExecution.swift
 //
 // MTP row classification and lazy MLX graph construction.
@@ -6,6 +6,35 @@
 import Foundation
 import MLX
 import MLXFast
+
+/// LOOKUP_FORK: a request-stateful drafter that can hand the engine its confirmed
+/// next-round depth-2 speculation (first-token ids and row limit) before a lookup
+/// round's `stageExternalDraftRound` drops it. Read-only; nil when there is none.
+public protocol CBv2MTPLookupForkCandidateProviding {
+    func lookupForkCandidate(
+        requestState: any CBv2MTPRequestState
+    ) -> (ids: MLXArray, rowCount: MLXArray)?
+}
+
+/// LOOKUP_FORK drafts and sibling flag, on device: when the drafter would verify its
+/// own first token (row limit 2 or 3) and that token differs from lookup0, the round
+/// verifies [carry, lookup0, drafter0] as the W=3 sibling root fork (flag 1);
+/// otherwise the lookup's linear [carry, lookup0, lookup1] (flag 0).
+private let cbv2MTPLookupForkKernel = MLXFast.metalKernel(
+    name: "cbv2_mtp_lookup_fork",
+    inputNames: ["ids", "rowCount", "proposal"],
+    outputNames: ["drafts", "flag"],
+    source: """
+        if (thread_position_in_grid.x == 0) {
+            const int d0 = ids[0];
+            const int c = rowCount[0];
+            const int l0 = proposal[0];
+            const bool fork = (c == 2 || c == 3) && d0 >= 0 && d0 != l0;
+            drafts[0] = l0;
+            drafts[1] = fork ? d0 : proposal[1];
+            flag[0] = fork ? 1 : 0;
+        }
+        """)
 
 /// Fuses non-finite target invalidation (`flags[j] != 0 ? -1 : targets[j]`) and
 /// `[drafts, targets]` concatenation into one op so the acceptance packet rides
@@ -873,6 +902,11 @@ extension EngineLoopV2 {
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
     }()
     nonisolated(unsafe) static let mtpLookupRowLimit = MLXArray([Int32(1 << 20)])
+    /// LOOKUP_FORK (`DARKBLOOM_INKLING2_LOOKUP_FORK`, default on): see `cbv2MTPLookupForkKernel`.
+    static let mtpLookupForkEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_LOOKUP_FORK"]?.lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
 
     /// O(1) recency-indexed suffix lookup (`CBv2PromptSuffixStore`, up to 16-gram longest match)
     /// with fallback to multi-N recency-first scan when `SAM_LOOKUP=0` or `minN < 4`.
@@ -1158,6 +1192,7 @@ extension EngineLoopV2 {
         var lookupHit = false
         var skippedDrafter = false
         var externalBypassRefused = false
+        var lookupForkFlag: MLXArray?
         var lookupProposal: [Int]?
         if batch == 1, mtp.drafter is any CBv2MTPBatchedBlockDrafter,
             mtp.config.acceptance == .exact,
@@ -1194,13 +1229,38 @@ extension EngineLoopV2 {
                 let bypassing = blockDrafter as? any CBv2MTPExternalDraftBypassing
             {
                 mtp.discardPrelaunchedDraft(detachedStates: detached)
+                // LOOKUP_FORK: a 4-7 token match (no 8+ token match) on a two-draft
+                // burst round, with the drafter's confirmed depth-2 speculation in hand.
+                var forkCandidate: (ids: MLXArray, rowCount: MLXArray)?
+                if Self.mtpLookupForkEnabled, batch == 1, k == 2, proposal.count == 2,
+                    mtp.usesBurstDepth, mtp.config.acceptance == .exact, logitDiagnostic == nil,
+                    verifyRows[0].rec.request.sampling.topLogprobs == 0,
+                    verifyRows[0].rec.request.tokenConstraint == nil,
+                    let provider = blockDrafter as? any CBv2MTPLookupForkCandidateProviding,
+                    let candidate = provider.lookupForkCandidate(requestState: states[0]),
+                    Self.mtpPromptLookup(
+                        verifyRows[0].rec.tokens, carry: Int(seedTokens[0]),
+                        minK: 2, maxK: 2, minN: 8, maxN: Self.mtpLookupMaxN) == nil
+                {
+                    forkCandidate = candidate
+                }
                 if bypassing.stageExternalDraftRound(
                     seedHidden: carryHiddens[0], depth: k, requestState: states[0])
                 {
                     bypassedAssistant = true
                     lookupHit = true
                     skippedDrafter = true
-                    blockDraftIDs = MLXArray(proposal.map(Int32.init), [1, k])
+                    let lookupIDs = MLXArray(proposal.map(Int32.init), [1, k])
+                    if let candidate = forkCandidate {
+                        let fork = cbv2MTPLookupForkKernel(
+                            [candidate.ids, candidate.rowCount, lookupIDs],
+                            grid: (1, 1, 1), threadGroup: (1, 1, 1),
+                            outputShapes: [[1, k], [1]], outputDTypes: [.int32, .int32])
+                        blockDraftIDs = fork[0]
+                        lookupForkFlag = fork[1]
+                    } else {
+                        blockDraftIDs = lookupIDs
+                    }
                 } else {
                     externalBypassRefused = true
                 }
@@ -1390,7 +1450,10 @@ extension EngineLoopV2 {
             rowLimit = nil
         }
         let siblingFlag: MLXArray?
-        if batch == 1, k == 2, !lookupHit, mtp.config.acceptance == .exact,
+        if lookupHit {
+            // Nil unless LOOKUP_FORK built this round's drafts.
+            siblingFlag = lookupForkFlag
+        } else if batch == 1, k == 2, mtp.config.acceptance == .exact,
             logitDiagnostic == nil, verifyRows[0].rec.request.sampling.topLogprobs == 0,
             verifyRows[0].rec.request.tokenConstraint == nil,
             verifyRows[0].rec.request.sampling.temperature < LogitsPipelineV2.greedyEpsilon,
@@ -1599,6 +1662,15 @@ extension EngineLoopV2 {
                         grid: (sibTot, 1, 1), threadGroup: (min(sibTot, 256), 1, 1),
                         outputShapes: [[sibTot]], outputDTypes: [.int32])[0]
                     targets.append(contentsOf: [pkt, rlPkt, sibPkt, sibZero.asType(.float32)])
+                    if Self.mtpLookupForkEnabled, mtp.usesBurstDepth,
+                        mtp.drafter is any CBv2MTPLookupForkCandidateProviding
+                    {
+                        let ids2 = MLXArray.zeros([1, 2], dtype: .int32)
+                        let fork = cbv2MTPLookupForkKernel(
+                            [ids2, sibZero, ids2], grid: (1, 1, 1), threadGroup: (1, 1, 1),
+                            outputShapes: [[1, 2], [1]], outputDTypes: [.int32, .int32])
+                        targets.append(contentsOf: fork)
+                    }
                     warmedPacketKernel = true
                 }
                 if let limits = (model as? any CBv2DecodeCommandBufferLimitsProviding)?
