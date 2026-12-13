@@ -1613,11 +1613,51 @@ if (thread_index_in_simdgroup == 0u) {
     /// Support-ranked multi-row MoE expert SLC pre-load touch kernel: SIMD group 0 masks dead rows
     /// via `predLiveRows`, ranks unique experts by distinct live-row support (router-rank + row-0
     /// tiebreak), selects top `N_EXP` via `simd_max`, and streams all 256 threads at cache-line stride.
-    fileprivate static let slcTouchExpertsRankedKernel = MLXFast.metalKernel(
-        name: "inkling2_bytes_slc_touch_experts_ranked",
-        inputNames: ["weights", "predIds", "predLiveRows", "orderDep"],
-        outputNames: ["out"],
-        source: """
+    fileprivate static let slcTouchExpertsRankedKernel = makeExpertTouch(withHistory: false)
+    fileprivate static let slcTouchExpertsHistoryKernel = makeExpertTouch(withHistory: true)
+
+    private static func makeExpertTouch(withHistory: Bool) -> MLXFast.MLXFastKernel {
+        // SIMD group 1 builds a 128-bit set in parallel with group 0's unchanged ranking.
+        // The existing barrier publishes both. Each record has its own live-row scalar.
+        let buildSet = withHistory ? """
+threadgroup uint historySet[4];
+if (tid >= 32u && tid < 64u) {
+    const uint hLane = tid - 32u;
+    const uint hLen = uint(min(int(historyIds_shape[0]), max(1, historyLiveRows[0]))) * 8u;
+    const uint past = hLane < hLen ? historyIds[hLane] : 128u;
+    const uint bit = 1u << (past & 31u);
+    #pragma unroll
+    for (uint word = 0u; word < 4u; ++word) {
+        const uint mask = simd_or((past >> 5u) == word ? bit : 0u);
+        if (hLane == word) historySet[word] = mask;
+    }
+}
+""" : ""
+        // Support is above the 16 score bits and five tie-break bits. Tag only
+        // scratch IDs after selection, never a router index or a plan word.
+        let winner = withHistory
+            ? "win_eid | ((top_key >> 21u) == 1u ? 0x80000000u : 0u)" : "win_eid"
+        let expert = withHistory ? "(tg_uniq[e] & 127u)" : "tg_uniq[e]"
+        let limit = withHistory ? """
+    const uint id = tg_uniq[e] & 127u;
+    if ((tg_uniq[e] >> 31u) != 0u && (historySet[id >> 5u] & (1u << (id & 31u))) == 0u) {
+        // One 256 KiB prefix in the single wave. On revisits the first
+        // 768 KiB wave already ran unconditionally, so omit the later span.
+        if constexpr (FIRST_V4 == 0) {
+            if (gid < uint(STEPS_PER_EXP)) {
+                const uint4 v = src[gid * uint(STRIDE)];
+                acc0 ^= v.x ^ v.y ^ v.z ^ v.w;
+            }
+        }
+        continue;
+    }
+""" : ""
+        return MLXFast.metalKernel(
+            name: withHistory ? "inkling2_bytes_slc_touch_experts_history" : "inkling2_bytes_slc_touch_experts_ranked",
+            inputNames: ["weights", "predIds", "predLiveRows", "orderDep"]
+                + (withHistory ? ["historyIds", "historyLiveRows"] : []),
+            outputNames: ["out"],
+            source: """
 (void)orderDep;
 const device uint4* base = (const device uint4*)weights + FIRST_V4;
 const uint tid = thread_index_in_threadgroup;
@@ -1626,6 +1666,7 @@ const uint stride = threads_per_grid.x;
 const uint s2 = stride * 2u, s3 = stride * 3u, s4 = stride * 4u;
 threadgroup uint tg_eid[32];
 threadgroup uint tg_uniq[33];
+\(buildSet)
 if (tid < 32u) {
     const uint activeLen = min(uint(PRED_LEN >> 3), uint(max(1, predLiveRows[0]))) * 8u;
     const uint my_eid = (tid < activeLen) ? min(uint(predIds[tid]), uint(NUM_EXPERTS - 1)) : 0xFFFFu;
@@ -1656,7 +1697,7 @@ if (tid < 32u) {
         if (top_key == 0u) break;
         const uint win_lane = 31u - (top_key & 31u);
         const uint win_eid = simd_shuffle(my_eid, ushort(win_lane));
-        if (tid == 0u) tg_uniq[sel] = win_eid;
+        if (tid == 0u) tg_uniq[sel] = \(winner);
         if (tid == win_lane) my_key = 0u;
         count = sel + 1u;
     }
@@ -1666,7 +1707,8 @@ threadgroup_barrier(mem_flags::mem_threadgroup);
 uint acc0 = 0u, acc1 = 0u, acc2 = 0u, acc3 = 0u;
 const uint count = tg_uniq[32];
 for (uint e = 0u; e < count; e++) {
-    const device uint4* src = base + size_t(tg_uniq[e]) * size_t(EXP_V4);
+    const device uint4* src = base + size_t(\(expert)) * size_t(EXP_V4);
+\(limit)
     uint i = gid;
     for (; i + s3 < uint(STEPS_PER_EXP); i += s4) {
         const uint4 v0 = src[i * uint(STRIDE)];
@@ -1688,7 +1730,8 @@ if (thread_index_in_simdgroup == 0u) {
     out[threadgroup_position_in_grid.x * 8u + simdgroup_index_in_threadgroup] = acc;
 }
 """,
-        ensureRowContiguous: false)
+            ensureRowContiguous: false)
+    }
 
     /// Fused `outputGate` + coded BF16 `oProj` for `1 ... 8` rows (`NR = 2, PF = 2`, 144 TGs for N=2304;
     /// `SHUF = true` for `1...4` rows at 56 GPR g17s / 50 GPR g15d, direct for `5...8` rows at 57 GPR, 0 B spill).
@@ -2716,11 +2759,19 @@ public enum Inkling2BytesProjection {
         return n
     }()
 
+    static let expertTouchHistoryEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SLC_MOE_HISTORY"] != "0"
+
+    struct ExpertTouchRecord {
+        let ids: MLXArray
+        let liveRows: MLXArray
+    }
+
     /// Issues `slcTouchExpertsRankedKernel` (`1024 KB`/expert, `STRIDE=8`, `TGS=8`, live-row
     /// support-ranked top-`slcMoeExp` experts) concurrently with the MLP router/mix stage (0-ULP).
     static func slcTouchExpertsRanked(
         _ weights: MLXArray, experts: Int, predIds: MLXArray, predLiveRows: MLXArray,
-        orderDep: MLXArray, startKB: Int = 0, spanKB: Int = 1024
+        orderDep: MLXArray, startKB: Int = 0, spanKB: Int = 1024, history: ExpertTouchRecord? = nil
     ) -> MLXArray? {
         let reqExp = slcMoeExp
         let predLen = predIds.size
@@ -2739,18 +2790,38 @@ public enum Inkling2BytesProjection {
         guard stepsPerExp > 0 else { return nil }
         // One unrolled group of four strided loads per worker.
         let tgs = max(1, min(8, stepsPerExp / 1024))
+        // Specialize only the standard single wave and subsequent revisit spans.
+        // Keep the first revisit launch free of any previous-round dependency.
+        let eligible = (startKB == 0 && stepsPerExp == 8192)
+            || (startKB == 768 && (spanKB == 384 || spanKB == 768))
+            || (startKB == 1152 && spanKB == 768)
+        let previous: ExpertTouchRecord?
+        if eligible, expertTouchHistoryEnabled, experts == 128, let history,
+            history.ids !== predIds, history.ids.dtype == .uint32,
+            history.ids.ndim == 2, history.ids.dim(1) == 8, (2 ... 4).contains(history.ids.dim(0)),
+            history.liveRows.dtype == .int32, history.liveRows.size == 1
+        {
+            previous = history
+        } else {
+            previous = nil
+        }
         let key = LaunchKey(
-            kind: 22, k: stepsPerExp, rows: tgs, total: expV4, base: nExp, sk: experts,
+            kind: previous == nil ? 22 : 23, k: stepsPerExp, rows: tgs, total: expV4, base: nExp, sk: experts,
             sizesHash: dtypeCode(weights.dtype), sourcesHash: dtypeCode(orderDep.dtype),
             flags: effStride | (predLen << 5) | (startKB << 12))
         let launch = launches.launch(key) {
-            Inkling2BytesRows.slcTouchExpertsRankedKernel.prepare(
+            let kernel = previous == nil
+                ? Inkling2BytesRows.slcTouchExpertsRankedKernel : Inkling2BytesRows.slcTouchExpertsHistoryKernel
+            return kernel.prepare(
                 template: [
                     ("FIRST_V4", firstV4), ("N_EXP", nExp), ("NUM_EXPERTS", experts), ("EXP_V4", expV4),
                     ("STEPS_PER_EXP", stepsPerExp), ("STRIDE", effStride), ("PRED_LEN", predLen),
                 ],
                 grid: (tgs * 256, 1, 1), threadGroup: (256, 1, 1),
                 outputShapes: [[tgs * 8]], outputDTypes: [.uint32])
+        }
+        if let previous {
+            return launch([weights, predIds, predLiveRows, orderDep, previous.ids, previous.liveRows])[0]
         }
         return launch([weights, predIds, predLiveRows, orderDep])[0]
     }

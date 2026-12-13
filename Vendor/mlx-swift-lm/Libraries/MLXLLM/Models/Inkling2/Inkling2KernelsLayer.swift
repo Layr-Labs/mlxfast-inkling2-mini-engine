@@ -4198,25 +4198,32 @@ extension Inkling2Kernels {
         )
         let pairedShared, pairedDistinct: Inkling2BytesProjection.PairedProjectionPlan?
         private let slcLock = NSLock()
-        private struct ExpertIdRecord {
-            let ids: MLXArray
-            let liveRows: MLXArray
+        typealias ExpertIdRecord = Inkling2BytesProjection.ExpertTouchRecord
+        private struct SlotHistory {
+            let latest: ExpertIdRecord
+            let previous: ExpertIdRecord?
         }
-        private var prevExpertIdsBySlot: [Int: ExpertIdRecord] = [:]
+        private var prevExpertIdsBySlot: [Int: SlotHistory] = [:]
         private var lastExpertIds: ExpertIdRecord?
 
-        func predictedExpertIds(slot: Int, preferPrevPass: Bool) -> (ids: MLXArray, liveRows: MLXArray)? {
+        func predictedExpertIds(slot: Int, preferPrevPass: Bool)
+            -> (primary: ExpertIdRecord, history: ExpertIdRecord?)?
+        {
             slcLock.withLock {
-                if preferPrevPass, let prev = lastExpertIds { return (prev.ids, prev.liveRows) }
-                guard let cur = prevExpertIdsBySlot[slot] else { return nil }
-                return (cur.ids, cur.liveRows)
+                let sameSlot = prevExpertIdsBySlot[slot]
+                // Revisited layers compare the preceding pass with this slot's last visit.
+                // First-pass and non-loop layers compare two successive visits to this slot.
+                if preferPrevPass, let prev = lastExpertIds { return (prev, sameSlot?.latest) }
+                guard let sameSlot else { return nil }
+                return (sameSlot.latest, sameSlot.previous)
             }
         }
 
-        func recordExpertIds(_ indices: MLXArray, liveRows: MLXArray, slot: Int) {
+        func recordExpertIds(_ indices: MLXArray, liveRows: MLXArray, slot: Int, keepPrevious: Bool) {
             slcLock.withLock {
                 let rec = ExpertIdRecord(ids: indices, liveRows: liveRows)
-                prevExpertIdsBySlot[slot] = rec
+                let old = keepPrevious ? prevExpertIdsBySlot[slot]?.latest : nil
+                prevExpertIdsBySlot[slot] = SlotHistory(latest: rec, previous: old)
                 lastExpertIds = rec
             }
         }
@@ -4606,8 +4613,9 @@ extension Inkling2Kernels {
             func touch(_ dep: MLXArray, _ startKB: Int, _ spanKB: Int) -> MLXArray? {
                 guard let prediction else { return nil }
                 return Inkling2BytesProjection.slcTouchExpertsRanked(
-                    moeTouchW, experts: prep.gateUp.experts, predIds: prediction.ids,
-                    predLiveRows: prediction.liveRows, orderDep: dep, startKB: startKB, spanKB: spanKB)
+                    moeTouchW, experts: prep.gateUp.experts, predIds: prediction.primary.ids,
+                    predLiveRows: prediction.primary.liveRows, orderDep: dep, startKB: startKB, spanKB: spanKB,
+                    history: b == 1 && topK == 8 ? prediction.history : nil)
             }
             let waves = (b == 1 && ((rows == 3 && canPackPlan) || rows == 4) && mlpGate != nil && msg != nil
                 && prep.gateUp.format == .nvfp4 && moeTouchW.nbytes == 128 * 2304 * 1152)
@@ -4800,7 +4808,8 @@ extension Inkling2Kernels {
             : nil
         if moeSlcActive {
             let curLiveRows = liveRowsScalar(allowSkip: true)
-            prep.recordExpertIds(indices, liveRows: curLiveRows, slot: slot)
+            let keepPrevious = msg == nil && b == 1 && topK == 8 && Inkling2BytesProjection.expertTouchHistoryEnabled
+            prep.recordExpertIds(indices, liveRows: curLiveRows, slot: slot, keepPrevious: keepPrevious)
         }
         guard let expertOutputs = Self.$fusedPostRequest.withValue(fusedPost, operation: {
             expertsUpDown(
