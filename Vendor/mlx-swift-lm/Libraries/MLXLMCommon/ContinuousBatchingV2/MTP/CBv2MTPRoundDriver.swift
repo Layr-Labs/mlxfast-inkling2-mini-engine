@@ -355,7 +355,7 @@ final class CBv2MTPRoundDriver {
     /// Plan-scoped: rows the planner offered a 1+k round this plan.
     private(set) var roundMarks: [CBv2RequestID: Int] = [:]
     /// Plan-scoped cached prompt-lookup proposal chosen at planning time (when `EXTEND_K` is active).
-    private var plannedLookup: (id: CBv2RequestID, tokensCount: Int, carryToken: Int, minK: Int, proposal: [Int]?)?
+    private var plannedLookup: (id: CBv2RequestID, tokensCount: Int, carryToken: Int, proposal: [Int])?
     /// Plan-scoped: eligible rows without a valid carry — their decode step
     /// this plan is a SEED step (eager forwardWithHidden, hidden captured).
     private(set) var seedMarks: Set<CBv2RequestID> = []
@@ -730,22 +730,16 @@ final class CBv2MTPRoundDriver {
         guard !targetOnlyMediaRequests.contains(id) else { return }
         roundMarks[id] = k
     }
-    func storePlannedLookup(id: CBv2RequestID, tokensCount: Int, carryToken: Int, minK: Int, proposal: [Int]?) {
-        plannedLookup = (id, tokensCount, carryToken, minK, proposal)
+    func storePlannedLookup(id: CBv2RequestID, tokensCount: Int, carryToken: Int, proposal: [Int]) {
+        plannedLookup = (id, tokensCount, carryToken, proposal)
     }
-    func takePlannedLookup(id: CBv2RequestID, tokensCount: Int, carryToken: Int, k: Int) -> [Int]?? {
+    func takePlannedLookup(id: CBv2RequestID, tokensCount: Int, carryToken: Int, k: Int) -> [Int]? {
         guard let cached = plannedLookup,
             cached.id == id, cached.tokensCount == tokensCount,
-            cached.carryToken == carryToken
+            cached.carryToken == carryToken, cached.proposal.count == k
         else { return nil }
-        if let proposal = cached.proposal {
-            guard proposal.count == k else { return nil }
-            plannedLookup = nil
-            return .some(proposal)
-        }
-        guard k >= cached.minK else { return nil }
         plannedLookup = nil
-        return .some(nil)
+        return cached.proposal
     }
     func markSeed(_ id: CBv2RequestID) {
         guard !targetOnlyMediaRequests.contains(id) else { return }

@@ -27,7 +27,7 @@ enum Inkling2StepperTopK {
         let x = hidden.reshaped([1, k])
         let (norm, tauBits) = Inkling2CertifiedHead.upperNormWithTau(x)
         let l = launches(n: n, k: k)
-        let hi = l.stage1([head.codes4, head.scales4, head.rowMeta4, x, norm, tauBits])[0]
+        let hi = l.stage1([head.codes8, head.scales8, head.bound8, x, norm, tauBits])[0]
         let state = l.seed([x, head.weight, head.softcapTable, head.upperEnvelope, tauBits, hi])[0]
         let list = l.compact([hi, state])[0]
         let out = l.exact([x, head.weight, head.softcapTable, list, state])[0]
@@ -91,7 +91,29 @@ enum Inkling2StepperTopK {
             }
             """ + "\n"
 
-    /// LM16 int4 bounds of every row (`hi`: ordered bf16 upper bound of the product) and, per
+    // Mirror certified proxyKernel's QB=8 dot schedule. The final partial
+    // group clamps speculative reads to row N-1. Only live rows can be written.
+    private static let indexHeader = header + """
+        template <int K, int N, int TM>
+        static inline __attribute__((always_inline)) void ink2_stepper_q8(
+            const device char* codes, const device half* scales, const device bfloat* x,
+            uint base, uint lane, thread float (&acc)[TM][1]) {
+            for (int i = 0; i < K / 256; i++) {
+                const int k0 = i * 256 + int(lane) * 8;
+                float4 xv0, xv1;
+                ink2_u4_bf16(*((const device uint4*)(x + k0)), xv0, xv1);
+                #pragma unroll
+                for (int t = 0; t < TM; t++) {
+                    const uint row = min(base + uint(t), uint(N) - 1u);
+                    const float sc = float(scales[size_t(row) * (K / 64) + (k0 / 64)]);
+                    const float dot8 = ink2_dot_gemv8<8, K>(codes, row, i, lane, xv0, xv1);
+                    acc[t][0] = fma(sc, dot8, acc[t][0]);
+                }
+            }
+        }
+        """ + "\n"
+
+    /// Certified Q8 upper bounds for every row (`hi`: ordered bf16 upper bound of the product) and, per
     /// bucket `row % 64`, the row with the largest proxy (`tauBits[64...]` as ulong pairs).
     static let stage1Kernel = MLXFast.metalKernel(
         name: "inkling2_stepper_topk_stage1",
@@ -102,12 +124,11 @@ enum Inkling2StepperTopK {
             const uint base = (threadgroup_position_in_grid.x * uint(BM) + sg) * 4u;
             if (base >= uint(N)) return;
             float acc[4][1] = {{0.0f}, {0.0f}, {0.0f}, {0.0f}};
-            ink2_lm16_kloop<1, 4, K, N, 1, true, false>(codes, scales, x, base, lane, acc);
+            ink2_stepper_q8<K, N, 4>((const device char*)codes, (const device half*)scales, x, base, lane, acc);
             #pragma unroll
             for (int t = 0; t < 4; t++) acc[t][0] = simd_sum(acc[t][0]);
             if (lane != 0u) return;
             const float hn = norm[0];
-            const device float2* meta2 = (const device float2*)meta;
             device atomic_ulong* best = reinterpret_cast<device atomic_ulong*>(tauBits + 64);
             ushort hOut[4];
             #pragma unroll
@@ -115,9 +136,8 @@ enum Inkling2StepperTopK {
                 const uint ri = base + uint(t);
                 hOut[t] = 0u;
                 if (ri < uint(N)) {
-                    const float2 mb = meta2[ri];
-                    const float ai = acc[t][0] * mb.x;
-                    uint lb, hb; ink2_bound_bits(ai, mb.y, hn, lb, hb);
+                    const float ai = acc[t][0];
+                    uint lb, hb; ink2_bound_bits(ai, meta[ri], hn, lb, hb);
                     hOut[t] = ushort(ink2_bf16_to_ord(hb));
                     const uint oa = ink2_float_to_ord(ai);
                     const ulong pair = (ulong(oa) << 32) | ulong(ri);
@@ -133,7 +153,7 @@ enum Inkling2StepperTopK {
                 for (int t = 0; t < 4; t++) if (base + uint(t) < uint(N)) hi[base + uint(t)] = hOut[t];
             }
             """,
-        header: header, mutableInputs: ["tauBits"])
+        header: indexHeader, mutableInputs: ["tauBits"])
 
     /// `state[1]`: least `hi` order whose upper envelope reaches the DEPTH-th largest exact seed
     /// logit (`-inf` if a seed is NaN); `state[0]`: list count.

@@ -850,7 +850,7 @@ extension EngineLoopV2 {
     }()
     /// Minimum exact suffix match length to trigger extended lookup depth `PL_EXTEND_K` (default `12`).
     static let mtpLookupExtendMinN: Int = {
-        let v = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_EXTEND_MIN_N"].flatMap(Int.init) ?? 8
+        let v = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_EXTEND_MIN_N"].flatMap(Int.init) ?? 12
         return max(3, v)
     }()
     /// Agreement-filtered prompt lookup (`DARKBLOOM_INKLING2_PL_AGREE=0/1/2`, default `1`):
@@ -1164,16 +1164,13 @@ extension EngineLoopV2 {
             verifyRows[0].rec.request.sampling.temperature < LogitsPipelineV2.greedyEpsilon,
             let carry = verifyRows[0].carry
         {
-            if let cached = mtp.takePlannedLookup(
-                id: verifyRows[0].rec.id, tokensCount: verifyRows[0].rec.tokens.count,
-                carryToken: carry.token, k: k)
-            {
-                lookupProposal = cached
-            } else {
-                lookupProposal = Self.mtpPromptLookup(
+            lookupProposal =
+                mtp.takePlannedLookup(
+                    id: verifyRows[0].rec.id, tokensCount: verifyRows[0].rec.tokens.count,
+                    carryToken: carry.token, k: k)
+                ?? Self.mtpPromptLookup(
                     verifyRows[0].rec.tokens, carry: carry.token, minK: k, maxK: k,
                     requestID: verifyRows[0].rec.id.raw)
-            }
         }
         if let blockDrafter = mtp.drafter as? any CBv2MTPBatchedBlockDrafter {
             let states: [any CBv2MTPRequestState] =

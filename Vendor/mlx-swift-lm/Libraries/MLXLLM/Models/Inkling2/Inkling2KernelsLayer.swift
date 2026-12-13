@@ -1273,18 +1273,25 @@ extension Inkling2Kernels {
     }
 
     /// Packs the four activation pairs consumed by one matrix lane as contiguous words.
-    /// Only the last live row fills the clamped columns, including the fourth padding row.
+    /// The last live row fills the unused rows in each four- or eight-row plane.
     private static let projectionPairHeader = """
-        template<typename T>
+        template<int PAIR_ROWS, typename T>
         inline void ink2_store_projection_pair(device T* pairs, size_t plane, int k, int row,
                                               int live, int e, T value) {
             const uint position = (uint(e) & ~7u) + ((uint(e) & 1u) << 2) + ((uint(e) >> 1) & 3u);
-            device T* base = pairs + plane * 4u * uint(k) + 2u * position;
+            device T* base = pairs + plane * uint(PAIR_ROWS) * uint(k) + 2u * position;
             base[(uint(row) >> 1) * 2u * uint(k) + (uint(row) & 1u)] = value;
             if (row + 1 == live) {
-                if (row == 0) base[1] = value;
-                if (row < 2) base[2u * uint(k)] = value;
-                base[2u * uint(k) + 1u] = value;
+                if constexpr (PAIR_ROWS == 4) {
+                    if (row == 0) base[1] = value;
+                    if (row < 2) base[2u * uint(k)] = value;
+                    if (row < 3) base[2u * uint(k) + 1u] = value;
+                } else {
+                    #pragma unroll
+                    for (uint p = 1u; p < 8u; ++p) {
+                        if (p >= uint(live)) base[(p >> 1) * 2u * uint(k) + (p & 1u)] = value;
+                    }
+                }
             }
         }
         """
@@ -1311,7 +1318,7 @@ extension Inkling2Kernels {
             tail = replacingOnce(tail, "static_cast<T>(float(nw[e]) * (mix[q][i] * scale));", """
                 static_cast<T>(float(nw[e]) * (mix[q][i] * scale));
                 out[(size_t(ng) * rowsTotal + r) * H + e] = value;
-                ink2_store_projection_pair(packedX, size_t(ng), H, r, \(deferLiveRows ? "lr" : "min(rowsTotal, max(1, liveRows[0]))"), e, value);
+                ink2_store_projection_pair<PAIR_ROWS>(packedX, size_t(ng), H, r, \(deferLiveRows ? "lr" : "min(rowsTotal, max(1, liveRows[0]))"), e, value);
                 """)
         }
         var pre = ""
@@ -2516,9 +2523,6 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
         const int cnt = int(popcount(m0)) + ((!PACK_PLAN && PAIRS > 32) ? int(popcount(m1)) : 0);
         const int p_ex = PACK_PLAN ? 0 : simd_prefix_exclusive_sum(cnt);
         int p_off = p_ex, i_off = 0, nitems = 0;
-        // Effective number of pairs for a DT16 half. Adjacent active items
-        // share a loop count when the list is sorted by decreasing size.
-        uint pairWidth = uint(cnt);
         if constexpr (DESC_ITEMS) {
             const int bkt = (cnt >= 4) ? 0 : (cnt == 3 ? 1 : (cnt == 2 ? 2 : 3));
             const uint bmask = (tid < E && cnt > 0) ? (1u << uint(bkt * 8)) : 0u;
@@ -2541,10 +2545,6 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
             nitems = int(c0 + c1 + c2 + c3);
             const uint bbase = (bkt == 0) ? 0u : (bkt == 1 ? c0 : (bkt == 2 ? (c0 + c1) : (c0 + c1 + c2)));
             i_off = int(bbase + (((bprev + bex) >> uint(bkt * 8)) & 0xFFu));
-            if constexpr (PACK_PLAN && ROWS == 3 && TOPK == 8) {
-                const uint left = uint(i_off) & ~1u;
-                pairWidth = left < c1 ? 3u : (left < c1 + c2 ? 2u : 1u);
-            }
         } else {
             const int act = cnt > 0 ? 1 : 0;
             const int i_ex = simd_prefix_exclusive_sum(act);
@@ -2566,12 +2566,9 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
             if (tid < E && cnt > 0) {
                 uint mm = m0;
                 const uint p0 = ctz(mm); mm &= mm - 1u;
-                constexpr bool sharedWidth = ROWS == 3 && TOPK == 8;
-                const uint pad = sharedWidth ? p0 : 0u;
-                const uint p1 = (mm != 0u) ? ctz(mm) : pad; mm &= mm - 1u;
-                const uint p2 = (mm != 0u) ? ctz(mm) : pad;
-                items[i_off] = int(uint(tid) | (uint(cnt) << 7u) | (p0 << 9u) | (p1 << 14u)
-                    | (p2 << 19u) | (sharedWidth ? (pairWidth << 24u) : 0u));
+                const uint p1 = (mm != 0u) ? ctz(mm) : 0u; mm &= mm - 1u;
+                const uint p2 = (mm != 0u) ? ctz(mm) : 0u;
+                items[i_off] = int(uint(tid) | (uint(cnt) << 7u) | (p0 << 9u) | (p1 << 14u) | (p2 << 19u));
             }
             for (int row = nitems + tid; row < ITEMS; row += NT) {
                 items[row] = 0;
@@ -2948,7 +2945,7 @@ for (int i = 0; i < EPT; i++) {
         const T value = static_cast<T>(float(nw[e]) * (vs[i] * scale));
         out[row * H + e] = value;
 #ifdef INK2_PROJECTION_PAIRS
-        ink2_store_projection_pair(packedX, size_t(g), H, r, live, e, value);
+        ink2_store_projection_pair<PAIR_ROWS>(packedX, size_t(g), H, r, live, e, value);
 #endif
     }
 }
@@ -3796,7 +3793,7 @@ extension Inkling2Kernels {
         let normType = norms[0].dtype, partialType = partial?.dtype ?? .float32, messageType = messages?.dtype ?? .float32
         let gateInputType: DType = referenceRounding ? dtype : .float32
         let ks = convKernel ?? convolved?.weight.dim(-1) ?? 0
-        let pairs = onProjectionPairs != nil && convolved == nil && !gates && rows == 3 && dtype == .bfloat16 && hidden % 32 == 0
+        let pairs = onProjectionPairs != nil && convolved == nil && !gates && Inkling2BytesProjection.projectionPairRows(rows) && dtype == .bfloat16 && hidden % 32 == 0
         let mixHoist = (skHoist & 32) != 0 && convolved == nil && !gates
         let mixHoistV2 = mixHoist && (skHoist & 64) != 0
         let kernel = mixHoistV2 ? (pairs ? pairedProjectionMixHoistV2Kernel : givenNormsMixHoistV2Kernel)
@@ -3811,7 +3808,7 @@ extension Inkling2Kernels {
         let launch = (launchCache ?? LocalLaunchCache.current).launch(key) {
             let outs = (gates ? [[nn, rows, 2 * hidden], [nn, rows, hidden]] : [[nn, rows, hidden]])
                 + (convolved.map { [[rows, hidden], [capture ? rows : rows / $0.tokens, $0.state.dim(1), hidden]] } ?? [])
-                + (pairs ? [[nn, 4, hidden]] : [])
+                + (pairs ? [[nn, rows <= 4 ? 4 : 8, hidden]] : [])
             let oTypes: [DType] = (gates ? [gateInputType, .float32] : [dtype]) + (convolved == nil ? [] : [.float32, dtype]) + (pairs ? [dtype] : [])
             var t: [(String, any KernelTemplateArg)] = [
                 ("T", dtype), ("NWT", normType), ("H", hidden), ("S", s),
@@ -3819,6 +3816,7 @@ extension Inkling2Kernels {
                 ("MSG0", msg0), ("MT", messageType), ("PO", gateInputType),
             ]
             if convolved == nil && !gates { t.append(("SPLIT_Q", splitQ)) }
+            if pairs { t.append(("PAIR_ROWS", rows <= 4 ? 4 : 8)) }
             if let c = convolved { t += [("KS", ks), ("LC", c.tokens == 1 ? 1 : 0), ("RR", referenceRounding), ("BOUNDARY", c.boundary), ("CAP", capture)] }
             else { t.append(("PT", partialType)) }
             return kernel.prepare(template: t, grid: (rowThreads * rows, splitQ ? nn : 1, 1), threadGroup: (rowThreads, 1, 1), outputShapes: outs, outputDTypes: oTypes)
@@ -3912,15 +3910,17 @@ extension Inkling2Kernels {
         onVals?(vals)
         let ln = nn - 1
         var skey = LaunchKey(kernel: 62, dtype: dtype, weightType: norms[0].dtype, a: hidden, b: rows); skey.c = nn
-        let pairs = onProjectionPairs != nil && rows == 3 && dtype == .bfloat16 && hidden % 32 == 0
+        let pairs = onProjectionPairs != nil && Inkling2BytesProjection.projectionPairRows(rows) && dtype == .bfloat16 && hidden % 32 == 0
         let scaleHoist = (skHoist & 16) != 0
         skey.d = (pairs ? 1 : 0) + (scaleHoist ? 2 : 0)
         let scaled = lc.launch(skey) {
-            (scaleHoist ? (pairs ? pairedProjectionScaleHoistKernel : gateTailScaleReduceHoistKernel)
+            var args: [(String, any KernelTemplateArg)] = [("T", dtype), ("NWT", norms[0].dtype), ("H", hidden)]
+            if pairs { args.append(("PAIR_ROWS", rows <= 4 ? 4 : 8)) }
+            return (scaleHoist ? (pairs ? pairedProjectionScaleHoistKernel : gateTailScaleReduceHoistKernel)
                         : (pairs ? pairedProjectionScaleKernel : gateTailScaleReduceKernel)).prepare(
-                template: [("T", dtype), ("NWT", norms[0].dtype), ("H", hidden)],
+                template: args,
                 grid: (rowThreads * rows, nn, 1), threadGroup: (rowThreads, 1, 1),
-                outputShapes: [[nn, rows, hidden]] + (pairs ? [[nn, 4, hidden]] : []),
+                outputShapes: [[nn, rows, hidden]] + (pairs ? [[nn, rows <= 4 ? 4 : 8, hidden]] : []),
                 outputDTypes: pairs ? [dtype, dtype] : [dtype])
         }([vals, norms[0], norms[min(1, ln)], norms[min(2, ln)], epsParams ?? layerConstants.param(eps), lrScalar])
         if pairs { onProjectionPairs?(scaled[1]) }
@@ -4391,8 +4391,9 @@ extension Inkling2Kernels {
 
         var projectionPairs: MLXArray?
         let keepPairs: ((MLXArray) -> Void)?
-        if b == 1 && rows == 3 && h % 32 == 0 && dtype == .bfloat16
-            && Inkling2BytesProjection.projectionPairsEnabled {
+        if b == 1 && Inkling2BytesProjection.projectionPairRows(rows) && h % 32 == 0 && dtype == .bfloat16
+            && Inkling2BytesProjection.projectionPairsEnabled
+            && (rows == 3 || (step.capture && h == 2304 && step.engine != nil)) {
             keepPairs = { projectionPairs = $0 }
         } else {
             keepPairs = nil
@@ -4446,7 +4447,7 @@ extension Inkling2Kernels {
         let pairedPlan = distinct ? prep.pairedDistinct : prep.pairedShared
         let products: MLXArray
         if let transformed { products = transformed }
-        else if let projectionPairs, let paired = pairedPlan?.product(projectionPairs, touch: qkvTouch) {
+        else if let projectionPairs, let paired = pairedPlan?.product(projectionPairs, rows: rows, touch: qkvTouch) {
             products = paired
         } else {
             let viaScale = tailInputs.map { gateTailScale($0.partial, norms: $0.norms, eps: eps, dtype: dtype, rows: rows, hidden: h, epsParams: prep.epsParams, launchCache: lc) } ?? normed

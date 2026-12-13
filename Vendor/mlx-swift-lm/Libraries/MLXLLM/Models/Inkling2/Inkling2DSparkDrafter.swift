@@ -345,7 +345,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                                 var toEval = [fs.seedToken, fs.position, fs.markovFeat] + fs.metas
                                 if let bi = fs.blockInit { toEval.append(contentsOf: [bi.h, bi.residual]) }
                                 eval(toEval)
-                                if CBv2PrewarmAll.enabled, (kWarm == 2 || kWarm == 3) {
+                                if CBv2PrewarmAll.enabled, kWarm == 2 {
                                     // Speculated rounds pass the sibling flag directly (HAS_SIB variant).
                                     let fsS = model.fusedSpecPreambleAndContextKV(
                                         targets: MLXArray.zeros([1, kWarm + 1], dtype: .int32),
@@ -357,14 +357,14 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                                     if let bi = fsS.blockInit { e2.append(contentsOf: [bi.h, bi.residual]) }
                                     eval(e2)
                                     if Self.earlyContextEnabled {
-                                        let x = MLXArray.zeros([kWarm + 1, c.featureWidth], dtype: .bfloat16)
-                                        if let kv = model.earlyContextProjection(x, k: kWarm) {
+                                        let x = MLXArray.zeros([3, c.featureWidth], dtype: .bfloat16)
+                                        if let kv = model.earlyContextProjection(x, k: 2) {
                                             for sibling in [nil, MLXArray([Int32(0)])] {
                                                 let early = model.fusedSpecPreambleAndContextKV(
-                                                    targets: MLXArray.zeros([1, kWarm + 1], dtype: .int32),
-                                                    drafts: MLXArray.zeros([1, kWarm], dtype: .int32),
+                                                    targets: MLXArray.zeros([1, 3], dtype: .int32),
+                                                    drafts: MLXArray.zeros([1, 2], dtype: .int32),
                                                     features: x, start: 0, slots: (0, 0, 0),
-                                                    kBufs: wk, vBufs: wv, depth: kWarm, embedParams: ep,
+                                                    kBufs: wk, vBufs: wv, depth: 2, embedParams: ep,
                                                     siblingFlag: sibling, earlyContext: kv)
                                                 eval([early.seedToken, early.markovFeat] + early.metas)
                                             }
@@ -1394,7 +1394,7 @@ extension Inkling2DSparkDrafter: CBv2MTPEarlyProjecting {
         _ hidden: MLXArray, depth k: Int, requestState: any CBv2MTPRequestState
     ) -> MLXArray? {
         guard Self.earlyContextEnabled, Self.postVerifySpeculationEnabled, !benchmarkNullDrafts,
-            (k == 2 || k == 3), hidden.shape == [1, k + 1, configuration.featureWidth],
+            k == 2, hidden.shape == [1, k + 1, configuration.featureWidth],
             hidden.dtype == .bfloat16, configuration.numHiddenLayers == 3,
             let s = requestState as? State, s.owner == ObjectIdentifier(self), !s.released,
             s.speculation == nil, s.stagedInputCount >= k,
@@ -1713,8 +1713,7 @@ extension Inkling2DSparkDrafter: CBv2MTPEarlyProjecting {
         guard !benchmarkNullDrafts,
             let s = requestState as? State, s.owner == ObjectIdentifier(self), !s.released,
             let spec = s.speculation, let accepted = spec.confirmedAccepted,
-            spec.blockDepth >= depth, !spec.afterLookup || spec.blockDepth == depth,
-            s.stagedInputCount == 0,
+            spec.blockDepth == depth, s.stagedInputCount == 0,
             !s.seedWritten, s.restored == nil, s.pendingRows == accepted,
             let contiguous = s.contiguous, contiguous.written == spec.startWritten,
             spec.nextContiguousKeys != nil, spec.nextContiguousValues != nil
