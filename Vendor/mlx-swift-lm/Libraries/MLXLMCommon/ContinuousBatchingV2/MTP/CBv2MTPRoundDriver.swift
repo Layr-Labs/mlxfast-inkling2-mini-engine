@@ -1038,7 +1038,17 @@ final class CBv2MTPRoundDriver {
             // its first two proposals. Never add a row the draft did not make.
             let full = !endedByTruncation && draftedDepth >= 2 && acceptedDepth == draftedDepth
             state.burstPlan = full ? Self.burstDepth(state.burstRun) : 2
-            state.burstRun = full ? state.burstRun + 1 : 0
+            if full {
+                state.burstRun += 1
+            } else if !endedByTruncation && draftedDepth == 3 && acceptedDepth == 2
+                && Self.burstThreshold > 0 && state.burstRun >= Self.burstThreshold
+            {
+                // Both core proposals were correct. Require one clean two-token
+                // round to recover, but discard confidence on an earlier miss.
+                state.burstRun = Self.burstThreshold - 1
+            } else {
+                state.burstRun = 0
+            }
             fastAdaptiveStates[id] = state
             return
         }
