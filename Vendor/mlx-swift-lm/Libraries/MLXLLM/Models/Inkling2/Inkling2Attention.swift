@@ -368,11 +368,21 @@ final class Inkling2Attention: Module {
             if let shared = buffers.sharedPadded ?? buffers.shared {
                 Inkling2PrefillGEMM.warmFast(weight: shared)
             }
-            if buffers.sharedPadded == nil, let query = buffers.queryPadded ?? buffers.query {
+            if let query = buffers.queryPadded ?? buffers.query {
                 Inkling2PrefillGEMM.warmFast(weight: query)
             }
-            if let key = buffers.keyPadded ?? buffers.key {
+            if let key = buffers.keyPadded ?? buffers.key,
+                let value = buffers.valuePadded ?? buffers.value
+            {
                 Inkling2PrefillGEMM.warmFast(weight: key)
+                if let query = buffers.queryPadded ?? buffers.query {
+                    Inkling2PrefillGEMM.warmFastGrouped(w0: query, w1: key, w2: value)
+                }
+                Inkling2PrefillGEMM.warmFastGrouped(w0: key, w1: value)
+            } else if buffers.shared != nil, let query = buffers.queryPadded ?? buffers.query {
+                Inkling2PrefillGEMM.warmFast(weight: keyProjection.weight)
+                Inkling2PrefillGEMM.warmFastGrouped(
+                    w0: query, w1: keyProjection.weight, w2: valueProjection.weight)
             }
             Inkling2PrefillGEMM.warmFast(weight: outputProjection.weight)
         }
@@ -623,6 +633,46 @@ final class Inkling2Attention: Module {
             return ConcatenatedProducts(
                 query: parts[0], relative: parts[1], sink: parts[2], gate: parts[3],
                 key: parts[4], value: parts[5])
+        }
+        if !Inkling2RowExact.active, !Inkling2RowExact.invariantPrefill {
+            let qWeight = buffers.queryPadded ?? queryWeight
+            if buffers.shared != nil,
+                let (qy, ky, vy) = Inkling2PrefillGEMM.fastMatmul3(
+                    x, key, value, w0: qWeight,
+                    w1: keyProjection.weight, w2: valueProjection.weight)
+            {
+                let q = split(qy, querySizes)
+                return ConcatenatedProducts(
+                    query: q[0], relative: q[1], sink: q[2], gate: q[3], key: ky, value: vy)
+            }
+            if let keyWeight = buffers.key, let valueWeight = buffers.value {
+                let kWeight = buffers.keyPadded ?? keyWeight
+                let vWeight = buffers.valuePadded ?? valueWeight
+                let kvRows = keyProjection.weight.dim(0), kTotal = keyWeight.dim(0)
+                let vRows = valueProjection.weight.dim(0), vTotal = valueWeight.dim(0)
+                if let (qy, ky, vy) = Inkling2PrefillGEMM.fastMatmul3(
+                    x, key, value, w0: qWeight, w1: kWeight, w2: vWeight)
+                {
+                    let q = split(qy, querySizes)
+                    return ConcatenatedProducts(
+                        query: q[0], relative: q[1], sink: q[2], gate: q[3],
+                        key: ky[.ellipsis, ..<kvRows], value: vy[.ellipsis, ..<vRows],
+                        keyDynamic: ky[.ellipsis, kvRows ..< kTotal],
+                        valueDynamic: vy[.ellipsis, vRows ..< vTotal])
+                }
+                if let (ky, vy) = Inkling2PrefillGEMM.fastMatmul2(
+                    key, value, w0: kWeight, w1: vWeight)
+                {
+                    let q = split(
+                        matmulProj(x, transposedWeight: queryWeight, paddedWeight: buffers.queryPadded),
+                        querySizes)
+                    return ConcatenatedProducts(
+                        query: q[0], relative: q[1], sink: q[2], gate: q[3],
+                        key: ky[.ellipsis, ..<kvRows], value: vy[.ellipsis, ..<vRows],
+                        keyDynamic: ky[.ellipsis, kvRows ..< kTotal],
+                        valueDynamic: vy[.ellipsis, vRows ..< vTotal])
+                }
+            }
         }
         let q = split(
             matmulProj(x, transposedWeight: queryWeight, paddedWeight: buffers.queryPadded),

@@ -29,10 +29,17 @@ enum Inkling2PrefillGEMM {
     static let gate1DownEnabled: Bool = envFlag("DARKBLOOM_INKLING2_PF_MLP_GATE1", default: true)
     /// `DARKBLOOM_INKLING2_PF_SPLIT2_REG=0|1`: zero-TG-SRAM, zero-barrier `32x64` `64t` in-register split-K (`PSZ+REM`, 0-ULP, default `1`).
     static let split2RegEnabled: Bool = envFlag("DARKBLOOM_INKLING2_PF_SPLIT2_REG", default: true)
-    /// N-padding alignment step for `Inkling2Attention.concatPadded`: `64` when `pp_64x64_2x2` is active
-    /// (`DARKBLOOM_INKLING2_PF_ALIGN64=0` keeps `128`), saving 64 wasted zero-padded rows on QKV projections.
-    static let alignNPadStep: Int =
-        (all64Enabled && !envFastConfig.forced && envFlag("DARKBLOOM_INKLING2_PF_ALIGN64", default: true)) ? 64 : 128
+    /// `DARKBLOOM_INKLING2_PF_GEMM_GROUPED=0|1`: fuse 2-way/3-way equal-M/K prefill projections
+    /// (`Q/K/V` on sliding controlled and full layers, `K/V` on final tail layer) into one launch (`0-ULP`, default `1`).
+    static let groupedFastEnabled: Bool = envFlag("DARKBLOOM_INKLING2_PF_GEMM_GROUPED", default: true)
+    /// N-padding alignment step for `Inkling2Attention.concatPadded`: each simdgroup in `ppFastKernel`
+    /// owns an independent 32-column tile and exits early when `c0 >= N`, so `32` suffices for exact
+    /// `ALIGN_N` (`DARKBLOOM_INKLING2_PF_ALIGN32=0` keeps `64`; `DARKBLOOM_INKLING2_PF_ALIGN64=0` keeps `128`).
+    static let alignNPadStep: Int = {
+        guard all64Enabled && !envFastConfig.forced && envFlag("DARKBLOOM_INKLING2_PF_ALIGN64", default: true)
+        else { return 128 }
+        return envFlag("DARKBLOOM_INKLING2_PF_ALIGN32", default: true) ? 32 : 64
+    }()
     private static var kvSplitActive: Bool { kvSplitEnabled }
     private static let logEnabled: Bool = envFlag("DARKBLOOM_INKLING2_PREFILL_FAST_GEMM_LOG", default: false)
     @TaskLocal static var override: Bool? = nil
@@ -106,17 +113,16 @@ enum Inkling2PrefillGEMM {
 
     private static let fastLaunches = FastLaunchCache()
 
+    private static func fastSwiz(config: FastConfig, tilesM: Int, tilesN: Int) -> Int {
+        if config.swizMax >= 3 && tilesM >= 8 && tilesN >= 2 { return 3 }
+        if tilesM >= 4 && tilesN >= 4 { return 2 }
+        return 0
+    }
+
     private static func runFast(_ xFlat: MLXArray, weight w: MLXArray, config: FastConfig) -> MLXArray {
         let m = xFlat.dim(0), k = xFlat.dim(1), n = w.dim(0)
         let tilesM = (m + config.bm - 1) / config.bm, tilesN = (n + config.bn - 1) / config.bn
-        let swiz: Int
-        if config.swizMax >= 3 && tilesM >= 8 && tilesN >= 2 {
-            swiz = 3
-        } else if tilesM >= 4 && tilesN >= 4 {
-            swiz = 2
-        } else {
-            swiz = 0
-        }
+        let swiz = fastSwiz(config: config, tilesM: tilesM, tilesN: tilesN)
         let launch = fastLaunches.launch(
             FastLaunchKey(config: config, m: m, n: n, k: k, swiz: swiz, dtype: xFlat.dtype)
         ) {
@@ -126,7 +132,7 @@ enum Inkling2PrefillGEMM {
                 template: [
                     ("T", xFlat.dtype), ("N", n), ("K", k), ("SWIZ", swiz),
                     ("WM", config.wm), ("WN", config.wn),
-                    ("ALIGN_M", m % config.bm == 0), ("ALIGN_N", n % config.bn == 0),
+                    ("ALIGN_M", m % 32 == 0), ("ALIGN_N", n % 32 == 0),
                 ],
                 grid: (gx, gy, 1), threadGroup: (config.threads, 1, 1),
                 outputShapes: [[m, n]], outputDTypes: [xFlat.dtype])
@@ -220,6 +226,260 @@ enum Inkling2PrefillGEMM {
                 .reshaped(Array(shape.dropLast()) + [n])
         }
         return nil
+    }
+
+    // MARK: - Grouped multi-projection prefill GEMMs (2-way and 3-way, 0-ULP identical to ppFastKernel)
+
+    private struct GroupedFastLaunchKey: Hashable {
+        let count: Int; let config: FastConfig; let m: Int
+        let n0: Int; let n1: Int; let n2: Int; let k: Int; let swiz: Int; let dtype: DType
+    }
+
+    private final class GroupedFastLaunchCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cache: [GroupedFastLaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
+        func launch(
+            _ key: GroupedFastLaunchKey, _ make: () -> MLXFast.MLXFastKernel.Launch
+        ) -> MLXFast.MLXFastKernel.Launch {
+            lock.withLock {
+                if let hit = cache[key] { return hit }
+                if cache.count >= 4096 { cache.removeAll() }
+                let built = make(); cache[key] = built; return built
+            }
+        }
+    }
+
+    private static let groupedFastLaunches = GroupedFastLaunchCache()
+
+    private static func runFastGrouped2(
+        _ x0: MLXArray, _ x1: MLXArray, w0: MLXArray, w1: MLXArray, config: FastConfig
+    ) -> [MLXArray] {
+        let m = x0.dim(0), k = x0.dim(1), n0 = w0.dim(0), n1 = w1.dim(0)
+        let tilesM = (m + config.bm - 1) / config.bm
+        let t0 = (n0 + config.bn - 1) / config.bn
+        let t1 = (n1 + config.bn - 1) / config.bn
+        let totalTilesN = t0 + t1
+        let swiz = fastSwiz(config: config, tilesM: tilesM, tilesN: totalTilesN)
+        let launch = groupedFastLaunches.launch(
+            GroupedFastLaunchKey(
+                count: 2, config: config, m: m, n0: n0, n1: n1, n2: 0, k: k, swiz: swiz,
+                dtype: x0.dtype)
+        ) {
+            let span = 1 << swiz
+            let gx = (totalTilesN * span) * config.threads, gy = (tilesM + span - 1) / span
+            return ppFastGrouped2Kernel.prepare(
+                template: [
+                    ("T", x0.dtype), ("K", k), ("SWIZ", swiz),
+                    ("WM", config.wm), ("WN", config.wn),
+                    ("N0", n0), ("N1", n1), ("T0", t0),
+                    ("ALIGN_M", m % 32 == 0), ("ALIGN_N", n0 % 32 == 0 && n1 % 32 == 0),
+                ],
+                grid: (gx, gy, 1), threadGroup: (config.threads, 1, 1),
+                outputShapes: [[m, n0], [m, n1]], outputDTypes: [x0.dtype, x0.dtype])
+        }
+        return launch([x0, x1, w0, w1])
+    }
+
+    private static func runFastGrouped3(
+        _ x0: MLXArray, _ x1: MLXArray, _ x2: MLXArray,
+        w0: MLXArray, w1: MLXArray, w2: MLXArray, config: FastConfig
+    ) -> [MLXArray] {
+        let m = x0.dim(0), k = x0.dim(1), n0 = w0.dim(0), n1 = w1.dim(0), n2 = w2.dim(0)
+        let tilesM = (m + config.bm - 1) / config.bm
+        let t0 = (n0 + config.bn - 1) / config.bn
+        let t1 = (n1 + config.bn - 1) / config.bn
+        let t2 = (n2 + config.bn - 1) / config.bn
+        let totalTilesN = t0 + t1 + t2
+        let swiz = fastSwiz(config: config, tilesM: tilesM, tilesN: totalTilesN)
+        let launch = groupedFastLaunches.launch(
+            GroupedFastLaunchKey(
+                count: 3, config: config, m: m, n0: n0, n1: n1, n2: n2, k: k, swiz: swiz,
+                dtype: x0.dtype)
+        ) {
+            let span = 1 << swiz
+            let gx = (totalTilesN * span) * config.threads, gy = (tilesM + span - 1) / span
+            return ppFastGrouped3Kernel.prepare(
+                template: [
+                    ("T", x0.dtype), ("K", k), ("SWIZ", swiz),
+                    ("WM", config.wm), ("WN", config.wn),
+                    ("N0", n0), ("N1", n1), ("N2", n2), ("T0", t0), ("T1", t1),
+                    ("ALIGN_M", m % 32 == 0),
+                    ("ALIGN_N", n0 % 32 == 0 && n1 % 32 == 0 && n2 % 32 == 0),
+                ],
+                grid: (gx, gy, 1), threadGroup: (config.threads, 1, 1),
+                outputShapes: [[m, n0], [m, n1], [m, n2]],
+                outputDTypes: [x0.dtype, x0.dtype, x0.dtype])
+        }
+        return launch([x0, x1, x2, w0, w1, w2])
+    }
+
+    private struct GroupedFastVerifyKey: Hashable {
+        let count: Int; let config: FastConfig
+        let n0: Int; let n1: Int; let n2: Int; let k: Int
+        let swiz: Int; let alignM: Bool; let dtype: DType
+    }
+
+    private final class GroupedFastResolver: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cache: [GroupedFastVerifyKey: Bool] = [:]
+
+        func ok2(m: Int, w0: MLXArray, w1: MLXArray, config: FastConfig, dtype: DType) -> Bool {
+            let k = w0.dim(1), n0 = w0.dim(0), n1 = w1.dim(0)
+            let tilesM = (m + config.bm - 1) / config.bm
+            let totalTilesN = (n0 + config.bn - 1) / config.bn + (n1 + config.bn - 1) / config.bn
+            let swiz = Inkling2PrefillGEMM.fastSwiz(config: config, tilesM: tilesM, tilesN: totalTilesN)
+            let alignM = (m % 32 == 0)
+            let key = GroupedFastVerifyKey(
+                count: 2, config: config, n0: n0, n1: n1, n2: 0, k: k, swiz: swiz,
+                alignM: alignM, dtype: dtype)
+            if let hit = lock.withLock({ cache[key] }) { return hit }
+            let baseM = swiz == 3 ? max(512, config.bm * 8) : (swiz == 2 ? max(256, config.bm * 4) : max(64, config.bm))
+            let vm = alignM ? baseM : (baseM + 1)
+            let x0 = sin((MLXArray(0 ..< (vm * k)).asType(.float32) * Float(0.0017)) - Float(0.4))
+                .asType(dtype).reshaped(vm, k)
+            let x1 = cos((MLXArray(0 ..< (vm * k)).asType(.float32) * Float(0.0013)) + Float(0.2))
+                .asType(dtype).reshaped(vm, k)
+            eval(x0, x1, w0, w1)
+            let out = Inkling2PrefillGEMM.runFastGrouped2(x0, x1, w0: w0, w1: w1, config: config)
+            let r0 = Inkling2PrefillGEMM.runFast(x0, weight: w0, config: config)
+            let r1 = Inkling2PrefillGEMM.runFast(x1, weight: w1, config: config)
+            eval(out[0], out[1], r0, r1)
+            let good =
+                (out[0].view(dtype: .uint16) .== r0.view(dtype: .uint16)).all().item(Bool.self)
+                && (out[1].view(dtype: .uint16) .== r1.view(dtype: .uint16)).all().item(Bool.self)
+            Memory.clearCache()
+            return lock.withLock { cache[key] = good; return good }
+        }
+
+        func ok3(
+            m: Int, w0: MLXArray, w1: MLXArray, w2: MLXArray, config: FastConfig, dtype: DType
+        ) -> Bool {
+            let k = w0.dim(1), n0 = w0.dim(0), n1 = w1.dim(0), n2 = w2.dim(0)
+            let tilesM = (m + config.bm - 1) / config.bm
+            let totalTilesN = (n0 + config.bn - 1) / config.bn
+                + (n1 + config.bn - 1) / config.bn
+                + (n2 + config.bn - 1) / config.bn
+            let swiz = Inkling2PrefillGEMM.fastSwiz(config: config, tilesM: tilesM, tilesN: totalTilesN)
+            let alignM = (m % 32 == 0)
+            let key = GroupedFastVerifyKey(
+                count: 3, config: config, n0: n0, n1: n1, n2: n2, k: k, swiz: swiz,
+                alignM: alignM, dtype: dtype)
+            if let hit = lock.withLock({ cache[key] }) { return hit }
+            let baseM = swiz == 3 ? max(512, config.bm * 8) : (swiz == 2 ? max(256, config.bm * 4) : max(64, config.bm))
+            let vm = alignM ? baseM : (baseM + 1)
+            let x0 = sin((MLXArray(0 ..< (vm * k)).asType(.float32) * Float(0.0017)) - Float(0.4))
+                .asType(dtype).reshaped(vm, k)
+            let x1 = cos((MLXArray(0 ..< (vm * k)).asType(.float32) * Float(0.0013)) + Float(0.2))
+                .asType(dtype).reshaped(vm, k)
+            let x2 = sin((MLXArray(0 ..< (vm * k)).asType(.float32) * Float(0.0011)) + Float(0.5))
+                .asType(dtype).reshaped(vm, k)
+            eval(x0, x1, x2, w0, w1, w2)
+            let out = Inkling2PrefillGEMM.runFastGrouped3(
+                x0, x1, x2, w0: w0, w1: w1, w2: w2, config: config)
+            let r0 = Inkling2PrefillGEMM.runFast(x0, weight: w0, config: config)
+            let r1 = Inkling2PrefillGEMM.runFast(x1, weight: w1, config: config)
+            let r2 = Inkling2PrefillGEMM.runFast(x2, weight: w2, config: config)
+            eval(out[0], out[1], out[2], r0, r1, r2)
+            let good =
+                (out[0].view(dtype: .uint16) .== r0.view(dtype: .uint16)).all().item(Bool.self)
+                && (out[1].view(dtype: .uint16) .== r1.view(dtype: .uint16)).all().item(Bool.self)
+                && (out[2].view(dtype: .uint16) .== r2.view(dtype: .uint16)).all().item(Bool.self)
+            Memory.clearCache()
+            return lock.withLock { cache[key] = good; return good }
+        }
+    }
+
+    private static let groupedFastResolver = GroupedFastResolver()
+
+    static func warmFastGrouped(w0: MLXArray, w1: MLXArray) {
+        guard groupedFastEnabled, fastActive, w0.ndim == 2, w1.ndim == 2,
+            w0.dtype == .bfloat16 || w0.dtype == .float16, w0.dtype == w1.dtype
+        else { return }
+        let k = w0.dim(1), n0 = w0.dim(0), n1 = w1.dim(0)
+        guard k == w1.dim(1),
+            matchesRegularNAX(rows: 512, n: n0, k: k),
+            matchesRegularNAX(rows: 512, n: n1, k: k),
+            let c0 = fastResolver.resolve(m: 512, weight: w0, dtype: w0.dtype),
+            let c1 = fastResolver.resolve(m: 512, weight: w1, dtype: w0.dtype),
+            c0 == c1
+        else { return }
+        _ = groupedFastResolver.ok2(m: 512, w0: w0, w1: w1, config: c0, dtype: w0.dtype)
+    }
+
+    static func warmFastGrouped(w0: MLXArray, w1: MLXArray, w2: MLXArray) {
+        guard groupedFastEnabled, fastActive, w0.ndim == 2, w1.ndim == 2, w2.ndim == 2,
+            w0.dtype == .bfloat16 || w0.dtype == .float16,
+            w0.dtype == w1.dtype, w0.dtype == w2.dtype
+        else { return }
+        let k = w0.dim(1), n0 = w0.dim(0), n1 = w1.dim(0), n2 = w2.dim(0)
+        guard k == w1.dim(1), k == w2.dim(1),
+            matchesRegularNAX(rows: 512, n: n0, k: k),
+            matchesRegularNAX(rows: 512, n: n1, k: k),
+            matchesRegularNAX(rows: 512, n: n2, k: k),
+            let c0 = fastResolver.resolve(m: 512, weight: w0, dtype: w0.dtype),
+            let c1 = fastResolver.resolve(m: 512, weight: w1, dtype: w0.dtype),
+            let c2 = fastResolver.resolve(m: 512, weight: w2, dtype: w0.dtype),
+            c0 == c1, c0 == c2
+        else { return }
+        _ = groupedFastResolver.ok3(m: 512, w0: w0, w1: w1, w2: w2, config: c0, dtype: w0.dtype)
+    }
+
+    static func fastMatmul2(
+        _ x0: MLXArray, _ x1: MLXArray, w0: MLXArray, w1: MLXArray
+    ) -> (MLXArray, MLXArray)? {
+        guard groupedFastEnabled, fastActive, x0.ndim >= 2, x0.shape == x1.shape,
+            w0.ndim == 2, w1.ndim == 2,
+            x0.dtype == .bfloat16 || x0.dtype == .float16,
+            x0.dtype == x1.dtype, w0.dtype == x0.dtype, w1.dtype == x0.dtype
+        else { return nil }
+        let shape = x0.shape, k = shape.last!, rows = x0.size / max(k, 1)
+        let n0 = w0.dim(0), n1 = w1.dim(0)
+        guard k == w0.dim(1), k == w1.dim(1),
+            matchesRegularNAX(rows: rows, n: n0, k: k),
+            matchesRegularNAX(rows: rows, n: n1, k: k),
+            let c0 = fastResolver.resolve(m: rows, weight: w0, dtype: x0.dtype),
+            let c1 = fastResolver.resolve(m: rows, weight: w1, dtype: x0.dtype),
+            c0 == c1,
+            groupedFastResolver.ok2(m: rows, w0: w0, w1: w1, config: c0, dtype: x0.dtype)
+        else { return nil }
+        let out = runFastGrouped2(
+            x0.reshaped(rows, k), x1.reshaped(rows, k), w0: w0, w1: w1, config: c0)
+        let prefix = Array(shape.dropLast())
+        return (out[0].reshaped(prefix + [n0]), out[1].reshaped(prefix + [n1]))
+    }
+
+    static func fastMatmul3(
+        _ x0: MLXArray, _ x1: MLXArray, _ x2: MLXArray,
+        w0: MLXArray, w1: MLXArray, w2: MLXArray
+    ) -> (MLXArray, MLXArray, MLXArray)? {
+        guard groupedFastEnabled, fastActive, x0.ndim >= 2,
+            x0.shape == x1.shape, x0.shape == x2.shape,
+            w0.ndim == 2, w1.ndim == 2, w2.ndim == 2,
+            x0.dtype == .bfloat16 || x0.dtype == .float16,
+            x0.dtype == x1.dtype, x0.dtype == x2.dtype,
+            w0.dtype == x0.dtype, w1.dtype == x0.dtype, w2.dtype == x0.dtype
+        else { return nil }
+        let shape = x0.shape, k = shape.last!, rows = x0.size / max(k, 1)
+        let n0 = w0.dim(0), n1 = w1.dim(0), n2 = w2.dim(0)
+        guard k == w0.dim(1), k == w1.dim(1), k == w2.dim(1),
+            matchesRegularNAX(rows: rows, n: n0, k: k),
+            matchesRegularNAX(rows: rows, n: n1, k: k),
+            matchesRegularNAX(rows: rows, n: n2, k: k),
+            let c0 = fastResolver.resolve(m: rows, weight: w0, dtype: x0.dtype),
+            let c1 = fastResolver.resolve(m: rows, weight: w1, dtype: x0.dtype),
+            let c2 = fastResolver.resolve(m: rows, weight: w2, dtype: x0.dtype),
+            c0 == c1, c0 == c2,
+            groupedFastResolver.ok3(m: rows, w0: w0, w1: w1, w2: w2, config: c0, dtype: x0.dtype)
+        else { return nil }
+        let out = runFastGrouped3(
+            x0.reshaped(rows, k), x1.reshaped(rows, k), x2.reshaped(rows, k),
+            w0: w0, w1: w1, w2: w2, config: c0)
+        let prefix = Array(shape.dropLast())
+        return (
+            out[0].reshaped(prefix + [n0]),
+            out[1].reshaped(prefix + [n1]),
+            out[2].reshaped(prefix + [n2])
+        )
     }
 
     // MARK: - Exact split-K (mirrors MLX steel_gemm_splitk_nax: bm64 bn64 bk256, 2x2 SGs)
@@ -949,6 +1209,84 @@ dg::store_frag16x32<T, N, ALIGN_M, ALIGN_N>(y, M, r0 + 16, c0, fc, p0_10, p0_11)
 
     // MARK: - Kernel
 
+    private static let ppFastGrouped2Kernel = makeFastGroupedKernel(count: 2)
+    private static let ppFastGrouped3Kernel = makeFastGroupedKernel(count: 3)
+
+    private static func makeFastGroupedKernel(count: Int) -> MLXFast.MLXFastKernel {
+        let select = count == 3 ? """
+if (gtx < T0) {
+    x = x0; w = w0; y = y0; N = N0; tx = gtx;
+} else if (gtx < T0 + T1) {
+    x = x1; w = w1; y = y1; N = N1; tx = gtx - T0;
+} else {
+    x = x2; w = w2; y = y2; N = N2; tx = gtx - (T0 + T1);
+}
+""" : """
+if (gtx < T0) {
+    x = x0; w = w0; y = y0; N = N0; tx = gtx;
+} else {
+    x = x1; w = w1; y = y1; N = N1; tx = gtx - T0;
+}
+"""
+        return MLXFast.metalKernel(
+            name: count == 3 ? "inkling2_prefill_gemm_pp_group3" : "inkling2_prefill_gemm_pp_group2",
+            inputNames: count == 3 ? ["x0", "x1", "x2", "w0", "w1", "w2"] : ["x0", "x1", "w0", "w1"],
+            outputNames: count == 3 ? ["y0", "y1", "y2"] : ["y0", "y1"],
+            source: #"""
+const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+const int M = int(x0_shape[0]);
+const int ty = (SWIZ > 0) ? ((int(threadgroup_position_in_grid.y) << SWIZ) + (int(threadgroup_position_in_grid.x) & ((1 << SWIZ) - 1))) : int(threadgroup_position_in_grid.y);
+const int gtx = (SWIZ > 0) ? (int(threadgroup_position_in_grid.x) >> SWIZ) : int(threadgroup_position_in_grid.x);
+const device T* x;
+const device T* w;
+device T* y;
+int N;
+int tx;
+\#(select)
+const int r0 = ty * (WM * 32) + (int(sg) / WN) * 32, c0 = tx * (WN * 32) + (int(sg) % WN) * 32;
+if (r0 >= M || c0 >= N) return;
+const short2 fc = dg::coord(lane);
+const device T* ap = ALIGN_M ? (x + size_t(r0 + int(fc.y)) * K + int(fc.x)) : (x + size_t(r0) * K + int(fc.x));
+const int ao0 = ALIGN_M ? 0 : (min(r0 + int(fc.y), M - 1) - r0) * K;
+const int ao1 = ALIGN_M ? 8 * K : (min(r0 + int(fc.y) + 8, M - 1) - r0) * K;
+const int ao2 = ALIGN_M ? 16 * K : (min(r0 + int(fc.y) + 16, M - 1) - r0) * K;
+const int ao3 = ALIGN_M ? 24 * K : (min(r0 + int(fc.y) + 24, M - 1) - r0) * K;
+const device T* bp = ALIGN_N ? (w + size_t(c0 + int(fc.y)) * K + int(fc.x)) : (w + size_t(c0) * K + int(fc.x));
+const int bo0 = ALIGN_N ? 0 : (min(c0 + int(fc.y), N - 1) - c0) * K;
+const int bo1 = ALIGN_N ? 8 * K : (min(c0 + int(fc.y) + 8, N - 1) - c0) * K;
+const int bo2 = ALIGN_N ? 16 * K : (min(c0 + int(fc.y) + 16, N - 1) - c0) * K;
+const int bo3 = ALIGN_N ? 24 * K : (min(c0 + int(fc.y) + 24, N - 1) - c0) * K;
+vec<float, 8> c00 = 0.0f, c01 = 0.0f, c10 = 0.0f, c11 = 0.0f;
+vec<T, 8> a0, a1, b0_0, b0_1, b1_0, b1_1;
+dg::load_pair(a0, a1, ap, ao0, ao1, ao2, ao3);
+dg::load_pair(b0_0, b0_1, bp, bo0, bo1, bo2, bo3);
+_Pragma("clang loop unroll(disable)")
+for (int k0 = 0; k0 < K - 32; k0 += 32) {
+    dg::load_pair(b1_0, b1_1, bp + 16, bo0, bo1, bo2, bo3);
+    dg::mma<T>(c00, c01, a0, b0_0, b0_1);
+    dg::load_frag(a0, ap + 16, ao0, ao1);
+    dg::mma<T>(c10, c11, a1, b0_0, b0_1);
+    dg::load_frag(a1, ap + 16, ao2, ao3);
+    ap += 32; bp += 32;
+    dg::load_pair(b0_0, b0_1, bp, bo0, bo1, bo2, bo3);
+    dg::mma<T>(c00, c01, a0, b1_0, b1_1);
+    dg::load_frag(a0, ap, ao0, ao1);
+    dg::mma<T>(c10, c11, a1, b1_0, b1_1);
+    dg::load_frag(a1, ap, ao2, ao3);
+}
+dg::load_pair(b1_0, b1_1, bp + 16, bo0, bo1, bo2, bo3);
+dg::mma<T>(c00, c01, a0, b0_0, b0_1);
+dg::load_frag(a0, ap + 16, ao0, ao1);
+dg::mma<T>(c10, c11, a1, b0_0, b0_1);
+dg::load_frag(a1, ap + 16, ao2, ao3);
+dg::mma<T>(c00, c01, a0, b1_0, b1_1);
+dg::mma<T>(c10, c11, a1, b1_0, b1_1);
+dg::store_frag16x32_dyn<T, ALIGN_M, ALIGN_N>(y, M, N, r0, c0, fc, c00, c01);
+dg::store_frag16x32_dyn<T, ALIGN_M, ALIGN_N>(y, M, N, r0 + 16, c0, fc, c10, c11);
+"""#,
+            header: header, ensureRowContiguous: true)
+    }
+
     private static let ppFastKernel = MLXFast.metalKernel(
         name: "inkling2_prefill_gemm_pp64x128",
         inputNames: ["x", "w"], outputNames: ["y"],
@@ -1044,6 +1382,45 @@ inline void mma(thread vec<float, 8>& c0, thread vec<float, 8>& c1, thread const
 template <typename T, int N, bool ALIGN_M, bool ALIGN_N>
 inline void store_frag16x32(
     device T* y, int M, int r0, int c0, short2 fc,
+    thread const vec<float, 8>& c0f, thread const vec<float, 8>& c1f) {
+    if (ALIGN_M && ALIGN_N && (N % 4 == 0)) {
+        device T* d0 = y + size_t(r0 + int(fc.y)) * N + (c0 + int(fc.x));
+        _Pragma("clang loop unroll(full)") for (int i = 0; i < 2; i++) {
+            device T* dr = d0 + size_t(i * 8) * N;
+            vec<T, 4> o0, o1;
+            _Pragma("clang loop unroll(full)") for (int j = 0; j < 4; j++) {
+                o0[j] = static_cast<T>(c0f[i * 4 + j]);
+                o1[j] = static_cast<T>(c1f[i * 4 + j]);
+            }
+            *(device vec<T, 4>*)(dr) = o0;
+            *(device vec<T, 4>*)(dr + 16) = o1;
+        }
+    } else {
+        _Pragma("clang loop unroll(full)") for (int i = 0; i < 2; i++) {
+            const int r = r0 + int(fc.y) + i * 8;
+            if (!ALIGN_M && r >= M) continue;
+            device T* dr = y + size_t(r) * N;
+            const int n0 = c0 + int(fc.x), n1 = n0 + 16;
+            if ((N % 4 == 0) && (ALIGN_N || n0 + 3 < N)) {
+                vec<T, 4> o0;
+                _Pragma("clang loop unroll(full)") for (int j = 0; j < 4; j++) o0[j] = static_cast<T>(c0f[i * 4 + j]);
+                *(device vec<T, 4>*)(dr + n0) = o0;
+            } else {
+                _Pragma("clang loop unroll(full)") for (int j = 0; j < 4; j++) if (n0 + j < N) dr[n0 + j] = static_cast<T>(c0f[i * 4 + j]);
+            }
+            if ((N % 4 == 0) && (ALIGN_N || n1 + 3 < N)) {
+                vec<T, 4> o1;
+                _Pragma("clang loop unroll(full)") for (int j = 0; j < 4; j++) o1[j] = static_cast<T>(c1f[i * 4 + j]);
+                *(device vec<T, 4>*)(dr + n1) = o1;
+            } else {
+                _Pragma("clang loop unroll(full)") for (int j = 0; j < 4; j++) if (n1 + j < N) dr[n1 + j] = static_cast<T>(c1f[i * 4 + j]);
+            }
+        }
+    }
+}
+template <typename T, bool ALIGN_M, bool ALIGN_N>
+inline void store_frag16x32_dyn(
+    device T* y, int M, int N, int r0, int c0, short2 fc,
     thread const vec<float, 8>& c0f, thread const vec<float, 8>& c1f) {
     if (ALIGN_M && ALIGN_N && (N % 4 == 0)) {
         device T* d0 = y + size_t(r0 + int(fc.y)) * N + (c0 + int(fc.x));

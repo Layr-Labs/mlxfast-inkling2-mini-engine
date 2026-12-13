@@ -3655,6 +3655,121 @@ inline void ink2e_mxp6_dot_r1(
         source: plannedGroupPreamble + downGroupBlocksBody,
         header: expertsGemvHeader)
 
+    // One lane owns the same split of two weight rows. Stream each input word
+    // once into both chains, keeping the original plane, word and FMA order.
+    private static let pairedSc5Header = """
+
+        template <int J, int NP, typename T>
+        __attribute__((always_inline))
+        inline void ink2e_sc5_pair_plane(
+            thread const ink2e_e2m1_h8* gh, thread const ink2e_e2m1_h8* uh,
+            const device uint* x, thread const uint* offsets, thread float* g, thread float* u) {
+            #pragma unroll
+            for (int q = 0; q < 4; q++) {
+                const float2 gw = ink2e_h8_pair<J>(gh[q]);
+                const float2 uw = ink2e_h8_pair<J>(uh[q]);
+                #pragma unroll
+                for (int p = 0; p < NP; p++) {
+                    const uint word = x[offsets[p] + q * 4 + J];
+                    g[p] = ink2e_fma_f2<T>(gw, word, g[p]);
+                    u[p] = ink2e_fma_f2<T>(uw, word, u[p]);
+                }
+            }
+        }
+
+        template <int NP, typename T, int K, int SK, int DIV, int MODE,
+                  bool BITREV, bool SW_SHIFT, int DELTA, typename PL>
+        __attribute__((always_inline))
+        inline void ink2e_sc5_pair_loop(
+            const device T* x, PL list, const device uint4* wg, const device uint4* wu,
+            const device uchar* sg, const device uchar* su, ink2e_sc5_regs rg, ink2e_sc5_regs ru,
+            int sub, uint rowInTile, uint4 gate, uint4 up, thread float* g, thread float* u) {
+            constexpr bool prefetch = K == 2304 || NP == 1;
+            uint offsets[NP];
+            #pragma unroll
+            for (int p = 0; p < NP; p++) {
+                offsets[p] = (uint(list[p]) / uint(DIV)) * uint(K / 2);
+                g[p] = 0.0f;
+                u[p] = 0.0f;
+            }
+            uint swg = rg.sw0, swu = ru.sw0;
+            uint it = 0u;
+            #pragma clang loop unroll(disable)
+            for (int s = sub; s < K / 32; s += SK, it++) {
+                // K=1152 ends with four vectors per row. Use each row's own compact tail.
+                uint4 nextG, nextU;
+                if constexpr (prefetch) {
+                    nextG = s + SK < K / 32
+                        ? ink2e_sc5_weight<K, true>(wg, s + SK, it + 1, rowInTile) : uint4(0);
+                    nextU = s + SK < K / 32
+                        ? ink2e_sc5_weight<K, true>(wu, s + SK, it + 1, rowInTile + DELTA) : uint4(0);
+                } else if (it != 0u) {
+                    gate = ink2e_sc5_weight<K, true>(wg, s, it, rowInTile);
+                    up = ink2e_sc5_weight<K, true>(wu, s, it, rowInTile + DELTA);
+                }
+                const half2 gs = ink2e_sc5_h2<MODE, true, SW_SHIFT>(rg, swg, sg, s, it);
+                const half2 us = ink2e_sc5_h2<MODE, true, SW_SHIFT>(ru, swu, su, s, it);
+                ink2e_e2m1_h8 gh[4], uh[4];
+                #pragma unroll
+                for (int q = 0; q < 4; q++) {
+                    gh[q] = ink2e_unpack_h8_hscale<BITREV>(gate[q], half2(q < 2 ? gs.x : gs.y));
+                    uh[q] = ink2e_unpack_h8_hscale<BITREV>(up[q], half2(q < 2 ? us.x : us.y));
+                }
+                const device uint* xp = (const device uint*)x + s * 16;
+                ink2e_sc5_pair_plane<0, NP, T>(gh, uh, xp, offsets, g, u);
+                ink2e_sc5_pair_plane<1, NP, T>(gh, uh, xp, offsets, g, u);
+                ink2e_sc5_pair_plane<2, NP, T>(gh, uh, xp, offsets, g, u);
+                ink2e_sc5_pair_plane<3, NP, T>(gh, uh, xp, offsets, g, u);
+                if constexpr (prefetch) {
+                    gate = nextG;
+                    up = nextU;
+                }
+            }
+        }
+
+        // The pair is (2i, 2i+1) for gate/up or (4i+j, 4i+j+2), j=0,1 for down.
+        // Both rows share one four-row scale tile, including the mode-3 XOR neighbors.
+        template <typename T, typename WT, int K, int SK, int MAXP, int DIV, int MODE,
+                  int PF1, int MPOPT, bool ALL_FIT, bool NP4_OPT, int DEC_UNPACK,
+                  bool DEC_BITREV, bool SW_SHIFT, int DELTA, typename PL>
+        __attribute__((always_inline))
+        inline void ink2e_group_nvfp4_sc5_r2(
+            const device T* x, PL list, int nb, const device WT* wBase, uint rowInTile,
+            const device uint* tileBase, const device uchar* sBase, int sub, uint4 first,
+            ink2e_sc5_regs sr, thread float* acc, thread float* other) {
+            constexpr int LOOP_MODE = MODE == 6 ? 1 : MODE;
+            // Both rows start in the same full tile with SK uint4 vectors per row.
+            const device uint4* wg = (const device uint4*)wBase;
+            const device uint4* wu = wg + DELTA * SK;
+            const uint4 second = wu[0];
+            const auto sOther = sBase + DELTA * ink2_scale_stride<1, K>();
+            const auto so = ink2e_sc5_preload<MODE>(tileBase, (rowInTile + DELTA) & 3u, uint(sub));
+            if constexpr (!ALL_FIT) {
+                if (__builtin_expect(sr.baseP1072 == 0u || so.baseP1072 == 0u, 0)) {
+                    // A raw scale on either side keeps both original per-row paths.
+                    ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, DIV, LOOP_MODE, PF1, MPOPT, false, true, NP4_OPT, true, DEC_UNPACK, DEC_BITREV, SW_SHIFT, true>(
+                        x, list, nb, wBase, sBase, sr, sub, acc, 1, rowInTile, first);
+                    ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, DIV, LOOP_MODE, PF1, MPOPT, false, true, NP4_OPT, true, DEC_UNPACK, DEC_BITREV, SW_SHIFT, true>(
+                        x, list, nb, (const device WT*)wu, sOther, so, sub, other, 1, rowInTile + DELTA, second);
+                    return;
+                }
+            }
+            if (nb == 1) {
+                ink2e_sc5_pair_loop<1, T, K, SK, DIV, LOOP_MODE, DEC_BITREV, SW_SHIFT, DELTA>(
+                    x, list, wg, wu, sBase, sOther, sr, so, sub, rowInTile, first, second, acc, other);
+            } else if (MAXP == 2 || nb == 2) {
+                ink2e_sc5_pair_loop<2, T, K, SK, DIV, LOOP_MODE, DEC_BITREV, SW_SHIFT, DELTA>(
+                    x, list, wg, wu, sBase, sOther, sr, so, sub, rowInTile, first, second, acc, other);
+            } else if (MAXP == 3 || nb == 3) {
+                ink2e_sc5_pair_loop<3, T, K, SK, DIV, LOOP_MODE, DEC_BITREV, SW_SHIFT, DELTA>(
+                    x, list, wg, wu, sBase, sOther, sr, so, sub, rowInTile, first, second, acc, other);
+            } else if constexpr (MAXP == 4) {
+                ink2e_sc5_pair_loop<4, T, K, SK, DIV, LOOP_MODE, DEC_BITREV, SW_SHIFT, DELTA>(
+                    x, list, wg, wu, sBase, sOther, sr, so, sub, rowInTile, first, second, acc, other);
+            }
+        }
+        """
+
     /// NVFP4 planned grouped gate/up using preloaded 5-bit warp-coalesced scales (0 K-loop scale loads).
     private static let plannedGateUpGroupBlocksSc5Kernel = makePlannedGateUpSc5Kernel(withTouch: false)
     private static let plannedGateUpGroupBlocksSc5TouchKernel = makePlannedGateUpSc5Kernel(withTouch: true)
@@ -3667,9 +3782,10 @@ inline void ink2e_mxp6_dot_r1(
 
             const int sub = int(tid) % SK;
             const int local = int(tid) / SK;
-            const int hsel = local % 2;
-            const int perTile = int(nt) / SK / 2;
-            const int i = int(threadgroup_position_in_grid.x) * perTile + local / 2;
+            constexpr int groupsPerOutput = PAIR_ACT ? 1 : 2;
+            const int hsel = local % groupsPerOutput;
+            const int perTile = int(nt) / SK / groupsPerOutput;
+            const int i = int(threadgroup_position_in_grid.x) * perTile + local / groupsPerOutput;
             const bool valid = i < N / 2;
             const uint row = uint(2 * (valid ? i : 0) + hsel);
             const size_t r0 = size_t(expert) * uint(N) + row;
@@ -3683,17 +3799,22 @@ inline void ink2e_mxp6_dot_r1(
             const ink2e_sc5_regs scRegs = ink2e_sc5_preload<MODE>(tileBase, row & 3u, uint(sub));
             for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
                 const int nb = SINGLE ? pairs : min(MAXP, pairs - first);
-                float acc[MAXP];
-                ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, TOPK, (MODE == 6 ? 1 : MODE), PF1, MPOPT, ALL_FIT, SPLIT, NP4_OPT, WTILE, DEC_UNPACK, DEC_BITREV, SW_SHIFT, NARROW_MUL, UP_PLANE3>(
-                    x, ink2_list + first, nb, wBase,
-                    sc + r0 * ink2_scale_stride<1, K>(), scRegs, sub, acc, 1, row % (K == 2304 ? 8u : 4u), firstWeight);
+                float acc[MAXP], upAcc[MAXP];
+                const auto sBase = sc + r0 * ink2_scale_stride<1, K>();
+                if constexpr (PAIR_ACT) {
+                    ink2e_group_nvfp4_sc5_r2<T, WT, K, SK, MAXP, TOPK, MODE, PF1, MPOPT, ALL_FIT, NP4_OPT, DEC_UNPACK, DEC_BITREV, SW_SHIFT, 1>(
+                        x, ink2_list, nb, wBase, row & 7u, tileBase, sBase, sub, firstWeight, scRegs, acc, upAcc);
+                } else {
+                    ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, TOPK, (MODE == 6 ? 1 : MODE), PF1, MPOPT, ALL_FIT, SPLIT, NP4_OPT, WTILE, DEC_UNPACK, DEC_BITREV, SW_SHIFT, NARROW_MUL, UP_PLANE3>(
+                        x, ink2_list + first, nb, wBase, sBase, scRegs, sub, acc, 1, row % (K == 2304 ? 8u : 4u), firstWeight);
+                }
                 #pragma unroll
                 for (int p = 0; p < MAXP; p++) {
                     if (p >= nb) {
                         break;
                     }
                     float g = ink2e_chain_total<SK>(acc[p]);
-                    float u = simd_shuffle_down(g, ushort(SK));
+                    float u = PAIR_ACT ? ink2e_chain_total<SK>(upAcc[p]) : simd_shuffle_down(g, ushort(SK));
                     if (valid && sub == 0 && hsel == 0) {
                         const T gT = static_cast<T>(g * inv), uT = static_cast<T>(u * inv);
                         if constexpr (ACT_TABLE) {
@@ -3711,7 +3832,7 @@ inline void ink2e_mxp6_dot_r1(
                 }
             }
             """,
-        header: expertsGemvHeader)
+        header: expertsGemvHeader + pairedSc5Header)
     }
 
     /// NVFP4 planned grouped down using preloaded 5-bit warp-coalesced scales (0 K-loop scale loads).
@@ -3756,9 +3877,8 @@ inline void ink2e_mxp6_dot_r1(
         skipZeroParam: true)
 
     /// NVFP4 sc5 grouped down fused with the 1D capture post-MLP (`inkling2_post_mlp_cap1d`).
-    /// One threadgroup per output tile of `PT` elements holds one `DT`-thread simdgroup per work item:
-    /// each simdgroup runs `inkling2_experts_down_group_blocks_sc5`'s body for its item unchanged
-    /// (same lanes, same chains, same `simd_shuffle` totals, same `T` rounding), writing its pair
+    /// One threadgroup per output tile of `PT` elements holds `DT` threads per work item.
+    /// Each split runs one or two down rows (same chains, shuffle totals and rounding), writing its pair
     /// outputs to threadgroup memory instead of `y`. After one barrier, `PT` threads run the capture
     /// post-MLP for their element exactly as `inkling2_post_mlp_cap1d` (same sorted combine order,
     /// same conv, residual and captures). Removes one dependent launch and the `y` round-trip per visit.
@@ -3770,7 +3890,6 @@ inline void ink2e_mxp6_dot_r1(
         source: """
             const uint gtid = thread_index_in_threadgroup;
             const uint tid = gtid % uint(DT);
-            const uint nt = uint(DT);
             const int item = int(gtid / uint(DT));
             const int live = min(ROWS, max(1, liveRows[0]));
             const bool sib = (ROWS == 3) && (sibFlag[0] != 0);
@@ -3824,7 +3943,7 @@ inline void ink2e_mxp6_dot_r1(
                 const auto ink2_list = ink2e_make_pair_list<PACK_PLAN>(order, effPw, ink2_off);
                 const int sub = int(tid) % SK;
                 const int nl = int(tid) / SK;
-                const int n = int(threadgroup_position_in_grid.x) * (int(nt) / SK) + nl;
+                const int n = int(threadgroup_position_in_grid.x) * PT + nl;
                 const bool valid = n < N;
                 const uint row = valid ? uint(n) : 0u;
                 const size_t r0 = size_t(effExpert) * uint(N) + row;
@@ -3839,18 +3958,27 @@ inline void ink2e_mxp6_dot_r1(
                 for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
                     const int nb = SINGLE ? sgPairs : min(MAXP, pairs - first);
                     const int storePairs = SINGLE ? pairs : min(MAXP, pairs - first);
-                    float acc[MAXP];
-                    ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, 1, MODE, PF1, MPOPT, ALL_FIT, SPLIT, NP4_OPT, WTILE, DEC_UNPACK, DEC_BITREV, SW_SHIFT, NARROW_MUL>(
-                        x, ink2_list + first, nb, wBase,
-                        sc + r0 * ink2_scale_stride<1, K>(), scRegs, sub, acc, 1, row % (K == 2304 ? 8u : 4u), firstWeight);
+                    float acc[MAXP], other[MAXP];
+                    const auto sBase = sc + r0 * ink2_scale_stride<1, K>();
+                    if constexpr (PAIR_ACT) {
+                        ink2e_group_nvfp4_sc5_r2<T, WT, K, SK, MAXP, 1, MODE, PF1, MPOPT, ALL_FIT, NP4_OPT, DEC_UNPACK, DEC_BITREV, SW_SHIFT, 2>(
+                            x, ink2_list, nb, wBase, row & 3u, tileBase, sBase, sub, firstWeight, scRegs, acc, other);
+                    } else {
+                        ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, 1, MODE, PF1, MPOPT, ALL_FIT, SPLIT, NP4_OPT, WTILE, DEC_UNPACK, DEC_BITREV, SW_SHIFT, NARROW_MUL>(
+                            x, ink2_list + first, nb, wBase, sBase, scRegs, sub, acc, 1, row % (K == 2304 ? 8u : 4u), firstWeight);
+                    }
                     #pragma unroll
                     for (int p = 0; p < MAXP; p++) {
                         if (p >= storePairs) {
                             break;
                         }
                         const float v = ink2e_chain_total<SK>(acc[p]);
+                        const float v2 = PAIR_ACT ? ink2e_chain_total<SK>(other[p]) : 0.0f;
                         if (valid && sub == 0) {
                             ysh[ink2_list[first + p]][nl] = static_cast<T>(v * inv);
+                            if constexpr (PAIR_ACT) {
+                                ysh[ink2_list[first + p]][nl + 2] = static_cast<T>(v2 * inv);
+                            }
                         }
                     }
                 }
@@ -4003,7 +4131,7 @@ inline void ink2e_mxp6_dot_r1(
                 if (sib && t == 0) { sh0 = h0; sh1 = h1; sh2 = h2; }
             }
             """,
-        header: expertsGemvHeader,
+        header: expertsGemvHeader + pairedSc5Header,
         ensureRowContiguous: false)
 
     /// The capture post-MLP's inputs for one verify layer visit. When bound, the NVFP4 sc5 down
@@ -4033,9 +4161,8 @@ inline void ink2e_mxp6_dot_r1(
     /// Same sums, same conv chain, same stores: same bits. 0 = the record's chain.
     static let fusedDownPostParallelRows =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FUSED_DOWN_POST_PAR_ROWS"] != "0"
-    /// `DARKBLOOM_INKLING2_FUSED_DOWN_DT16=0` disables `Halb-Kachel` (`DT=16, PT=2, TG=384, PF1=1`)
-    /// on `W=3` packed-plan `fusedDownPostSc5` (default ON; `0-ULP`, halves TG size `768 -> 384` for
-    /// `2` concurrent TGs/core and `1,152` TGs with zero-divergence `simd_max(pairs)` pairing).
+    /// `DARKBLOOM_INKLING2_FUSED_DOWN_DT16=0` disables 16-thread work items for
+    /// three-row packed plans. Paired splits cover four outputs per tile, otherwise two.
     static let fusedDownPostDT16Enabled =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FUSED_DOWN_DT16"] != "0"
     /// `DARKBLOOM_INKLING2_PARTAIL_SHUF=0` disables reusing each live row's rounded `h3` MoE combine
@@ -4864,6 +4991,14 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                 let usePlane3 = !isMx && rows == 3 && topK == 8 && hidden == 2304
                     && x.dtype == .bfloat16 && packedPlan
                     && (planeProbe?.enabled ?? (ps.plane3Enabled && ps.plane3Weight === gateUp.weight))
+                // Tiled K=2304 has nine full split-K steps. Both rows use the same
+                // narrow packed-scale path, with the original raw escape per lane.
+                let pairActivations = useWTile && useNarrow && expertSc5Split && pf == 1 && mpOpt == 2
+                    && singleBlock && (2 ... 4).contains(rows) && (rows < 4 || moeBit4)
+                    && hidden == 2304 && gateUp.outputs == 2304
+                    && topK == 8 && experts == 128 && x.dtype == .bfloat16 && planeProbe == nil && !usePlane3
+                    && Inkling2RowExact.active && !Inkling2PrefillStep.active
+                let outputsPerTile = pairActivations ? 2 * upPerTile : upPerTile
                 let upKey = LaunchKey(
                     kernel: (p6 != nil ? (hasTouch ? 588 : 88) : (isMx ? (hasTouch ? 580 : 80) : (hasTouch ? 578 : 78))) + flags, dtype: x.dtype, weightType: gateUp.weight.dtype,
                     a: ps.mode + 10 * maxPairs + (singleBlock ? 100 : 0) + 1000 * pf + 10_000 * mpOpt
@@ -4872,7 +5007,7 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                         + (useWTile ? 16_000_000_000 : 0) + (usePlane3 ? 32_000_000_000 : 0) + (packedPlan ? 1_000_000_000_000 : 0)
                         + (!isMx ? 4_000_000_000_000 * expertDecUnpack + (useBitrev ? 128_000_000_000_000 : 0)
                             + (useSwShift ? 512_000_000_000_000 : 0) + (useNarrow ? 1_024_000_000_000_000 : 0) : 0),
-                    b: gateUp.outputs, c: hidden, d: experts, e: topK, f: rows)
+                    b: gateUp.outputs, c: hidden, d: experts, e: topK, f: rows + (pairActivations ? 1024 : 0))
                 let upLaunch = launches.launch(upKey) {
                     var extra: [(String, any KernelTemplateArg)] =
                         [("MAXP", maxPairs), ("SINGLE", singleBlock), ("MODE", ps.mode), ("PF1", pf), ("ALL_FIT", ps.allFit),
@@ -4881,7 +5016,7 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                             ? [("MXOPT", mpOpt), ("MX_U4", moeBit4)]
                             : [("MPOPT", mpOpt), ("SPLIT", expertSc5Split), ("NP4_OPT", moeBit4), ("WTILE", useWTile),
                                ("DEC_UNPACK", expertDecUnpack), ("DEC_BITREV", useBitrev), ("SW_SHIFT", useSwShift),
-                               ("NARROW_MUL", useNarrow), ("UP_PLANE3", usePlane3)])
+                               ("NARROW_MUL", useNarrow), ("UP_PLANE3", usePlane3), ("PAIR_ACT", pairActivations)])
                     if p6 != nil { extra.append(("P6_MAXB", p6B)) }
                     let kern = p6 != nil
                         ? (hasTouch ? plannedGateUpGroupBlocksMxP6TouchKernel : plannedGateUpGroupBlocksMxP6Kernel)
@@ -4889,7 +5024,7 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                             ? (hasTouch ? plannedGateUpGroupBlocksMxSc3TouchKernel : plannedGateUpGroupBlocksMxSc3Kernel)
                             : (hasTouch ? plannedGateUpGroupBlocksSc5TouchKernel : plannedGateUpGroupBlocksSc5Kernel))
                     return kern.prepare(template: template(gateUp, n: gateUp.outputs, k: hidden, pf: 1, shared: true) + extra,
-                        grid: ((intermediate + upPerTile - 1) / upPerTile * upThreads, slots, 1),
+                        grid: ((intermediate + outputsPerTile - 1) / outputsPerTile * upThreads, slots, 1),
                         threadGroup: (upThreads, 1, 1), outputShapes: [[pairs, intermediate]], outputDTypes: [x.dtype])
                 }
                 let pIn = expertRoutingInputs(
@@ -4978,9 +5113,16 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                     let useDT16 = fusedDownPostDT16Enabled && rows == 3 && packedPlan && singleBlock
                         && downThreads == 32 && downPerTile == 4 && hidden % 2 == 0
                     let fusedDT = useDT16 ? 16 : downThreads
-                    let fusedPT = useDT16 ? 2 : downPerTile
                     let fPf = fusedDownSc5PFOverride ?? (useDT16 ? 1 : 0)
                     let fOpt = fusedDownSc5Opt
+                    // Keep two 16-lane work items per SIMD group. Each split now serves
+                    // two columns of the same four-row down tile.
+                    let pairDown = useDT16 && useWTile && useNarrow && expertSc5Split && ps.mode == 3
+                        && fPf == 1 && fOpt == 1 && hidden == 2304 && intermediate == 1152
+                        && topK == 8 && experts == 128 && x.dtype == .bfloat16
+                        && Inkling2RowExact.active && !Inkling2PrefillStep.active
+                    let fusedPT = useDT16 && !pairDown ? 2 : downPerTile
+                    let layout = pairDown ? 2 : (useDT16 ? 1 : 0)
                     let parTailShuf = fusedDownPostParallelRows && fusedDownPostParTailShuf
                         && fusedPT * rows <= 32
                     let fusedKey = LaunchKey(
@@ -4990,14 +5132,14 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                         f: rows + 100 * slots + 10_000 * (req.writeRT ? 1 : 0) + 20_000 * (req.referenceRounding ? 1 : 0)
                             + 40_000 * (fusedDownPostParallelRows ? 1 : 0)
                             + 80_000 * (parTailShuf ? 1 : 0)
-                            + 160_000 * (useDT16 ? 1 : 0))
+                            + 160_000 * layout)
                     let fusedLaunch = launches.launch(fusedKey) {
                         let extra: [(String, any KernelTemplateArg)] =
                             [("MAXP", maxPairs), ("SINGLE", singleBlock), ("MODE", ps.mode), ("PF1", fPf),
                              ("ALL_FIT", ps.allFit), ("MPOPT", fOpt), ("SPLIT", expertSc5Split),
                              ("NP4_OPT", moeBit4), ("WTILE", useWTile), ("PACK_PLAN", packedPlan),
                              ("DEC_UNPACK", expertDecUnpack), ("DEC_BITREV", useBitrev), ("SW_SHIFT", useSwShift),
-                             ("NARROW_MUL", useNarrow),
+                             ("NARROW_MUL", useNarrow), ("PAIR_ACT", pairDown),
                              ("DT", fusedDT), ("PT", fusedPT), ("H", hidden),
                              ("RR", req.referenceRounding), ("WRITE_RT", req.writeRT),
                              ("PARTAIL", fusedDownPostParallelRows), ("PARTAIL_SHUF", parTailShuf)]
