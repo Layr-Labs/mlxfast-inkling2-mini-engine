@@ -3687,25 +3687,47 @@ inline void ink2e_mxp6_dot_r1(
                 ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, TOPK, (MODE == 6 ? 1 : MODE), PF1, MPOPT, ALL_FIT, SPLIT, NP4_OPT, WTILE, DEC_UNPACK, DEC_BITREV, SW_SHIFT, NARROW_MUL, UP_PLANE3>(
                     x, ink2_list + first, nb, wBase,
                     sc + r0 * ink2_scale_stride<1, K>(), scRegs, sub, acc, 1, row % (K == 2304 ? 8u : 4u), firstWeight);
-                #pragma unroll
-                for (int p = 0; p < MAXP; p++) {
-                    if (p >= nb) {
-                        break;
+                if constexpr (PACK_PLAN && SINGLE && ACT_TABLE && SK == 8 && MAXP == 3) {
+                    // The p-th ordered dot lands on sublane p in both halves.
+                    float mine = ink2e_chain_total<SK>(acc[0]);
+                    #pragma unroll
+                    for (int p = 1; p < MAXP; ++p) {
+                        if (p >= nb) break;
+                        const float dot = ink2e_chain_total<SK>(acc[p]);
+                        const float placed = simd_shuffle_up(dot, ushort(p));
+                        if (sub == p) mine = placed;
                     }
-                    float g = ink2e_chain_total<SK>(acc[p]);
-                    float u = simd_shuffle_down(g, ushort(SK));
-                    if (valid && sub == 0 && hsel == 0) {
-                        const T gT = static_cast<T>(g * inv), uT = static_cast<T>(u * inv);
-                        if constexpr (ACT_TABLE) {
-                            out[size_t(ink2_list[first + p]) * (N / 2) + i] = static_cast<T>(
-                                caps[as_type<ushort>(gT)] * caps[65536u + as_type<ushort>(uT)]);
-                        } else {
-                            g = float(gT);
-                            u = float(uT);
-                            const float gated = (metal::precise::tanh(g / caps[0]) * caps[0])
-                                * (1.0f / (1.0f + metal::precise::exp(-g)));
-                            const float a = gated * (metal::precise::tanh(u / caps[1]) * caps[1]);
-                            out[size_t(ink2_list[first + p]) * (N / 2) + i] = static_cast<T>(a);
+                    const bool live = valid && sub < nb;
+                    float factor = 0.0f;
+                    if (live) {
+                        const T value = static_cast<T>(mine * inv);
+                        factor = caps[(uint(hsel) << 16u) + uint(as_type<ushort>(value))];
+                    }
+                    const float up = simd_shuffle_down(factor, ushort(SK));
+                    if (live && hsel == 0) {
+                        out[size_t(ink2_list[first + sub]) * (N / 2) + i] = static_cast<T>(factor * up);
+                    }
+                } else {
+                    #pragma unroll
+                    for (int p = 0; p < MAXP; p++) {
+                        if (p >= nb) {
+                            break;
+                        }
+                        float g = ink2e_chain_total<SK>(acc[p]);
+                        float u = simd_shuffle_down(g, ushort(SK));
+                        if (valid && sub == 0 && hsel == 0) {
+                            const T gT = static_cast<T>(g * inv), uT = static_cast<T>(u * inv);
+                            if constexpr (ACT_TABLE) {
+                                out[size_t(ink2_list[first + p]) * (N / 2) + i] = static_cast<T>(
+                                    caps[as_type<ushort>(gT)] * caps[65536u + as_type<ushort>(uT)]);
+                            } else {
+                                g = float(gT);
+                                u = float(uT);
+                                const float gated = (metal::precise::tanh(g / caps[0]) * caps[0])
+                                    * (1.0f / (1.0f + metal::precise::exp(-g)));
+                                const float a = gated * (metal::precise::tanh(u / caps[1]) * caps[1]);
+                                out[size_t(ink2_list[first + p]) * (N / 2) + i] = static_cast<T>(a);
+                            }
                         }
                     }
                 }
@@ -3780,8 +3802,10 @@ inline void ink2e_mxp6_dot_r1(
             if constexpr (PACK_PLAN) {
                 (void)idx;
                 (void)order;
-                if (int(gtid) < live * TOPK) {
-                    wl_ord[int(gtid) / TOPK][int(gtid) % TOPK] = wts[gtid];
+                if constexpr (!(PARTAIL && PARTAIL_SHUF && PT * ROWS <= 32 && sizeof(T) == 2)) {
+                    if (int(gtid) < live * TOPK) {
+                        wl_ord[int(gtid) / TOPK][int(gtid) % TOPK] = wts[gtid];
+                    }
                 }
             } else {
                 // Ranks of each row's TOPK slots (the 1D kernel's PAR_RANK form: same ranks, same order).
@@ -3811,27 +3835,22 @@ inline void ink2e_mxp6_dot_r1(
                     pairs = items[item * 3 + 2];
                 }
             }
-            const int sgPairs = (DT < 32 && PACK_PLAN && SINGLE) ? simd_max(pairs) : pairs;
-            const int effExpert = (DT < 32 && PACK_PLAN && SINGLE && expert < 0) ? simd_max(expert) : expert;
-            if (effExpert >= 0) {
-                uint effPw = ink2_pw;
-                if constexpr (DT < 32 && PACK_PLAN && SINGLE) {
-                    const uint s0 = (pairs >= 1) ? ((ink2_pw >> 9u) & 31u) : 0u;
-                    if (pairs == 0) effPw = 0u;
-                    else if (pairs == 1) effPw = (ink2_pw & 0x00003FFFu) | (s0 << 14u) | (s0 << 19u);
-                    else if (pairs == 2) effPw = (ink2_pw & 0x0007FFFFu) | (s0 << 19u);
-                }
-                const auto ink2_list = ink2e_make_pair_list<PACK_PLAN>(order, effPw, ink2_off);
+            // The producer duplicates p0 into spare slots and records the
+            // DT16 pair width in bits 24..25. Real slots are still bounded by pairs.
+            if (expert >= 0) {
+                const int sgPairs = (DT == 16 && PACK_PLAN && SINGLE && ROWS == 3 && TOPK == 8)
+                    ? int(ink2_pw >> 24u) : pairs;
+                const auto ink2_list = ink2e_make_pair_list<PACK_PLAN>(order, ink2_pw, ink2_off);
                 const int sub = int(tid) % SK;
                 const int nl = int(tid) / SK;
                 const int n = int(threadgroup_position_in_grid.x) * (int(nt) / SK) + nl;
                 const bool valid = n < N;
                 const uint row = valid ? uint(n) : 0u;
-                const size_t r0 = size_t(effExpert) * uint(N) + row;
-                const float inv = (gs[effExpert] / 2688.0f) * (NARROW_MUL ? 128.0f : 1.0f);
+                const size_t r0 = size_t(expert) * uint(N) + row;
+                const float inv = (gs[expert] / 2688.0f) * (NARROW_MUL ? 128.0f : 1.0f);
                 constexpr uint TILE_STRIDE = (MODE == 2) ? 80u : ((MODE == 1) ? 96u : 48u);
                 const device uint* tileBase = sc5
-                    + (size_t(effExpert) * uint(N / 4) + (row >> 2)) * TILE_STRIDE;
+                    + (size_t(expert) * uint(N / 4) + (row >> 2)) * TILE_STRIDE;
                 const auto wBase = ink2e_sc5_weight_base<K, WTILE>(w, r0, uint(sub));
                 const uint4 firstWeight = WTILE && sub < K / 32
                     ? *((const device uint4*)wBase) : uint4(0);
@@ -3874,7 +3893,8 @@ inline void ink2e_mxp6_dot_r1(
                         #pragma unroll
                         for (int k = 0; k < TOPK; k++) {
                             const int slot = PACK_PLAN ? (t * TOPK + k) : rk_order[t][k];
-                            sum += float(ysh[slot][j]) * wl_ord[t][k];
+                            const float wt = PACK_PLAN ? wts[slot] : wl_ord[t][k];
+                            sum += float(ysh[slot][j]) * wt;
                         }
                         h3 = static_cast<T>(sum);
                     }
