@@ -325,7 +325,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                             let ctxs = (0 ..< c.numHiddenLayers).map { _ in
                                 (keys: kDummy, values: kDummy, startSlot: 0, ctxLen: warmCtx)
                             }
-                            for dWarm in [2, 3, 4] where dWarm <= c.draftTokens {
+                            for dWarm in [1, 2, 3, 4] where dWarm <= c.draftTokens {
                                 eval(model.blockHiddenContiguous(
                                     anchor: wf, position: warmCtx, contexts: ctxs, activeDepth: dWarm))
                             }
@@ -335,7 +335,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                             let wv = (0 ..< 3).map { _ in MLXArray.zeros([1, c.numKeyValueHeads, 16, c.headDim], dtype: .bfloat16) }
                             eval(wk + wv)
                             let ep = target.dsparkEmbeddingParameters
-                            for kWarm in [2, 3, 4] where kWarm <= c.draftTokens {
+                            for kWarm in [1, 2, 3, 4] where kWarm <= c.draftTokens {
                                 let fs = model.fusedSpecPreambleAndContextKV(
                                     targets: MLXArray.zeros([1, kWarm + 1], dtype: .int32),
                                     drafts: MLXArray.zeros([1, kWarm], dtype: .int32),

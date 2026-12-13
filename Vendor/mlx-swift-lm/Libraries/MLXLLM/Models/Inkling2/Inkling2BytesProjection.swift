@@ -214,7 +214,7 @@ public final class Inkling2BytesRows: @unchecked Sendable {
                 if let sizes = preSizesList?[p.item.index],
                     Inkling2BytesProjection.segPreEnabled,
                     Inkling2BytesProjection.tileEnabled,
-                    n >= 2048, sizes.reduce(0, +) == n,
+                    n >= 16, sizes.reduce(0, +) == n,
                     sizes.allSatisfy({ $0 >= 8 && $0 % 8 == 0 }),
                     k / 32 <= sk * 32
                 {
@@ -441,7 +441,7 @@ public final class Inkling2BytesRows: @unchecked Sendable {
             }
 
             // Fast-path decode of eight pre-swizzled non-escaped BF16 weights into four packed uints.
-            inline uint4 bytes_k4_decode8_fast_u4(uint2 s, uint c, uint baseVal) {
+            __attribute__((always_inline)) inline uint4 bytes_k4_decode8_fast_u4(uint2 s, uint c, uint baseVal) {
                 const uint b2 = (baseVal * 0x10001u) << 7;
                 const uint p01 = ((s.x << 8) & 0x80008000u) | (s.x & 0x007F007Fu)
                     | (((c & 0x000F000Fu) << 7) + b2);
@@ -454,10 +454,10 @@ public final class Inkling2BytesRows: @unchecked Sendable {
                 return uint4(p01, p23, p45, p67);
             }
 
-            inline uint bytes_escape_mask(uint c) {
+            __attribute__((always_inline)) inline uint bytes_escape_mask(uint c) {
                 return (((c & 0x77777777u) + 0x11111111u) & c) & 0x88888888u;
             }
-            inline uint4 bytes_k4_decode8_u4(
+            __attribute__((always_inline)) inline uint4 bytes_k4_decode8_u4(
                 uint2 s, uint c, const device uint* esc, const device uint* offs,
                 uint row, int k0, uint baseVal) {
                 uint4 wp = bytes_k4_decode8_fast_u4(s, c, baseVal);
@@ -540,7 +540,7 @@ public final class Inkling2BytesRows: @unchecked Sendable {
                     }
                 }
             }
-            inline uint bytes_pre_q67(uint u0, uint u1, uint u2) {
+            __attribute__((always_inline)) inline uint bytes_pre_q67(uint u0, uint u1, uint u2) {
             #if INK2_QKV_Q67_ROT
                 return ((u0 & 0x78007800u) >> 4) | ((u1 & 0x78007800u) >> 8)
                     | rotate(u2 & 0x78007800u, 4u);
@@ -579,7 +579,7 @@ public final class Inkling2BytesRows: @unchecked Sendable {
                 bytes_mma_1pair(acc, p0, ub.x, vb.x); bytes_mma_1pair(acc, p1, ub.y, vb.y);
                 bytes_mma_1pair(acc, p2, ub.z, vb.z); bytes_mma_1pair(acc, p3, ub.w, vb.w);
             }
-            inline void bytes_pre_mma_2x(
+            __attribute__((always_inline)) inline void bytes_pre_mma_2x(
                 thread simdgroup_float8x8& a0, thread simdgroup_float8x8& a1,
                 uint4 wA, uint2 wB, uint tag, uint fallback, const device uint* esc, const device uint* offs,
                 uint row0, uint d1, uint k0, uint b2, bfloat4 ub, bfloat4 vb) {
@@ -1099,6 +1099,139 @@ if (bits == 1u || !anyE) {
 if (bad) atomic_fetch_add_explicit((device atomic_uint*)mismatches, 1u, memory_order_relaxed);
 """,
         header: header + preTilePackHelpers)
+
+    /// Coalesced 12.0 bpw repack for message-gate `forget`/`gain` `[2*NN*H, RANK]` -> `[NN, H/16, RANK/8, 96]`
+    /// (3 exact 128-B cache lines per simdgroup step) + `escMask[NN * (H/16) + 1]` (trailing word = `base`).
+    fileprivate static let repackGateFGKernel = MLXFast.metalKernel(
+        name: "inkling2_bytes_rows_repack_gate_fg",
+        inputNames: ["packed", "prm"],
+        outputNames: ["packedFG", "escMask"],
+        source: """
+const uint nn = prm[0], h = prm[1], rank = prm[2], baseVal = prm[3];
+const uint h16 = h >> 4, r8 = rank >> 3, nsb = rank >> 5;
+const uint totalSteps = nn * h16 * r8;
+const uint gtid = thread_position_in_grid.x;
+if (gtid == 0u) escMask[nn * h16] = baseVal;
+const uint step = gtid >> 5;
+if (step >= totalSteps) return;
+const uint lane = gtid & 31u;
+const uint c = step % r8;
+const uint tmp = step / r8;
+const uint e16 = tmp % h16;
+const uint g = tmp / h16;
+const uint e = (e16 << 4) | (lane & 15u);
+const uint isG = (lane >> 4) & 1u;
+const uint row = (g * 2u + isG) * h + e;
+const uint sb = c >> 2, sub = c & 3u;
+const device uint* src = packed + (size_t(row) * nsb + sb) * 12u;
+const uint2 s2 = *((const device uint2*)(src + sub * 2u));
+const uint cd = src[8u + sub];
+device uint* dst = packedFG + size_t(step) * 96u;
+((device uint2*)dst)[lane] = s2;
+dst[64u + lane] = cd;
+if (simd_any(bytes_escape_mask(cd) != 0u) && lane == 0u) {
+    atomic_fetch_or_explicit((device atomic_uint*)(escMask + g * h16 + e16), 1u << c, memory_order_relaxed);
+}
+""",
+        header: header)
+
+    /// GPU bit-exact self-verification of `packedFG` + `escMask` (including trailing `base`) against `packed`.
+    fileprivate static let verifyGateFGKernel = MLXFast.metalKernel(
+        name: "inkling2_bytes_rows_verify_gate_fg",
+        inputNames: ["packedFG", "escMask", "packed", "prm"],
+        outputNames: ["mismatches"],
+        source: """
+const uint nn = prm[0], h = prm[1], rank = prm[2], baseVal = prm[3];
+const uint h16 = h >> 4, r8 = rank >> 3, nsb = rank >> 5;
+const uint totalSteps = nn * h16 * r8;
+const uint gtid = thread_position_in_grid.x;
+if (gtid == 0u && escMask[nn * h16] != baseVal) {
+    atomic_fetch_add_explicit((device atomic_uint*)mismatches, 1u, memory_order_relaxed);
+}
+const uint step = gtid >> 5;
+if (step >= totalSteps) return;
+const uint lane = gtid & 31u;
+const uint c = step % r8;
+const uint tmp = step / r8;
+const uint e16 = tmp % h16;
+const uint g = tmp / h16;
+const uint e = (e16 << 4) | (lane & 15u);
+const uint isG = (lane >> 4) & 1u;
+const uint row = (g * 2u + isG) * h + e;
+const uint sb = c >> 2, sub = c & 3u;
+const device uint* src = packed + (size_t(row) * nsb + sb) * 12u;
+const uint2 rs2 = *((const device uint2*)(src + sub * 2u));
+const uint rcd = src[8u + sub];
+const device uint* tp = packedFG + size_t(step) * 96u;
+const uint2 ts2 = ((const device uint2*)tp)[lane];
+const uint tcd = tp[64u + lane];
+const bool anyE = simd_any(bytes_escape_mask(rcd) != 0u);
+const bool maskBit = ((escMask[g * h16 + e16] >> c) & 1u) != 0u;
+if (ts2.x != rs2.x || ts2.y != rs2.y || tcd != rcd || (lane == 0u && maskBit != anyE)) {
+    atomic_fetch_add_explicit((device atomic_uint*)mismatches, 1u, memory_order_relaxed);
+}
+""",
+        header: header)
+
+    /// Multi-row 12.0 bpw Pre-Tile down projection (`ROWS = 2..4`, `SK = 8`, `K = 4608`, `RANK = 64`):
+    /// reads `packedPreTile` ONCE across all `ROWS` in 12 TGs (`NN=3`) or 4 TGs (`NN=1`), strictly 0-ULP.
+    /// Runtime `baseP[0]` eliminates `BASE` template specialization (1 PSO for all 24 layers).
+    fileprivate static let downPreTileMRKernel = MLXFast.metalKernel(
+        name: "inkling2_bytes_down_pretile_mr",
+        inputNames: ["pre", "packed", "esc", "offs", "escMask", "baseP", "liveRows"],
+        outputNames: ["dn"],
+        source: """
+constexpr int NSB = K / 32;
+constexpr uint STEP_BITS = NSB <= 10 * SK ? 3u : (NSB <= 16 * SK ? 2u : 1u);
+constexpr uint SEARCH_TAG = (1u << STEP_BITS) - 1u;
+const int gtile = int(threadgroup_position_in_grid.x);
+const int nb0 = gtile * 16, gsel = nb0 / RANK;
+const int ks = int(simdgroup_index_in_threadgroup);
+const uint lane = thread_index_in_simdgroup;
+const int lr = min(ROWS, max(1, liveRows[0]));
+const uint qid = lane >> 2, fm = (qid & 4u) + ((lane >> 1) & 3u), fn = ((qid & 2u) << 1) + ((lane & 1u) << 1);
+const uint sh = (fm & 1u) ? 16u : 0u;
+const uint sub = fn >> 1, xoff = (fm >> 1) * 8u;
+const uint wrow0 = uint(nb0) + fm;
+const uint B2 = (baseP[0] * 0x10001u) << 7;
+uint em = escMask[gtile * SK + ks];
+const device uint* tp = packed + (size_t(gtile) * NSB + ks) * 192u;
+uint4 wA = ((const device uint4*)tp)[lane];
+uint2 wB = ((const device uint2*)(tp + 128u))[lane];
+const int r0 = min(int(fn), lr - 1), r1 = min(int(fn) + 1, lr - 1);
+const bool sameR = (r0 == r1);
+const device bfloat* x0 = pre + (size_t(gsel) * ROWS + r0) * K + xoff;
+const device bfloat* x1 = pre + (size_t(gsel) * ROWS + r1) * K + xoff;
+simdgroup_float8x8 a0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+simdgroup_float8x8 a1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+#pragma clang loop unroll(disable)
+for (int s = ks; s < NSB; s += SK) {
+    uint4 nA = uint4(0u); uint2 nB = uint2(0u);
+    if (s + SK < NSB) {
+        tp += SK * 192u;
+        nA = ((const device uint4*)tp)[lane];
+        nB = ((const device uint2*)(tp + 128u))[lane];
+    }
+    const bfloat4 ub = as_type<bfloat4>(ushort4((*((const device uint4*)(x0 + s * 32))) >> sh));
+    const bfloat4 vb = sameR ? ub : as_type<bfloat4>(ushort4((*((const device uint4*)(x1 + s * 32))) >> sh));
+    bytes_pre_mma_2x(a0, a1, wA, wB, em & SEARCH_TAG, SEARCH_TAG, esc, offs, wrow0, 8u, uint(s) * 32u + sub * 8u, B2, ub, vb);
+    wA = nA; wB = nB; em >>= STEP_BITS;
+}
+threadgroup float buf[SK * 128];
+simdgroup_store(a0, buf + ks * 128, 8);
+simdgroup_store(a1, buf + ks * 128 + 64, 8);
+threadgroup_barrier(mem_flags::mem_threadgroup);
+const int tid = int(uint(ks) * 32u + lane);
+if (tid < 16 * lr) {
+    const int r = tid >> 4, o = tid & 15;
+    const int hi8 = o >> 3, lo = o & 7;
+    float v = buf[hi8 * 64 + lo * 8 + r];
+    #pragma unroll
+    for (int s = 1; s < SK; s++) v += buf[s * 128 + hi8 * 64 + lo * 8 + r];
+    dn[size_t(r) * (NN * RANK) + nb0 + o] = static_cast<OT>(v);
+}
+""",
+        header: header)
 
     /// 0-ULP bit-exact 1-row lossless `k4` GEMV for prefill unembedding (`lm_head`):
     /// matches MLX `gemv_bfloat16_bm8_bn1_sm1_sn32_tm4_tn4` FP32 K-order (`BM=8, TM=2, PF=2`, 36 GPR, 0 B spill).
@@ -2402,6 +2535,18 @@ public enum Inkling2BytesProjection {
             .lowercased()
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
     }()
+    /// `DARKBLOOM_INKLING2_GATE_FG_12BPW=0` disables coalesced 12.0 bpw `gateTailFlat` forget/gain weights (0-ULP, default ON).
+    static let gateFG12BpwEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_GATE_FG_12BPW"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+    /// `DARKBLOOM_INKLING2_DOWN_12BPW_MR=0` disables 2-kernel `rowMix(SPLIT_G)` + multi-row 12.0 bpw `downPreTileMR` (0-ULP, default ON).
+    static let down12BpwMREnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DOWN_12BPW_MR"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
     @TaskLocal public static var override: Bool? = nil
     public static var active: Bool { override ?? enabled }
 
@@ -2505,6 +2650,38 @@ public enum Inkling2BytesProjection {
         return raw.flatMap(Int.init).map { max(0, min($0, 32)) } ?? (d76Enabled ? 6 : 0)
     }()
 
+    /// Coalesced 12.0 bpw message-gate `forget`/`gain` weight bank (`[NN, H/16, RANK/8, 96]` uint32
+    /// + `escMask[NN * (H/16) + 1]` where the trailing word holds `base`). Verified bit-exact on GPU.
+    final class GateFGBank: @unchecked Sendable {
+        let packedFG: MLXArray
+        let escapes: MLXArray
+        let rowOffsets: MLXArray
+        let escMask: MLXArray
+        let nn: Int
+        let hidden: Int
+        let rank: Int
+        let base: Int
+
+        init(
+            packedFG: MLXArray, escapes: MLXArray, rowOffsets: MLXArray, escMask: MLXArray,
+            nn: Int, hidden: Int, rank: Int, base: Int
+        ) {
+            self.packedFG = packedFG
+            self.escapes = escapes
+            self.rowOffsets = rowOffsets
+            self.escMask = escMask
+            self.nn = nn
+            self.hidden = hidden
+            self.rank = rank
+            self.base = base
+        }
+    }
+
+    private struct GateFGEntry {
+        let snapshots: [MLXArray]
+        let bank: GateFGBank?
+    }
+
     private struct BankEntry {
         let snapshots: [MLXArray]
         let bank: Inkling2BytesRows?
@@ -2514,6 +2691,7 @@ public enum Inkling2BytesProjection {
     // Retain descriptor snapshots because Module.update can replace a weight's context in place.
     nonisolated(unsafe) private static var codes: [UInt: (MLXArray, Inkling2BytesRows?)] = [:]
     nonisolated(unsafe) private static var banks: [[UInt]: BankEntry] = [:]
+    nonisolated(unsafe) private static var gateFGBanks: [[UInt]: GateFGEntry] = [:]
 
     private static func weightIdentity(_ weight: MLXArray) -> UInt? {
         var id: UInt = 0
@@ -2564,6 +2742,7 @@ public enum Inkling2BytesProjection {
         private let lock = NSLock()
         private var dummies: [DType: MLXArray] = [:]
         private var params: [[UInt32]: MLXArray] = [:]
+        private var bases: [Int: MLXArray] = [:]
 
         func dummy(_ dtype: DType) -> MLXArray {
             lock.withLock {
@@ -2571,6 +2750,16 @@ public enum Inkling2BytesProjection {
                 let a = MLXArray.zeros([8], dtype: dtype)
                 eval(a)
                 dummies[dtype] = a
+                return a
+            }
+        }
+
+        func baseParam(_ base: Int) -> MLXArray {
+            lock.withLock {
+                if let cached = bases[base] { return cached }
+                let a = MLXArray([UInt32(base)], [1])
+                eval(a)
+                bases[base] = a
                 return a
             }
         }
@@ -2671,6 +2860,140 @@ public enum Inkling2BytesProjection {
         return lock.withLock { banks[key]?.bank?.packedPreTile }
     }
 
+    /// Cached 12.0 bpw `packedPreTile` bank for message-gate `down` weights (already built in `warm`).
+    static func codedDownPreTile(_ weights: [MLXArray], total: Int) -> Inkling2BytesRows? {
+        guard active, down12BpwMREnabled, segPreEnabled, tileEnabled,
+            total >= 16, total % 16 == 0
+        else { return nil }
+        guard let bank = bankEntry(weights, preSizes: [total])?.bank,
+            bank.packedPreTile != nil, bank.preEscMask != nil,
+            bank.preTileSizes == [total]
+        else { return nil }
+        return bank
+    }
+
+    /// Multi-row 12.0 bpw Pre-Tile down projection (`ROWS = 2..4`, `SK = 8`), reading `packedPreTile`
+    /// ONCE across all `ROWS` with zero `BASE` template specialization.
+    static func downPreTileMR(
+        pre: MLXArray, bank: Inkling2BytesRows, nn: Int, rank: Int, rows: Int,
+        outType: DType, liveRows: MLXArray
+    ) -> MLXArray {
+        let k = bank.columns
+        let sk = bank.preTileSK
+        let total = nn * rank
+        let tiles = total / 16
+        let key = LaunchKey(
+            kind: 23, k: k, rows: rows, total: total, base: 0, sk: sk,
+            sizesHash: rank, sourcesHash: nn, flags: outType == .float32 ? 1 : 0)
+        let launch = launches.launch(key) {
+            Inkling2BytesRows.downPreTileMRKernel.prepare(
+                template: [
+                    ("ROWS", rows), ("K", k), ("SK", sk), ("NN", nn), ("RANK", rank), ("OT", outType),
+                ],
+                grid: (tiles * 32 * sk, 1, 1), threadGroup: (32 * sk, 1, 1),
+                outputShapes: [[rows, total]], outputDTypes: [outType])
+        }
+        return launch([
+            pre, bank.packedPreTile!, bank.escapes, bank.rowOffsets, bank.preEscMask!,
+            constants.baseParam(bank.base), liveRows,
+        ])[0]
+    }
+
+    /// Builds and GPU bit-verifies a batch of coalesced 12.0 bpw `GateFGBank`s (`[f0, g0, ...]`).
+    private static func buildGateFGBatch(_ entries: [(weights: [MLXArray], nn: Int)]) -> [GateFGBank?] {
+        var results = [GateFGBank?](repeating: nil, count: entries.count)
+        let chunkSize = 12
+        var start = 0
+        while start < entries.count {
+            let end = min(start + chunkSize, entries.count)
+            struct Valid {
+                let index: Int
+                let nn: Int
+                let h: Int
+                let rank: Int
+                let combined: MLXArray
+            }
+            var valid: [Valid] = []
+            valid.reserveCapacity(end - start)
+            for idx in start ..< end {
+                let e = entries[idx]
+                guard e.weights.count == 2 * e.nn, let w0 = e.weights.first,
+                    w0.ndim == 2, w0.dtype == .bfloat16
+                else { continue }
+                let (h, rank) = (w0.dim(0), w0.dim(1))
+                guard h >= 16, h % 16 == 0, rank >= 32, rank % 32 == 0, rank / 8 <= 32,
+                    e.weights.allSatisfy({ $0.dtype == .bfloat16 && $0.shape == [h, rank] })
+                else { continue }
+                valid.append(Valid(index: idx, nn: e.nn, h: h, rank: rank, combined: concatenated(e.weights, axis: 0)))
+            }
+            if !valid.isEmpty {
+                let encoded = Inkling2BytesRows.encodeBatch(
+                    valid.map(\.combined),
+                    buildTileMask: Array(repeating: false, count: valid.count))
+                struct Repacked {
+                    let v: Valid
+                    let rows: Inkling2BytesRows
+                    let packedFG: MLXArray
+                    let escMask: MLXArray
+                    let mm: MLXArray
+                }
+                var repacked: [Repacked] = []
+                repacked.reserveCapacity(valid.count)
+                var toEval: [MLXArray] = []
+                toEval.reserveCapacity(valid.count * 3)
+                for (v, enc) in zip(valid, encoded) {
+                    guard let enc else { continue }
+                    let h16 = v.h / 16, r8 = v.rank / 8
+                    let totalSteps = v.nn * h16 * r8
+                    let grid = ((totalSteps * 32 + 255) / 256) * 256
+                    let prm = MLXArray([UInt32(v.nn), UInt32(v.h), UInt32(v.rank), UInt32(enc.base), 0, 0, 0, 0], [8])
+                    let out = Inkling2BytesRows.repackGateFGKernel(
+                        [enc.packed, prm],
+                        grid: (grid, 1, 1), threadGroup: (256, 1, 1),
+                        outputShapes: [[v.nn, h16, r8, 96], [v.nn * h16 + 1]],
+                        outputDTypes: [.uint32, .uint32],
+                        initValue: 0)
+                    let mm = Inkling2BytesRows.verifyGateFGKernel(
+                        [out[0], out[1], enc.packed, prm],
+                        grid: (grid, 1, 1), threadGroup: (256, 1, 1),
+                        outputShapes: [[1]], outputDTypes: [.uint32], initValue: 0)[0]
+                    repacked.append(Repacked(v: v, rows: enc, packedFG: out[0], escMask: out[1], mm: mm))
+                    toEval.append(out[0])
+                    toEval.append(out[1])
+                    toEval.append(mm)
+                }
+                if !toEval.isEmpty {
+                    eval(toEval)
+                    for r in repacked where r.mm.item(UInt32.self) == 0 {
+                        results[r.v.index] = GateFGBank(
+                            packedFG: r.packedFG, escapes: r.rows.escapes,
+                            rowOffsets: r.rows.rowOffsets, escMask: r.escMask,
+                            nn: r.v.nn, hidden: r.v.h, rank: r.v.rank, base: r.rows.base)
+                    }
+                }
+            }
+            Memory.clearCache()
+            start = end
+        }
+        return results
+    }
+
+    /// Cached coalesced 12.0 bpw `GateFGBank` for message-gate `forget`/`gain` weights (`2 * nn` BF16 matrices).
+    static func codedGateFG(_ weights: [MLXArray], nn: Int) -> GateFGBank? {
+        guard active, gateFG12BpwEnabled, weights.count == 2 * nn,
+            let key = weightIdentities(weights)
+        else { return nil }
+        if let hit = lock.withLock({ gateFGBanks[key] }) { return hit.bank }
+        let snapshots = weights.map { $0.sharingArray() }
+        guard let snapKey = weightIdentities(snapshots) else { return nil }
+        let built = buildGateFGBatch([(snapshots, nn)])[0]
+        return lock.withLock {
+            if let hit = gateFGBanks[snapKey] { return hit.bank }
+            gateFGBanks[snapKey] = GateFGEntry(snapshots: snapshots, bank: built)
+            return built
+        }
+    }
+
     private static func dtypeCode(_ dtype: DType) -> Int {
         switch dtype {
         case .bfloat16: return 1
@@ -2758,9 +3081,14 @@ public enum Inkling2BytesProjection {
     /// Pre-encodes all BF16 attention input/output projections (and router/gate banks) of `model`
     /// on the GPU during `LanguageModel.prepare()` with batched bit-exact verification.
     static func warm(_ model: Inkling2Model) {
-        guard active, Inkling2Kernels.narrowOperands else { return }
+        guard active, Inkling2Kernels.narrowOperands else {
+            Inkling2Kernels.warmShot3LayerKernels(model)
+            return
+        }
         var candidates: [(weights: [MLXArray], preSizes: [Int]?)] = []
+        var fgCandidates: [(weights: [MLXArray], nn: Int)] = []
         candidates.reserveCapacity(model.model.layers.count * 4)
+        fgCandidates.reserveCapacity(model.model.layers.count * 2)
         for layer in model.model.layers {
             let attn = layer.attention
             let q = attn.queryProjection.weight
@@ -2807,14 +3135,36 @@ public enum Inkling2BytesProjection {
                 {
                     let total = downs.reduce(0) { $0 + $1.dim(0) }
                     if total * downs[0].dim(1) >= minimumSegmentedElements {
-                        candidates.append((downs, nil))
+                        let downPre = (down12BpwMREnabled && segPreEnabled && tileEnabled && total >= 16 && total % 16 == 0) ? [total] : nil
+                        candidates.append((downs, downPre))
                     }
                 }
                 let md = controllers.mlp.down
                 if md.dtype == .bfloat16 && md.ndim == 2 && md.dim(1) % 32 == 0
                     && md.dim(0) * md.dim(1) >= minimumSegmentedElements
                 {
-                    candidates.append(([md], nil))
+                    let mdPre = (down12BpwMREnabled && segPreEnabled && tileEnabled && md.dim(0) >= 16 && md.dim(0) % 16 == 0) ? [md.dim(0)] : nil
+                    candidates.append(([md], mdPre))
+                }
+                if gateFG12BpwEnabled {
+                    let afg = [
+                        Inkling2Kernels.halfCopiesForRouter(controllers.query.forget),
+                        Inkling2Kernels.halfCopiesForRouter(controllers.query.gain),
+                        Inkling2Kernels.halfCopiesForRouter(controllers.key.forget),
+                        Inkling2Kernels.halfCopiesForRouter(controllers.key.gain),
+                        Inkling2Kernels.halfCopiesForRouter(controllers.value.forget),
+                        Inkling2Kernels.halfCopiesForRouter(controllers.value.gain),
+                    ]
+                    if afg.allSatisfy({ $0.dtype == .bfloat16 && $0.ndim == 2 && $0.dim(0) % 16 == 0 && $0.dim(1) % 32 == 0 }) {
+                        fgCandidates.append((afg, 3))
+                    }
+                    let mfg = [
+                        Inkling2Kernels.halfCopiesForRouter(controllers.mlp.forget),
+                        Inkling2Kernels.halfCopiesForRouter(controllers.mlp.gain),
+                    ]
+                    if mfg.allSatisfy({ $0.dtype == .bfloat16 && $0.ndim == 2 && $0.dim(0) % 16 == 0 && $0.dim(1) % 32 == 0 }) {
+                        fgCandidates.append((mfg, 1))
+                    }
                 }
             }
         }
@@ -2848,12 +3198,32 @@ public enum Inkling2BytesProjection {
             Memory.clearCache()
             idx = end
         }
+        if !fgCandidates.isEmpty {
+            var pendingFG: [(key: [UInt], snapshots: [MLXArray], nn: Int)] = []
+            pendingFG.reserveCapacity(fgCandidates.count)
+            for cand in fgCandidates {
+                let snapshots = cand.weights.map { $0.sharingArray() }
+                guard let key = weightIdentities(snapshots),
+                    lock.withLock({ gateFGBanks[key] == nil })
+                else { continue }
+                pendingFG.append((key, snapshots, cand.nn))
+            }
+            if !pendingFG.isEmpty {
+                let built = buildGateFGBatch(pendingFG.map { ($0.snapshots, $0.nn) })
+                lock.withLock {
+                    for (entry, bank) in zip(pendingFG, built) where gateFGBanks[entry.key] == nil {
+                        gateFGBanks[entry.key] = GateFGEntry(snapshots: entry.snapshots, bank: bank)
+                    }
+                }
+            }
+        }
         if prefillUnembedEnabled {
             let lmW = model.lmHead.weight
             if lmW.dtype == .bfloat16, lmW.ndim == 2, lmW.dim(0) >= 32768, lmW.dim(1) % 128 == 0 {
                 _ = coded(lmW, buildTile: false)
             }
         }
+        Inkling2Kernels.warmShot3LayerKernels(model)
         Memory.clearCache()
     }
 
