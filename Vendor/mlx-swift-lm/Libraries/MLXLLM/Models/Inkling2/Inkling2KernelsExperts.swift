@@ -3655,6 +3655,187 @@ inline void ink2e_mxp6_dot_r1(
         source: plannedGroupPreamble + downGroupBlocksBody,
         header: expertsGemvHeader)
 
+    // Four physical lanes still own eight independent, ordered K chains. The two
+    // components of an accumulator belong to the same output and the same pick.
+    private static let interleavedKUpEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_KPAIR_UP"] != "0"
+    private static let interleavedKDownEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_KPAIR_DOWN"] != "0"
+
+    private static let interleavedKHeader = expertsGemvHeader + """
+
+        // Only the first lane of each quad consumes the result. Insert c4
+        // directly after c3, before adding the other three high components.
+        inline float ink2e_kpair_total(float2 v) {
+            float sum = ink2e_chain_total<4>(v.x);
+            sum += v.y;
+            #pragma unroll
+            for (int i = 1; i < 4; ++i) sum += simd_shuffle_down(v.y, ushort(i));
+            return sum;
+        }
+
+        // One row can contain both pooled and raw lanes. Preserve the split
+        // escape route's FP32 scale multiply only on the affected logical lane.
+        template <typename T, int K, int MODE>
+        inline float ink2e_kpair_exception(
+            const device uint4* xp, const device uint4* wq, const device uchar* sr,
+            ink2e_sc5_regs reg, uint sub, uint rowInTile) {
+            float a = 0.0f;
+            uint sw = reg.sw0;
+            #pragma clang loop unroll(disable)
+            for (uint s = sub, it = 0; s < K / 32; s += 8, ++it) {
+                const uint4 wv = ink2e_sc5_weight<K, true>(wq, s, it, rowInTile);
+                if (reg.baseP1072 == 0u) {
+                    const uint raw = uint(((const device ushort*)sr)[s]);
+                    const float2 scale = float2(ink2_e4m3_shifted(raw & 255u) * 32768.0f,
+                                                 ink2_e4m3_shifted(raw >> 8) * 32768.0f);
+                    a = ink2e_dot_nvfp4_u4_f2<T, 1, true>(wv, scale, xp + 4 * s, a);
+                } else {
+                    const half2 scale = ink2e_sc5_h2<MODE, true, true>(reg, sw, sr, s, it);
+                    a = ink2e_dot_nvfp4_plane_h2<T, true>(wv, scale, xp + 4 * s, a);
+                }
+            }
+            return a;
+        }
+
+        // The plane order is j, word, low nibble, high nibble for BOTH chains.
+        // Stream one pair of input words per pick. The second block starts 64
+        // uints after the first (four 32-element blocks of BF16).
+        template <int J, typename T, int P>
+        __attribute__((always_inline))
+        inline void ink2e_kpair_plane(
+            uint4 wa, uint4 wb, half2 sa, half2 sb, const device uint* xw,
+            uint3 starts, thread float2* acc) {
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const float2 a = ink2e_h8_pair<J>(ink2e_unpack_h8_hscale<true>(wa[q], half2(sa[q >> 1])));
+                const float2 b = ink2e_h8_pair<J>(ink2e_unpack_h8_hscale<true>(wb[q], half2(sb[q >> 1])));
+                #pragma unroll
+                for (int p = 0; p < P; ++p) {
+                    const uint at = starts[p] + 4 * q + J;
+                    const float2 xa = ink2e_pair<T>(xw[at]);
+                    const float2 xb = ink2e_pair<T>(xw[at + 64u]);
+                    acc[p] = fma(float2(a.x, b.x), float2(xa.x, xb.x), acc[p]);
+                    acc[p] = fma(float2(a.y, b.y), float2(xa.y, xb.y), acc[p]);
+                }
+            }
+        }
+
+        template <typename T, int K, int MODE, int P>
+        __attribute__((always_inline))
+        inline void ink2e_kpair_run(
+            const device T* x, uint3 starts, const device uint4* wq, const device uchar* sr,
+            ink2e_sc5_regs lo, ink2e_sc5_regs hi, uint u, uint rowInTile, thread float2* acc) {
+            uint sw0 = lo.sw0, sw1 = hi.sw0;
+            #pragma unroll
+            for (int p = 0; p < P; ++p) acc[p] = float2(0.0f);
+            #pragma clang loop unroll(disable)
+            for (uint it = 0; it < K / 256; ++it) {
+                const uint s = u + 8u * it;
+                const uint4 wa = ink2e_sc5_weight<K, true>(wq, s, it, rowInTile);
+                const uint4 wb = ink2e_sc5_weight<K, true>(wq + 4, s + 4, it, rowInTile);
+                const half2 sa = ink2e_sc5_h2<MODE, true, true>(lo, sw0, sr, s, it);
+                const half2 sb = ink2e_sc5_h2<MODE, true, true>(hi, sw1, sr, s + 4, it);
+                const device uint* xw = (const device uint*)x + 16u * s;
+                ink2e_kpair_plane<0, T, P>(wa, wb, sa, sb, xw, starts, acc);
+                ink2e_kpair_plane<1, T, P>(wa, wb, sa, sb, xw, starts, acc);
+                ink2e_kpair_plane<2, T, P>(wa, wb, sa, sb, xw, starts, acc);
+                ink2e_kpair_plane<3, T, P>(wa, wb, sa, sb, xw, starts, acc);
+            }
+            if constexpr (K == 1152) {
+                // Only chains 0..3 have a fifth block. The stored tail has
+                // four vectors per row, so never form a second tail load.
+                const uint s = u + 32u;
+                const uint4 wa = ink2e_sc5_weight<K, true>(wq, s, 4, rowInTile);
+                const half2 sa = ink2e_sc5_h2<MODE, true, true>(lo, sw0, sr, s, 4);
+                #pragma unroll
+                for (int p = 0; p < P; ++p) {
+                    const device uint4* xp = (const device uint4*)x + (starts[p] >> 2) + 4u * s;
+                    acc[p].x = ink2e_dot_nvfp4_plane_h2<T, true>(wa, sa, xp, acc[p].x);
+                }
+            }
+        }
+
+        template <typename T, typename WT, int K, int MODE, bool ALL_FIT, typename PL>
+        __attribute__((always_inline))
+        inline void ink2e_kpair_product(
+            const device T* x, PL list, int np, const device WT* w, const device uint* sc5,
+            const device uchar* sc, uint row, uint u, thread float2* acc) {
+            constexpr uint STRIDE = MODE == 3 ? 48u : (MODE == 1 ? 96u : 80u);
+            constexpr int LOOP_MODE = MODE == 6 ? 1 : MODE;
+            const device uint* tile = sc5 + (row >> 2) * STRIDE;
+            const uint r = row & 3u, rowInTile = row & (K == 2304 ? 7u : 3u);
+            const device uint4* wq = (const device uint4*)ink2e_sc5_weight_base<K, true>(w, row, u);
+            const device uchar* sr = sc + size_t(row) * (K / 16);
+            ink2e_sc5_regs lo, hi;
+            if constexpr (MODE == 3) {
+                const uint a = tile[8u * r + u], b = tile[8u * r + u + 4u];
+                const uint last = tile[32u + 4u * r + u];
+                const uint part = (u & 1u) ? ((a >> 30) << 4) : ((a >> 30) | ((last >> 28) & 12u));
+                const uint code = part | simd_shuffle_xor(part, 1u);
+                const uint base = code == 63u ? 0u : code + 64u + 1072u;
+                lo = ink2e_sc5_regs{a, last & 0xfffffu, 0u, base};
+                hi = ink2e_sc5_regs{b, (last >> 20) & 1023u, 0u, base};
+            } else {
+                lo = ink2e_sc5_preload<MODE>(tile, r, u);
+                hi = ink2e_sc5_preload<MODE>(tile, r, u + 4u);
+            }
+            constexpr uint DIV = K == 2304 ? 8u : 1u;
+            const uint3 starts = (uint3(list[0], list[1], list[2]) / DIV) * uint(K / 2);
+            if constexpr (!ALL_FIT) {
+                if (__builtin_expect(lo.baseP1072 == 0u || hi.baseP1072 == 0u, 0)) {
+                    #pragma unroll
+                    for (int p = 0; p < 3; ++p) {
+                        if (p >= np) break;
+                        const device uint4* xp = (const device uint4*)x + (starts[p] >> 2);
+                        acc[p].x = ink2e_kpair_exception<T, K, LOOP_MODE>(xp, wq, sr, lo, u, rowInTile);
+                        acc[p].y = ink2e_kpair_exception<T, K, LOOP_MODE>(xp, wq + 4, sr, hi, u + 4, rowInTile);
+                    }
+                    return;
+                }
+            }
+            if (np == 1) ink2e_kpair_run<T, K, LOOP_MODE, 1>(x, starts, wq, sr, lo, hi, u, rowInTile, acc);
+            else if (np == 2) ink2e_kpair_run<T, K, LOOP_MODE, 2>(x, starts, wq, sr, lo, hi, u, rowInTile, acc);
+            else ink2e_kpair_run<T, K, LOOP_MODE, 3>(x, starts, wq, sr, lo, hi, u, rowInTile, acc);
+        }
+        """
+
+    private static let interleavedGateUpKernel = makeInterleavedGateUp(withTouch: false)
+    private static let interleavedGateUpTouchKernel = makeInterleavedGateUp(withTouch: true)
+
+    private static func makeInterleavedGateUp(withTouch: Bool) -> MLXFast.MLXFastKernel {
+        rowLimitedKernel(
+            name: withTouch ? "inkling2_gate_up_kpair_touch" : "inkling2_gate_up_kpair",
+            inputNames: (withTouch ? ["slcDep"] : []) + ["x", "items", "order", "w", "sc5", "sc", "gs", "caps"],
+            outputNames: ["out"],
+            source: (withTouch ? "(void)slcDep;\n" : "") + plannedGroupPreamble + """
+
+                const uint u = tid & 3u, hsel = (tid >> 2u) & 1u;
+                const uint i = threadgroup_position_in_grid.x * (nt / 8u) + (tid >> 3u);
+                const uint row = uint(expert) * N + 2u * i + hsel;
+                const float inv = (gs[expert] / 2688.0f) * 128.0f;
+                float2 acc[3];
+                ink2e_kpair_product<T, WT, K, MODE, ALL_FIT>(x, ink2_list, pairs, w, sc5, sc, row, u, acc);
+                float mine = ink2e_kpair_total(acc[0]);
+                #pragma unroll
+                for (int p = 1; p < 3; ++p) {
+                    if (p >= pairs) break;
+                    const float placed = simd_shuffle_up(ink2e_kpair_total(acc[p]), ushort(p));
+                    if (u == uint(p)) mine = placed;
+                }
+                const bool activePick = u < uint(pairs);
+                float factor = 0.0f;
+                if (activePick) {
+                    const T value = static_cast<T>(mine * inv);
+                    factor = caps[(hsel << 16u) + uint(as_type<ushort>(value))];
+                }
+                const float up = simd_shuffle_down(factor, ushort(4));
+                if (activePick && hsel == 0u)
+                    out[size_t(ink2_list[u]) * (N / 2) + i] = static_cast<T>(factor * up);
+                """,
+            header: interleavedKHeader)
+    }
+
     /// NVFP4 planned grouped gate/up using preloaded 5-bit warp-coalesced scales (0 K-loop scale loads).
     private static let plannedGateUpGroupBlocksSc5Kernel = makePlannedGateUpSc5Kernel(withTouch: false)
     private static let plannedGateUpGroupBlocksSc5TouchKernel = makePlannedGateUpSc5Kernel(withTouch: true)
@@ -3784,7 +3965,7 @@ inline void ink2e_mxp6_dot_r1(
     /// outputs to threadgroup memory instead of `y`. After one barrier, `PT` threads run the capture
     /// post-MLP for their element exactly as `inkling2_post_mlp_cap1d` (same sorted combine order,
     /// same conv, residual and captures). Removes one dependent launch and the `y` round-trip per visit.
-    private static let fusedDownPostSc5Source = """
+    private static let fusedDownPostSc5Start = """
             const uint gtid = thread_index_in_threadgroup;
             const uint tid = gtid % uint(DT);
             const uint nt = uint(DT);
@@ -3836,6 +4017,9 @@ inline void ink2e_mxp6_dot_r1(
                 const int sgPairs = (DT == 16 && PACK_PLAN && SINGLE && ROWS == 3 && TOPK == 8)
                     ? int(ink2_pw >> 24u) : pairs;
                 const auto ink2_list = ink2e_make_pair_list<PACK_PLAN>(order, ink2_pw, ink2_off);
+            """
+
+    private static let fusedDownPostSc5Source = fusedDownPostSc5Start + "\n" + """
                 const int sub = int(tid) % SK;
                 const int nl = int(tid) / SK;
                 const int n = int(threadgroup_position_in_grid.x) * (int(nt) / SK) + nl;
@@ -3868,6 +4052,11 @@ inline void ink2e_mxp6_dot_r1(
                         }
                     }
                 }
+            """ + "\n" + fusedDownPostSc5Tail
+
+    // Both shapes write ysh[pick][channel] before the same barrier. Empty
+    // expert halves must still reach it and participate in the capture pass.
+    private static let fusedDownPostSc5Tail = """
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if constexpr (PARTAIL) {
@@ -4018,6 +4207,26 @@ inline void ink2e_mxp6_dot_r1(
                 if (sib && t == 0) { sh0 = h0; sh1 = h1; sh2 = h2; }
             }
             """
+
+    private static let interleavedDownPostKernel = MLXFast.metalKernel(
+        name: "inkling2_experts_down_post_kpair",
+        inputNames: ["x", "items", "order", "w", "sc5", "sc", "gs", "liveRows",
+                     "idx", "wts", "mp", "cw", "res", "an", "sibFlag"],
+        outputNames: ["out", "rt", "sn"],
+        source: fusedDownPostSc5Start + "\n" + """
+                const uint u = tid & 3u, nl = tid >> 2u;
+                const uint row = uint(expert) * N + threadgroup_position_in_grid.x * PT + nl;
+                const float inv = (gs[expert] / 2688.0f) * 128.0f;
+                float2 acc[3];
+                ink2e_kpair_product<T, WT, K, MODE, ALL_FIT>(x, ink2_list, sgPairs, w, sc5, sc, row, u, acc);
+                #pragma unroll
+                for (int p = 0; p < 3; ++p) {
+                    if (p >= pairs) break;
+                    const float v = ink2e_kpair_total(acc[p]);
+                    if (u == 0u) ysh[ink2_list[p]][nl] = static_cast<T>(v * inv);
+                }
+            """ + "\n" + fusedDownPostSc5Tail,
+        header: interleavedKHeader, ensureRowContiguous: false)
 
     private static let directDownEnabled =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SC5_DIRECT_DOWN"] != "0"
@@ -4909,6 +5118,11 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                 }
             }
             let singleBlock = block > 0 && tileAt == 0 && rows <= maxPairs
+            let kPairShape = rows == 3 && packedPlan && singleBlock && slots == 24
+                && experts == 128 && topK == 8 && hidden == 2304 && intermediate == 1152
+                && x.dtype == .bfloat16 && gateUp.format == .nvfp4 && down.format == .nvfp4
+                && Inkling2RowSkip.enabled && Inkling2Diagnostics.section == nil && planeProbe == nil
+                && expertSc5Split && expertPlaneStream && expertDecUnpack == 1
             func packedScaleBank(_ bank: Inkling2ExpertWeights, n: Int, k: Int, needGru1: Bool)
                 -> Inkling2NVFP4Scales5Bank?
             {
@@ -4939,8 +5153,13 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                 let usePlane3 = !isMx && rows == 3 && topK == 8 && hidden == 2304
                     && x.dtype == .bfloat16 && packedPlan
                     && (planeProbe?.enabled ?? (ps.plane3Enabled && ps.plane3Weight === gateUp.weight))
+                let kPairUp = kPairShape && interleavedKUpEnabled && upThreads == 64
+                    && useWTile && useBitrev && useNarrow && useSwShift && actTable
+                    && (ps.mode == 1 || ps.mode == 2 || ps.mode == 6)
+                let upKernelID = kPairUp ? (hasTouch ? 2_000_578 : 2_000_078)
+                    : (p6 != nil ? (hasTouch ? 588 : 88) : (isMx ? (hasTouch ? 580 : 80) : (hasTouch ? 578 : 78)))
                 let upKey = LaunchKey(
-                    kernel: (p6 != nil ? (hasTouch ? 588 : 88) : (isMx ? (hasTouch ? 580 : 80) : (hasTouch ? 578 : 78))) + flags, dtype: x.dtype, weightType: gateUp.weight.dtype,
+                    kernel: upKernelID + flags, dtype: x.dtype, weightType: gateUp.weight.dtype,
                     a: ps.mode + 10 * maxPairs + (singleBlock ? 100 : 0) + 1000 * pf + 10_000 * mpOpt
                         + (ps.allFit ? 100_000 : 0) + (!isMx && expertSc5Split ? 200_000 : 0)
                         + (actTable ? 400_000 : 0) + 1_000_000 * upThreads + 1_000_000_000 * p6B + (moeBit4 ? 4_000_000_000 : 0)
@@ -4958,6 +5177,13 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                                ("DEC_UNPACK", expertDecUnpack), ("DEC_BITREV", useBitrev), ("SW_SHIFT", useSwShift),
                                ("NARROW_MUL", useNarrow), ("UP_PLANE3", usePlane3)])
                     if p6 != nil { extra.append(("P6_MAXB", p6B)) }
+                    if kPairUp {
+                        let kernel = hasTouch ? interleavedGateUpTouchKernel : interleavedGateUpKernel
+                        let perTile = upThreads / 8
+                        return kernel.prepare(template: template(gateUp, n: gateUp.outputs, k: hidden, pf: 1, shared: true) + extra,
+                            grid: (intermediate / perTile * upThreads, slots, 1),
+                            threadGroup: (upThreads, 1, 1), outputShapes: [[pairs, intermediate]], outputDTypes: [x.dtype])
+                    }
                     let kern = p6 != nil
                         ? (hasTouch ? plannedGateUpGroupBlocksMxP6TouchKernel : plannedGateUpGroupBlocksMxP6Kernel)
                         : (isMx
@@ -5052,14 +5278,16 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                 {
                     let useDT16 = fusedDownPostDT16Enabled && rows == 3 && packedPlan && singleBlock
                         && downThreads == 32 && downPerTile == 4 && hidden % 2 == 0
+                    let kPairDown = kPairShape && interleavedKDownEnabled && useDT16 && directDownEnabled
+                        && useWTile && useBitrev && useNarrow && useSwShift && ps.mode == 3
                     let fusedDT = useDT16 ? 16 : downThreads
-                    let fusedPT = useDT16 ? 2 : downPerTile
+                    let fusedPT = useDT16 ? (kPairDown ? 4 : 2) : downPerTile
                     let fPf = fusedDownSc5PFOverride ?? (useDT16 ? 1 : 0)
                     let fOpt = fusedDownSc5Opt
                     let parTailShuf = fusedDownPostParallelRows && fusedDownPostParTailShuf
                         && fusedPT * rows <= 32
                     let fusedKey = LaunchKey(
-                        kernel: 179 + flags, dtype: x.dtype, weightType: down.weight.dtype,
+                        kernel: (kPairDown ? 2_000_179 : 179) + flags, dtype: x.dtype, weightType: down.weight.dtype,
                         a: downKey.a + 16_000_000_000 * fPf + 64_000_000_000 * fOpt,
                         b: hidden, c: intermediate, d: experts, e: topK,
                         f: rows + 100 * slots + 10_000 * (req.writeRT ? 1 : 0) + 20_000 * (req.referenceRounding ? 1 : 0)
@@ -5078,7 +5306,8 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                              ("PARTAIL", fusedDownPostParallelRows), ("PARTAIL_SHUF", parTailShuf)]
                         let direct = directDownEnabled && useDT16 && useWTile && ps.mode == 3
                             && hidden == 2304 && intermediate == 1152 && experts == 128 && topK == 8
-                        let kernel = direct ? directDownPostSc5Kernel : fusedDownPostSc5Kernel
+                        let kernel = kPairDown ? interleavedDownPostKernel
+                            : (direct ? directDownPostSc5Kernel : fusedDownPostSc5Kernel)
                         return kernel.prepare(
                             template: template(down, n: hidden, k: intermediate, pf: 1, shared: true) + extra,
                             grid: (hidden / fusedPT * slots * fusedDT, 1, 1),
