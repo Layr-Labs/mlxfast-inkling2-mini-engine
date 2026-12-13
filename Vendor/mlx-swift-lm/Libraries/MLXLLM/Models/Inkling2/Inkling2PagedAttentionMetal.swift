@@ -2848,9 +2848,8 @@ enum Inkling2PagedAttentionMetal {
         """#
 
     /// Fused `attentionPrep` + `fused8Body` (`PSUB == 8`, `KS == 4`, `L <= 4`, `D % 32 == 0`, `DREL <= 16`).
-    /// Eliminates `attentionPrepKernel` dispatch and all intermediate Q/K/V/rel/sink DRAM round-trips;
-    /// stages prepared Q/rel/sinks/new-KV in TG SRAM (`< 15 KB`, `63-68 GPRs`, `0 B` spill on `g17s`),
-    /// writes new K/V directly to pages and updated conv states to `cn` on `z == 0`. 0-ULP exact.
+    /// Stages prepared Q, relative states, sinks and new K/V in threadgroup memory.
+    /// Each live token's partition writes its K/V and updated conv state directly.
     static let fused8PrepBody = #"""
             constexpr int NF = D / 8;
             constexpr int C_PER_SG = NF / 4;
@@ -2944,20 +2943,26 @@ enum Inkling2PagedAttentionMetal {
             alignas(16) threadgroup T tg_kn[4 * D];
             threadgroup T tg_vn[4 * D];
 
+            const int pfirst = ink2::lowest_key(qstart, base, window) / PTOK;
+            const int p = pfirst + z;
+
             // Fused attentionPrep preamble (lexically scoped so all prep GPRs die before Phase 1).
             {
-                const int p_est = ink2::lowest_key(qstart, base, window) / PTOK + z;
-                const bool need_kv = (z == 0) || ((p_est + 1) * PTOK > qstart && p_est * PTOK <= qstart + i1);
-                if (need_kv) {
+                // Every new K/V read by this group is in one of its eight pages.
+                // Let that partition also publish the token, avoiding a second
+                // convolution and normalization on partition zero. Later query
+                // groups still stage earlier tokens locally, without publishing.
+                // Siblings have distinct physical slots even at equal logical positions.
+                {
                     const bool isKey = sg < 4u;
                     const int t = (int)(sg & 3u);
-                    if (t <= i1) {
+                    if (t <= i1 && (qstart + t) / PTOK == p) {
                         const int r = b * L + t;
                         const bool r_live = r < live_cap;
                         const int c0 = kvh * D;
                         threadgroup T* kv_tg = (isKey ? tg_kn : tg_vn) + t * D;
                         device T* pg_dst = nullptr;
-                        if (HAS_WRITE && z == 0 && t >= i0) {
+                        if (HAS_WRITE && t >= i0) {
                             const int pos = qstart + t;
                             const int page = table[(pos / S) % tlen];
                             pg_dst = const_cast<device T*>(isKey ? pages.key_page(page) : pages.value_page(page))
@@ -2975,11 +2980,11 @@ enum Inkling2PagedAttentionMetal {
                             const int doff = isKey ? KDO : VDO;
                             const device float* cw = isKey ? kw : vw;
                             const float denom = metal::precise::sqrt(float(FULL ? 9 : 5));
-                            const bool doCap = (z == 0 && t >= i0) && (CAP || t == L - 1);
+                            const bool doCap = t >= i0 && (CAP || t == L - 1);
                             const size_t cnOff = size_t(CAP ? r : b) * 3 * (2 * C) + (isKey ? 0 : C) + c0;
                             const device T* pr = prod + size_t(r) * NTOT;
                             const device T* pNow = pr + off + c0;
-                            const size_t pb0 = (size_t)b * 3 * (2 * C) + (isKey ? 0 : C) + c0;
+                            const size_t pb0 = size_t(b + stateOffsets[0]) * 3 * (2 * C) + (isKey ? 0 : C) + c0;
                             const int t_eff = (sib && t == 2) ? 1 : t;
                             const device T* s1 = (t_eff >= 1) ? (prod + size_t(b * L + t_eff - 1) * NTOT + off + c0) : (convPrev + pb0 + (size_t)(t_eff + 2) * (2 * C));
                             const device T* s2 = (t_eff >= 2) ? (prod + size_t(b * L + t_eff - 2) * NTOT + off + c0) : (convPrev + pb0 + (size_t)(t_eff + 1) * (2 * C));
@@ -3107,8 +3112,6 @@ enum Inkling2PagedAttentionMetal {
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            const int pfirst = ink2::lowest_key(qstart, base, window) / PTOK;
-            const int p = pfirst + z;
             const int q0 = qstart + ((sib && i0 == 2) ? 1 : i0), q_max = qstart + i1;
             const int lo_min = ink2::lowest_key(q0, base, window);
             const int klo = max(p * PTOK, lo_min), khi = min((p + 1) * PTOK - 1, q_max);

@@ -298,7 +298,7 @@ extension Inkling2Kernels {
         if constexpr (PACK_PLAN) {
             (void)order;
             ink2_pw = uint(items[ink2_iy]);
-            pairs = int((ink2_pw >> 7u) & 3u);
+            pairs = int((ink2_pw >> 7u) & 7u);
             if (pairs == 0) {
                 return;
             }
@@ -1770,8 +1770,8 @@ extension Inkling2Kernels {
                 }
             }
 
-            // Compact pair list: when PACK_PLAN is true, unpacks 3 x 5-bit pairs directly
-            // from one 32-bit expert descriptor word (bits 9..23) with zero `order` loads;
+            // Compact pair list: when PACK_PLAN is true, unpacks up to four 5-bit pairs directly
+            // from one 32-bit expert descriptor word (bits 10..29) with zero `order` loads;
             // otherwise indexes `order[off + i]` identically to the baseline plan.
             template <bool PACK_PLAN, typename OrdT>
             struct ink2e_pair_list {
@@ -1780,7 +1780,7 @@ extension Inkling2Kernels {
                 int off;
                 __attribute__((always_inline)) inline int operator[](int i) const {
                     if constexpr (PACK_PLAN) {
-                        return int((word >> uint(9 + (off + i) * 5)) & 31u);
+                        return int((word >> uint(10 + (off + i) * 5)) & 31u);
                     } else {
                         return int(ord[off + i]);
                     }
@@ -1796,7 +1796,7 @@ extension Inkling2Kernels {
                 int off;
                 __attribute__((always_inline)) inline int operator[](int i) const {
                     if constexpr (PACK_PLAN) {
-                        return int((word >> uint(9 + (off + i) * 5)) & 31u);
+                        return int((word >> uint(10 + (off + i) * 5)) & 31u);
                     } else {
                         return int(ord[off + i]);
                     }
@@ -3765,7 +3765,7 @@ inline void ink2e_mxp6_dot_r1(
     private static let fusedDownPostSc5Kernel = MLXFast.metalKernel(
         name: "inkling2_experts_down_post_sc5",
         inputNames: ["x", "items", "order", "w", "sc5", "sc", "gs", "liveRows",
-                     "idx", "wts", "mp", "cw", "res", "an", "sibFlag"],
+                     "idx", "wts", "mp", "cw", "res", "an", "sibFlag", "stateOffsets"],
         outputNames: ["out", "rt", "sn"],
         source: """
             const uint gtid = thread_index_in_threadgroup;
@@ -3802,7 +3802,7 @@ inline void ink2e_mxp6_dot_r1(
             int expert = -1, pairs = 0, ink2_off = 0;
             if constexpr (PACK_PLAN) {
                 ink2_pw = uint(items[item]);
-                pairs = int((ink2_pw >> 7u) & 3u);
+                pairs = int((ink2_pw >> 7u) & 7u);
                 expert = (pairs > 0) ? int(ink2_pw & 127u) : -1;
             } else {
                 expert = items[item * 3];
@@ -3816,10 +3816,10 @@ inline void ink2e_mxp6_dot_r1(
             if (effExpert >= 0) {
                 uint effPw = ink2_pw;
                 if constexpr (DT < 32 && PACK_PLAN && SINGLE) {
-                    const uint s0 = (pairs >= 1) ? ((ink2_pw >> 9u) & 31u) : 0u;
+                    const uint s0 = (pairs >= 1) ? ((ink2_pw >> 10u) & 31u) : 0u;
                     if (pairs == 0) effPw = 0u;
-                    else if (pairs == 1) effPw = (ink2_pw & 0x00003FFFu) | (s0 << 14u) | (s0 << 19u);
-                    else if (pairs == 2) effPw = (ink2_pw & 0x0007FFFFu) | (s0 << 19u);
+                    else if (pairs == 1) effPw = (ink2_pw & 0x00007FFFu) | (s0 << 15u) | (s0 << 20u);
+                    else if (pairs == 2) effPw = (ink2_pw & 0x000FFFFFu) | (s0 << 20u);
                 }
                 const auto ink2_list = ink2e_make_pair_list<PACK_PLAN>(order, effPw, ink2_off);
                 const int sub = int(tid) % SK;
@@ -3885,7 +3885,8 @@ inline void ink2e_mxp6_dot_r1(
                         const T h3_r0 = as_type<T>(simd_shuffle(h3_bits, ushort(j)));
                         const T h3_r1 = as_type<T>(simd_shuffle(h3_bits, ushort(PT + j)));
                         if (!valid_lane) return;
-                        const int mps1 = int(mp_strides[1]), mpe = e * int(mp_strides[2]);
+                        const int mps1 = int(mp_strides[1]);
+                        const int64_t mpe = stateOffsets[0] * mp_strides[0] + (stateOffsets[1] + e) * mp_strides[2];
                         hh[0] = mp[q0 * mps1 + mpe];
                         hh[1] = (q0 + 1 < 3) ? mp[(q0 + 1) * mps1 + mpe] : h3_r0;
                         hh[2] = (q0 + 2 < 3) ? mp[(q0 + 2) * mps1 + mpe] : ((q0 + 2 == 3) ? h3_r0 : h3_r1);
@@ -3897,7 +3898,8 @@ inline void ink2e_mxp6_dot_r1(
                             shuf[u] = simd_shuffle(h3_bits, ushort((q >= 3 ? (q - 3) : 0) * PT + j));
                         }
                         if (!valid_lane) return;
-                        const int mps1 = int(mp_strides[1]), mpe = e * int(mp_strides[2]);
+                        const int mps1 = int(mp_strides[1]);
+                        const int64_t mpe = stateOffsets[0] * mp_strides[0] + (stateOffsets[1] + e) * mp_strides[2];
                         #pragma unroll
                         for (int u = 0; u < 3; u++) {
                             const int q = q0 + u;
@@ -3925,7 +3927,8 @@ inline void ink2e_mxp6_dot_r1(
                 const int t = int(gtid) / PT, j = int(gtid) - t * PT;
                 const int e = int(threadgroup_position_in_grid.x) * PT + j;
                 if (e >= H) return;
-                const int mps1 = int(mp_strides[1]), mpe = e * int(mp_strides[2]);
+                const int mps1 = int(mp_strides[1]);
+                const int64_t mpe = stateOffsets[0] * mp_strides[0] + (stateOffsets[1] + e) * mp_strides[2];
                 const float4 c4 = ((const device float4*)cw)[e];
                 const float norm = 1.0f / metal::precise::sqrt(float(5));
                 const int q0 = (sib && t == 2) ? 1 : t;
@@ -3972,7 +3975,8 @@ inline void ink2e_mxp6_dot_r1(
             if (int(gtid) >= PT) return;
             const int e = int(threadgroup_position_in_grid.x) * PT + int(gtid);
             if (e >= H) return;
-            const int mps1 = int(mp_strides[1]), mpe = e * int(mp_strides[2]);
+            const int mps1 = int(mp_strides[1]);
+            const int64_t mpe = stateOffsets[0] * mp_strides[0] + (stateOffsets[1] + e) * mp_strides[2];
             const float4 c4 = ((const device float4*)cw)[e];
             const float norm = 1.0f / metal::precise::sqrt(float(5));
             T h0 = mp[mpe], h1 = mp[mps1 + mpe], h2 = mp[2 * mps1 + mpe];
@@ -4013,17 +4017,18 @@ inline void ink2e_mxp6_dot_r1(
         let indices: MLXArray, routeWeights: MLXArray, postMLPPrev: MLXArray, convFlat: MLXArray
         let residual: MLXArray, postAttnState: MLXArray, liveRows: MLXArray, sibling: MLXArray
         let rows: Int, writeRT: Bool, referenceRounding: Bool
+        let stateOffsets: MLXArray
         var result: [MLXArray]? = nil
         init(indices: MLXArray, routeWeights: MLXArray, postMLPPrev: MLXArray, convFlat: MLXArray,
              residual: MLXArray, postAttnState: MLXArray, liveRows: MLXArray, sibling: MLXArray,
-             rows: Int, writeRT: Bool, referenceRounding: Bool) {
+             rows: Int, writeRT: Bool, referenceRounding: Bool, stateOffsets: MLXArray) {
+            self.stateOffsets = stateOffsets
             self.indices = indices; self.routeWeights = routeWeights; self.postMLPPrev = postMLPPrev
             self.convFlat = convFlat; self.residual = residual; self.postAttnState = postAttnState
             self.liveRows = liveRows; self.sibling = sibling; self.rows = rows; self.writeRT = writeRT
             self.referenceRounding = referenceRounding
         }
     }
-    @TaskLocal static var fusedPostRequest: FusedPostRequest? = nil
     /// `DARKBLOOM_INKLING2_FUSED_DOWN_POST=0` keeps the separate down and capture post-MLP launches.
     static let fusedDownPostEnabled =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FUSED_DOWN_POST"] != "0"
@@ -4042,8 +4047,8 @@ inline void ink2e_mxp6_dot_r1(
     /// across SIMD group 0 via `simd_shuffle` inside `PARTAIL` when `PT * ROWS <= 32` (default ON; 0-ULP).
     static let fusedDownPostParTailShuf =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PARTAIL_SHUF"] != "0"
-    /// `DARKBLOOM_INKLING2_PACK_PLAN`: packs each `W<=3` expert plan item into one 32-bit word
-    /// (`7-bit expert | 2-bit count | 3 x 5-bit pair`, with `pair = 8*row + ascendingExpertRank`),
+    /// `DARKBLOOM_INKLING2_PACK_PLAN`: packs each `W<=4` expert plan item into one 32-bit word
+    /// (`7-bit expert | 3-bit count | 4 x 5-bit pair`, with `pair = 8*row + ascendingExpertRank`),
     /// scatters exact score-normalized FP32 weights into `pair` order, and removes `order` loads
     /// and rank reconstruction across all 576 `fusedDownPostSc5` / `postMLP*` threadgroups
     /// (default ON when `D7_6` ON, else OFF; `0-ULP`).
@@ -4057,7 +4062,7 @@ inline void ink2e_mxp6_dot_r1(
         gateUp: Inkling2ExpertWeights, down: Inkling2ExpertWeights
     ) -> Bool {
         guard packPlanEnabled, Inkling2Diagnostics.section == nil,
-            (2 ... 3).contains(rows), experts == 128, topK == 8,
+            (2 ... 4).contains(rows), experts == 128, topK == 8,
             expertGroupGemv, expertGroupPlanned, narrowOperands,
             gemvSite("up"), gemvSite("down")
         else { return false }
@@ -4591,7 +4596,9 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
     static func expertsUpDown(
         _ x: MLXArray, indices: MLXArray, gateUp: Inkling2ExpertWeights,
         down: Inkling2ExpertWeights, gateCap: Float, upCap: Float,
-        skipDeadZero: Bool = false, slcDep: MLXArray? = nil, planeProbe: GateUpPlaneProbe? = nil
+        skipDeadZero: Bool = false, slcDep: MLXArray? = nil, planeProbe: GateUpPlaneProbe? = nil,
+        route: ExpertRoute? = nil, fusedPostRequest: FusedPostRequest? = nil,
+        launchCache: LocalLaunchCache? = nil
     ) -> MLXArray? {
         guard active, x.ndim == 2, indices.ndim == 2, indices.dim(0) == x.dim(0),
             covers(
@@ -4810,12 +4817,17 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
             let downPerTile = downThreads / expertSK(intermediate)
             let maxPairs =
                 block > 0 ? min(block, rows, tileAt > 0 ? tileAt - 1 : rows) : rows
-            var groupRouting: [MLXArray] = [idx]
+            let local = launchCache ?? LocalLaunchCache.current
+            let groupRouting: [MLXArray]
             var packedPlan = false
             if groupPlanned {
                 if let planeProbe {
                     groupRouting = [planeProbe.items, planeProbe.order]
                     packedPlan = true
+                } else if let route {
+                    guard route.indices === idx, route.experts == experts else { return nil }
+                    groupRouting = [route.items, route.order]
+                    packedPlan = route.packed
                 } else if let cached = fusedPlans.lookup(
                     indices: idx, experts: experts, topK: topK, rows: rows, slots: slots)
                 {
@@ -4824,7 +4836,7 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                 } else {
                     let planThreads = min(1024, (experts * max(1, 1024 / experts) + 31) / 32 * 32)
                     let planKey = LaunchKey(kernel: 3, dtype: .uint32, a: experts, b: topK, c: rows)
-                    let planLaunch = launches.launch(planKey) {
+                    let planLaunch = local.launch(planKey) {
                         planKernel.prepare(
                             template: [("E", experts), ("TOPK", topK), ("ITEMS", slots)],
                             grid: (planThreads, 1, 1), threadGroup: (planThreads, 1, 1),
@@ -4832,6 +4844,8 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                     }
                     groupRouting = planLaunch(expertRoutingInputs([idx]))
                 }
+            } else {
+                groupRouting = [idx]
             }
             let singleBlock = block > 0 && tileAt == 0 && rows <= maxPairs
             func packedScaleBank(_ bank: Inkling2ExpertWeights, n: Int, k: Int, needGru1: Bool)
@@ -4873,7 +4887,7 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                         + (!isMx ? 4_000_000_000_000 * expertDecUnpack + (useBitrev ? 128_000_000_000_000 : 0)
                             + (useSwShift ? 512_000_000_000_000 : 0) + (useNarrow ? 1_024_000_000_000_000 : 0) : 0),
                     b: gateUp.outputs, c: hidden, d: experts, e: topK, f: rows)
-                let upLaunch = launches.launch(upKey) {
+                let upLaunch = local.launch(upKey) {
                     var extra: [(String, any KernelTemplateArg)] =
                         [("MAXP", maxPairs), ("SINGLE", singleBlock), ("MODE", ps.mode), ("PF1", pf), ("ALL_FIT", ps.allFit),
                          ("ACT_TABLE", actTable), ("PACK_PLAN", packedPlan)]
@@ -4909,7 +4923,7 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                         + 10_000 * tileAt + (block > 0 ? 1_000_000 * upForm : 0)
                         + 10_000_000 * upThreads + (packedPlan ? 10_000_000_000 : 0),
                     b: gateUp.outputs, c: hidden, d: experts, e: topK, f: rows)
-                let upLaunch = launches.launch(upKey) {
+                let upLaunch = local.launch(upKey) {
                     (tileAt > 0
                         ? plannedGateUpGroupMixedKernel
                         : block > 0
@@ -4952,22 +4966,6 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                         + (!isMx ? 4_000_000_000_000 * expertDecUnpack + (useBitrev ? 128_000_000_000_000 : 0)
                             + (useSwShift ? 512_000_000_000_000 : 0) + (useNarrow ? 1_024_000_000_000_000 : 0) : 0),
                     b: hidden, c: intermediate, d: experts, e: topK, f: rows)
-                let downLaunch = launches.launch(downKey) {
-                    var extra: [(String, any KernelTemplateArg)] =
-                        [("MAXP", maxPairs), ("SINGLE", singleBlock), ("MODE", ps.mode), ("PF1", pf), ("ALL_FIT", ps.allFit),
-                         ("PACK_PLAN", packedPlan)]
-                        + (isMx
-                            ? [("MXOPT", mpOpt), ("MX_U4", moeBit4)]
-                            : [("MPOPT", mpOpt), ("SPLIT", expertSc5Split), ("NP4_OPT", moeBit4), ("WTILE", useWTile),
-                               ("DEC_UNPACK", expertDecUnpack), ("DEC_BITREV", useBitrev), ("SW_SHIFT", useSwShift),
-                               ("NARROW_MUL", useNarrow)])
-                    if p6 != nil { extra.append(("P6_MAXB", p6B)) }
-                    else if Inkling2RowSkip.enabled { extra.append(("SKIP_ZERO", skipZ)) }
-                    let kern = p6 != nil ? plannedDownGroupBlocksMxP6Kernel : (isMx ? plannedDownGroupBlocksMxSc3Kernel : plannedDownGroupBlocksSc5Kernel)
-                    return kern.prepare(template: template(down, n: hidden, k: intermediate, pf: 1, shared: true) + extra,
-                        grid: ((hidden + downPerTile - 1) / downPerTile * downThreads, slots, 1),
-                        threadGroup: (downThreads, 1, 1), outputShapes: [[pairs, hidden]], outputDTypes: [x.dtype])
-                }
                 let pIn = expertRoutingInputs(
                     p6.map { [weight, ps.packed, down.scales!, $0.packed, $0.warpOff, $0.escapes, $0.lut32] }
                         ?? (isMx ? [weight, ps.packed, down.scales!] : [weight, ps.packed, down.scales!, down.globalScale ?? constants.one]))
@@ -4991,7 +4989,7 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                             + 40_000 * (fusedDownPostParallelRows ? 1 : 0)
                             + 80_000 * (parTailShuf ? 1 : 0)
                             + 160_000 * (useDT16 ? 1 : 0))
-                    let fusedLaunch = launches.launch(fusedKey) {
+                    let fusedLaunch = local.launch(fusedKey) {
                         let extra: [(String, any KernelTemplateArg)] =
                             [("MAXP", maxPairs), ("SINGLE", singleBlock), ("MODE", ps.mode), ("PF1", fPf),
                              ("ALL_FIT", ps.allFit), ("MPOPT", fOpt), ("SPLIT", expertSc5Split),
@@ -5005,15 +5003,31 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                             template: template(down, n: hidden, k: intermediate, pf: 1, shared: true) + extra,
                             grid: (hidden / fusedPT * slots * fusedDT, 1, 1),
                             threadGroup: (slots * fusedDT, 1, 1),
-                            outputShapes: [[rows, hidden], req.writeRT ? [rows, hidden] : [1], [rows, 3, 2 * hidden]],
+                            outputShapes: [[1, rows, hidden], req.writeRT ? [rows, hidden] : [1], [rows, 3, 2 * hidden]],
                             outputDTypes: [x.dtype, x.dtype, x.dtype])
                     }
                     let outs = fusedLaunch(
                         [activated] + groupRouting + pIn
                             + [req.indices, req.routeWeights, req.postMLPPrev, req.convFlat, req.residual,
-                               req.postAttnState, req.sibling])
+                               req.postAttnState, req.sibling, req.stateOffsets])
                     req.result = outs
                     return outs[0]
+                }
+                let downLaunch = local.launch(downKey) {
+                    var extra: [(String, any KernelTemplateArg)] =
+                        [("MAXP", maxPairs), ("SINGLE", singleBlock), ("MODE", ps.mode), ("PF1", pf), ("ALL_FIT", ps.allFit),
+                         ("PACK_PLAN", packedPlan)]
+                        + (isMx
+                            ? [("MXOPT", mpOpt), ("MX_U4", moeBit4)]
+                            : [("MPOPT", mpOpt), ("SPLIT", expertSc5Split), ("NP4_OPT", moeBit4), ("WTILE", useWTile),
+                               ("DEC_UNPACK", expertDecUnpack), ("DEC_BITREV", useBitrev), ("SW_SHIFT", useSwShift),
+                               ("NARROW_MUL", useNarrow)])
+                    if p6 != nil { extra.append(("P6_MAXB", p6B)) }
+                    else if Inkling2RowSkip.enabled { extra.append(("SKIP_ZERO", skipZ)) }
+                    let kern = p6 != nil ? plannedDownGroupBlocksMxP6Kernel : (isMx ? plannedDownGroupBlocksMxSc3Kernel : plannedDownGroupBlocksSc5Kernel)
+                    return kern.prepare(template: template(down, n: hidden, k: intermediate, pf: 1, shared: true) + extra,
+                        grid: ((hidden + downPerTile - 1) / downPerTile * downThreads, slots, 1),
+                        threadGroup: (downThreads, 1, 1), outputShapes: [[pairs, hidden]], outputDTypes: [x.dtype])
                 }
                 return downLaunch([activated] + groupRouting + pIn)[0]
             }
@@ -5024,7 +5038,7 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                     + (block > 0 ? 1_000_000 * downForm : 0) + 10_000_000 * downThreads
                     + (packedPlan ? 10_000_000_000 : 0),
                 b: hidden, c: intermediate, d: experts, e: topK, f: rows)
-            let downLaunch = launches.launch(downKey) {
+            let downLaunch = local.launch(downKey) {
                 (tileAt > 0
                     ? plannedDownGroupMixedKernel
                     : block > 0
@@ -6049,13 +6063,23 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
         routerWorkspaces.next(router, stream: MLX.Stream.defaultStream)
     }
 
-    static func storeFusedPlan(
-        indices: MLXArray, items: MLXArray, order: MLXArray,
-        experts: Int, topK: Int, rows: Int, slots: Int, packed: Bool = false
-    ) {
-        fusedPlans.store(
-            indices: indices, items: items, order: order,
-            experts: experts, topK: topK, rows: rows, slots: slots, packed: packed)
+    /// Fused layer routers immediately feed this visit's expert launches.
+    /// Keep the plan attached to its indices and weights for the whole visit.
+    struct ExpertRoute {
+        let indices, weights, selection, items, order: MLXArray
+        let experts: Int
+        let packed: Bool
+
+        init(_ outputs: [MLXArray], start: Int, experts: Int, packed: Bool) {
+            indices = outputs[start]
+            weights = outputs[start + 1]
+            selection = outputs[start + 2]
+            // The intermediate logits at start + 3 are private to the router.
+            items = outputs[start + 4]
+            order = outputs[start + 5]
+            self.experts = experts
+            self.packed = packed
+        }
     }
 
     static func routerParamsArray(_ scale: Float) -> MLXArray {
@@ -6375,7 +6399,7 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                 }
                 for e in active {
                     var word = e | (pairs[e].count << 7)
-                    for (i, pair) in pairs[e].enumerated() { word |= pair << (9 + 5 * i) }
+                    for (i, pair) in pairs[e].enumerated() { word |= pair << (10 + 5 * i) }
                     words.append(Int32(word))
                 }
                 words += [Int32](repeating: 0, count: slots - words.count)

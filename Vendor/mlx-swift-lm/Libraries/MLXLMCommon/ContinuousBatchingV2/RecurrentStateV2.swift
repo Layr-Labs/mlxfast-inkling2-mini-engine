@@ -723,6 +723,18 @@ public final class CBv2RecurrentStateEvaluation {
         if !evaluated { owner.abandonBinding() }
     }
 
+    /// Read-only backing for kernels that can index the selected position themselves.
+    /// Only that row is committed. Plain generations and replay use inputState as usual.
+    package func capturedInputStorage(modelLayerIndex: Int)
+        -> (conv: MLXArray, ssm: MLXArray, position: Int)?
+    {
+        guard let range = inputSliceRange, range.count == 1, !input.isEmpty,
+            let slot = layout.slot(for: modelLayerIndex),
+            let conv = input[slot].conv, let ssm = input[slot].ssm
+        else { return nil }
+        return (conv, ssm, range.lowerBound)
+    }
+
     public func inputState(modelLayerIndex: Int) -> CBv2RecurrentLayerState? {
         guard !input.isEmpty, let slot = layout.slot(for: modelLayerIndex) else { return nil }
         let raw = input[slot]

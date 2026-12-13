@@ -143,6 +143,7 @@ final class Inkling2EngineStepState: Inkling2StepState {
     private var gatheredCaches: [(any CBv2Qwen4GatheredCache)?]?
     private var gatheredSlots: [PackedConvSlot?]
     private var zeroSingleRowSlot: PackedConvSlot?
+    private var selectedOffsets: MLXArray?
     private var outputs: [Int: [Inkling2ConvKind: (state: MLXArray, input: MLXArray)]] = [:]
     // The current prefill visit stages this together with its two post-convolution states.
     private var packedPrefillKV: (slot: Int, conv: MLXArray)?
@@ -198,6 +199,31 @@ final class Inkling2EngineStepState: Inkling2StepState {
             hasCustomPositionIds = false
             positions = MLXArray(rowOffsets.flatMap { o in (0 ..< length).map { Int32(o + $0) } }, [rowOffsets.count, length])
         }
+    }
+
+    /// One binding for the whole step. The captured position is common to all slots.
+    /// K/V and post-attention start at channel zero. Post-MLP occupies the second half.
+    struct CapturedConvSlot {
+        let conv, ssm: MLXArray
+        let position: Int
+        let offsets: MLXArray
+    }
+
+    func capturedConvSlot(slot: Int) -> CapturedConvSlot? {
+        guard capturesPositions, recurrentState.count == 1,
+            let raw = recurrentState[0].capturedInputStorage(modelLayerIndex: slot),
+            raw.conv.ndim == 3, raw.ssm.ndim == 3, raw.conv.dtype == dtype, raw.ssm.dtype == dtype,
+            raw.position >= 0, raw.position < raw.conv.dim(0), raw.position < raw.ssm.dim(0),
+            raw.ssm.dim(1) == 3, raw.ssm.dim(2) == 2 * configuration.hiddenSize
+        else { return nil }
+        let offsets: MLXArray
+        if let selectedOffsets {
+            offsets = selectedOffsets
+        } else {
+            offsets = MLXArray([Int32(raw.position), Int32(configuration.hiddenSize)])
+            selectedOffsets = offsets
+        }
+        return CapturedConvSlot(conv: raw.conv, ssm: raw.ssm, position: raw.position, offsets: offsets)
     }
 
     func packedConvStates(slot: Int) -> PackedConvSlot {

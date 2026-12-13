@@ -97,6 +97,7 @@ public enum Inkling2PagedAttention {
         public let keyStatic: MLXArray
         public let valueStatic: MLXArray
         public let convPrev: MLXArray
+        var captured: Inkling2EngineStepState.CapturedConvSlot?
         public let params: MLXArray
         public let ntot: Int
         public let ro: Int
@@ -925,7 +926,7 @@ public enum Inkling2PagedAttention {
     }
 
     /// Fused `attentionPrep` + `fused8Body`: computes Q/K/V/rel/sinks in TG SRAM, writes new K/V
-    /// directly to KV pages and updated conv state `cn` on `z == 0`, and executes 0-ULP `fused8Body`.
+    /// directly to KV pages and updated conv state `cn` from each token's own partition.
     /// Returns `nil` when any fused8 constraint is unmet so the caller falls back cleanly.
     public static func attendFusedPrep(
         prep: FusedPrepInputs,
@@ -950,7 +951,8 @@ public enum Inkling2PagedAttention {
             prep.products.dtype == dtype, prep.products.ndim == 2,
             prep.products.dim(0) == b * l, prep.products.dim(1) == prep.ntot,
             prep.convPrev.dtype == dtype, prep.convPrev.ndim == 3,
-            prep.convPrev.dim(0) == b, prep.convPrev.dim(1) == 3,
+            (prep.captured.map { b == 1 && $0.conv === prep.convPrev && $0.position < prep.convPrev.dim(0) }
+                ?? (prep.convPrev.dim(0) == b)), prep.convPrev.dim(1) == 3,
             prep.convPrev.dim(2) == 2 * kvHeads * headDim
         else { return nil }
         let gqa = queryHeads / kvHeads
@@ -1007,10 +1009,11 @@ public enum Inkling2PagedAttention {
                 outputDTypes: [dtype, .int32, dtype])
         }
         var args = [MLXArray]()
-        args.reserveCapacity(14 + storageInputs.count)
+        args.reserveCapacity(15 + storageInputs.count)
         args.append(proj); args.append(prep.products); args.append(prep.queryScale)
         args.append(prep.relativeScale); args.append(prep.keyStatic); args.append(prep.valueStatic)
         args.append(prep.convPrev); args.append(prep.params)
+        args.append(prep.captured?.offsets ?? Inkling2Kernels.zeroStateOffsets)
         args.append(contentsOf: storageInputs)
         args.append(cache.tables); args.append(plan.rowInfo); args.append(cache.writeFence)
         args.append(counters); args.append(states)
@@ -1380,7 +1383,7 @@ public enum Inkling2PagedAttention {
                     let extra = ["counters", "work"] + (variant.rowLimited ? ["liveRows"] : [])
                     made = MLXFast.metalKernel(
                         name: name,
-                        inputNames: ["proj", "prod", "qs", "rsc", "kw", "vw", "convPrev", "prm"]
+                        inputNames: ["proj", "prod", "qs", "rsc", "kw", "vw", "convPrev", "prm", "stateOffsets"]
                             + binding.names + ["tables", "rowinfo", "wfence"] + extra,
                         outputNames: ["out", "fence", "cn"],
                         source: Inkling2PagedAttentionMetal.fusedPrepBodyCS(bits: variant.u4Opt >> 8)
