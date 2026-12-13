@@ -4706,11 +4706,15 @@ public final class Inkling2DSparkModel: Module {
         shortlistTouchWeights = (approx, weights)
     }
 
+    private static let dsparkTouchR3Enabled: Bool = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_TOUCH_R3")
+
     private func finalNorm(_ down: MLXArray, residual: MLXArray) -> MLXArray {
         let hidden = addNorm(down, residual, norm.weight, writeSum: false).0
-        guard canTouch(down, rows: 2), let prepared = shortlistTouchWeights else { return hidden }
+        guard (canTouch(down, rows: 2) || (Self.dsparkTouchR3Enabled && canTouch(down, rows: 3))),
+            let prepared = shortlistTouchWeights
+        else { return hidden }
         let touch = Inkling2CertifiedHead.touchDSparkShortlist(prepared.weights, after: down)
-        // The hidden input carries the touch into Q3 without a dispatch. The normal
+        // The hidden input carries the touch into shortlist logits without a dispatch. The normal
         // norm-to-consumer buffer barrier covers both producers on the concurrent encoder.
         return depends(input: hidden, dependencies: [touch])
     }

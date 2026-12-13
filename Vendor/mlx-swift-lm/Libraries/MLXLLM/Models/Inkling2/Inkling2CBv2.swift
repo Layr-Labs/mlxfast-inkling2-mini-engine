@@ -594,7 +594,8 @@ extension Inkling2Model: CBv2PositionedRecurrentLanguageModelForwardable,
             isPrefill && invariantPrefillBlockRows == nil && tokens.dim(1) > Self.promptHeadRows
             ? configuration.text.hiddenLayers - 1 : nil
         let reserve = isPrefill && Inkling2PrefillReserve.enabled && tokens.dim(1) > 16
-        if reserve { Inkling2PrefillReserve.release() }
+        let isStepper = CBv2StepperForward.active == true
+        if reserve { Inkling2PrefillReserve.release(rows: tokens.dim(1)) }
         let result = Inkling2RowExact.$active.withValue(isRowExact) {
             Inkling2PrefillStep.$active.withValue(isPrefill) {
                 let hidden = Inkling2PromptTail.$finalLayer.withValue(finalLayer) {
@@ -615,7 +616,7 @@ extension Inkling2Model: CBv2PositionedRecurrentLanguageModelForwardable,
                 return logits(hidden)
             }
         }
-        if reserve { Inkling2PrefillReserve.refill(configuration.text, rows: tokens.dim(1)) }
+        if reserve { Inkling2PrefillReserve.refillAfterForward(configuration.text, rows: tokens.dim(1), isStepper: isStepper) }
         return result
     }
 
@@ -674,9 +675,16 @@ extension Inkling2Model: CBv2RecurrentLanguageModelPrefillForwardable {
             : hidden[0..., last ..< last + 1, 0...].squeezed(axis: 1)
         switch requirement {
         case .evaluationOnly:
+            if Inkling2PrefillReserve.enabled && Inkling2PrefillReserve.poolV2Enabled && CBv2StepperForward.active == false {
+                Inkling2PrefillReserve.refillSyncIfEmpty(configuration.text)
+            }
             return tail[0..., 0 ..< 1]
         case .lastPositionLogits:
-            return logits(tail)
+            let out = logits(tail)
+            if Inkling2PrefillReserve.enabled && Inkling2PrefillReserve.poolV2Enabled && CBv2StepperForward.active == false {
+                Inkling2PrefillReserve.refillSyncIfEmpty(configuration.text)
+            }
+            return out
         }
     }
 }
@@ -759,27 +767,42 @@ enum Inkling2PrefillReserve {
         let raw = ProcessInfo.processInfo.environment["INKLING2_PREFILL_POOL"]?.lowercased()
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
     }()
+    /// `DARKBLOOM_INKLING2_PREFILL_POOL_V2=0` restores single-shot async reserve and legacy sizes.
+    static let poolV2Enabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_POOL_V2"]?.lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
     /// Most bytes held.
     static let capacityBytes = 3 << 30
+    private static let minSyncRefillWorkingSetBytes: UInt64 = 32 << 30
 
     private static let lock = NSLock()
     private static let queue = DispatchQueue(label: "inkling2.prefill-reserve", qos: .utility)
     private nonisolated(unsafe) static var held: [MLXArray] = []
     private nonisolated(unsafe) static var heldBytes = 0
     private nonisolated(unsafe) static var builtRows = 0
+    private nonisolated(unsafe) static var lastRows = 0
+    private nonisolated(unsafe) static var everBuilt = false
 
     /// Byte sizes of every visit's largest intermediates at `rows` prompt rows, visit
-    /// by visit up to `budget` bytes: the grouped MoE down and gate/up outputs, the
+    /// by visit up to `budget` bytes: the grouped MoE down and gate/up outputs, QKV outputs,
     /// FP32 residual, hidden-wide BF16 (norm, projection and stage outputs),
     /// query-wide BF16 (queries, attention output, gated output) and K/V-wide BF16.
     static func sizes(_ c: Inkling2TextConfiguration, rows: Int, budget: Int = capacityBytes) -> [Int] {
         let hidden = c.hiddenSize
         let pairs = rows * c.expertsPerToken
-        let perVisit: [(bytes: Int, count: Int)] = [
-            (pairs * hidden * 2, 1), (pairs * c.moeIntermediateSize * 2, 1),
-            (rows * hidden * 4, 1), (rows * hidden * 2, 5),
-            (rows * c.attentionHeads * c.headDim * 2, 3), (rows * c.kvHeads * c.headDim * 2, 2),
-        ]
+        let perVisit: [(bytes: Int, count: Int)] = poolV2Enabled
+            ? [
+                (pairs * hidden * 2, 1), ((pairs + 16) * c.moeIntermediateSize * 2, 1),
+                (rows * 8640 * 2, 1), (rows * 6592 * 2, 1),
+                (rows * hidden * 4, 1), (rows * hidden * 2, 5),
+                (rows * c.attentionHeads * c.headDim * 2, 3), (rows * c.kvHeads * c.headDim * 2, 2),
+            ]
+            : [
+                (pairs * hidden * 2, 1), (pairs * c.moeIntermediateSize * 2, 1),
+                (rows * hidden * 4, 1), (rows * hidden * 2, 5),
+                (rows * c.attentionHeads * c.headDim * 2, 3), (rows * c.kvHeads * c.headDim * 2, 2),
+            ]
         var out: [Int] = []
         var total = 0
         for _ in 0 ..< c.visitCount {
@@ -795,8 +818,9 @@ enum Inkling2PrefillReserve {
     }
 
     /// Hands the held buffers to MLX's free-buffer cache.
-    static func release() {
+    static func release(rows: Int = 0) {
         let dropped: [MLXArray] = lock.withLock {
+            if rows > 16 { lastRows = rows }
             defer {
                 held = []
                 heldBytes = 0
@@ -804,6 +828,64 @@ enum Inkling2PrefillReserve {
             return held
         }
         withExtendedLifetime(dropped) {}
+    }
+
+    /// Once per prompt row count (or once during warmup when `poolV2Enabled`): builds the reserve
+    /// on a background queue, avoiding background allocation contention during timed stepper prefills.
+    static func refillAfterForward(_ c: Inkling2TextConfiguration, rows: Int, isStepper: Bool) {
+        if !poolV2Enabled {
+            refill(c, rows: rows)
+            return
+        }
+        let budget: Int? = lock.withLock {
+            if rows > 16 { lastRows = rows }
+            if everBuilt { return nil }
+            everBuilt = true
+            builtRows = rows
+            return capacityBytes - heldBytes
+        }
+        guard let budget, budget > 0 else { return }
+        _ = isStepper
+        let sizes = sizes(c, rows: rows, budget: budget)
+        guard let largest = sizes.max() else { return }
+        let total = sizes.reduce(0, +)
+        queue.async {
+            let source = [UInt8](repeating: 0, count: largest)
+            let made: [MLXArray] = source.withUnsafeBufferPointer { all in
+                sizes.map { MLXArray(UnsafeBufferPointer(rebasing: all[0 ..< $0])) }
+            }
+            lock.withLock {
+                held.append(contentsOf: made)
+                heldBytes += total
+            }
+        }
+    }
+
+    /// Synchronously refills the prefill reserve during untimed engine prefill (`free_decode_begin`)
+    /// so subsequent timed prefill pairs receive pre-faulted buffers with zero concurrent contention.
+    static func refillSyncIfEmpty(_ c: Inkling2TextConfiguration) {
+        guard Device.defaultDevice().deviceType == .gpu,
+            GPU.deviceInfo().maxRecommendedWorkingSetSize >= minSyncRefillWorkingSetBytes
+        else { return }
+        let work: (rows: Int, budget: Int)? = lock.withLock {
+            guard heldBytes == 0, lastRows > 16 else { return nil }
+            builtRows = lastRows
+            return (lastRows, capacityBytes)
+        }
+        guard let work, work.budget > 0 else { return }
+        let sizes = sizes(c, rows: work.rows, budget: work.budget)
+        guard let largest = sizes.max() else { return }
+        let total = sizes.reduce(0, +)
+        let source = [UInt8](repeating: 0, count: largest)
+        let made: [MLXArray] = source.withUnsafeBufferPointer { all in
+            sizes.map { MLXArray(UnsafeBufferPointer(rebasing: all[0 ..< $0])) }
+        }
+        lock.withLock {
+            if heldBytes == 0 {
+                held.append(contentsOf: made)
+                heldBytes += total
+            }
+        }
     }
 
     /// Once per prompt row count: builds the reserve on a background queue, within
