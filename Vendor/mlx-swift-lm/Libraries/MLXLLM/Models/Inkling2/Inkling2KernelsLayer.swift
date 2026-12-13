@@ -814,6 +814,115 @@ if (valid && sub == 0) out[gid] = static_cast<OT>(total);
 // MARK: Row kernels
 
 extension Inkling2Kernels {
+    // Independent A/B controls for the 1024-thread, given-row decode kernels.
+    // Bits: 1 down, 2 mix + router, 4 scale + router, 8 plain / paired mix.
+    private static let orderedFoldMask =
+        Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ORDERED_FOLD"] ?? "") ?? 15
+
+    @inline(__always)
+    private static func orderedFold(_ bit: Int, _ dtype: DType, _ hidden: Int, _ rows: Int) -> Bool {
+        (orderedFoldMask & bit) != 0 && dtype == .bfloat16 && hidden == 2304
+            && rowThreads == 1024 && (2...4).contains(rows)
+    }
+
+    // One scalar writer per SIMD group and value. Group g owns component
+    // g % 4 of vector [g / 4][k]. Never write a whole vector from one group.
+    // The only TG barrier is the producer barrier. Every SIMD group then
+    // finishes its own copy in group order, with one lane per value.
+    private static let orderedFoldHeader = """
+
+        template <int N>
+        inline void ink2_fold_put(threadgroup float4* buf, int sgi, int k, float v) {
+            threadgroup float* words = (threadgroup float*)buf;
+            words[4 * ((sgi >> 2) * N + k) + (sgi & 3)] = v;
+        }
+
+        template <int N>
+        inline float ink2_fold_read(threadgroup float4* buf, int lane) {
+            #pragma clang fp reassociate(off)
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float t = 0.0f;
+            if (lane < N) {
+                #pragma unroll
+                for (int j = 0; j < 8; j++) {
+                    const float4 v = buf[j * N + lane];
+                    t += v.x;
+                    t += v.y;
+                    t += v.z;
+                    t += v.w;
+                }
+            }
+            return t;
+        }
+
+        template <int N>
+        inline float ink2_fold_rms(threadgroup float4* buf, int lane, float mul, float eps) {
+            const float t = ink2_fold_read<N>(buf, lane);
+            return lane < N ? metal::precise::rsqrt(t * mul + eps) : 0.0f;
+        }
+
+        """
+
+    // A holds state norms, B holds scores. The B producer barrier retires
+    // every A read before the output norm reuses A. Both arrays are dead
+    // before the next row. With NQ == 0 only the output norm runs.
+    private static func orderedFoldScratch(outputs: String) -> String {
+        """
+        threadgroup float4 foldA[8 * (S > \(outputs) ? S : \(outputs))];
+        threadgroup float4 foldB[8 * S];
+        """
+    }
+
+    // Exactly one query per TG (including a single plane of SPLIT_Q).
+    // Keep the original max initialization for each caller and shuffle
+    // on all lanes, even though only lanes 0..<S supply values.
+    private static func orderedStateMix(query: String, output: String, initialMax: String) -> String {
+        """
+
+        #pragma unroll
+        for (int s = 0; s < S; s++) {
+            float a = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < EPT; i++) a = fma(st[s][i], st[s][i], a);
+            a = ink2_simd_total(a);
+            if (lane == 0) ink2_fold_put<S>(foldA, sgi, s, a);
+        }
+        const float localScale = ink2_fold_rms<S>(foldA, lane, rinv, 1e-6f);
+        #pragma unroll
+        for (int s = 0; s < S; s++) {
+            const float scale = simd_shuffle(localScale, ushort(s));
+            float d = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < EPT; i++) {
+                st[s][i] *= scale;
+                d = fma(st[s][i], \(query)[i], d);
+            }
+            d = ink2_simd_total(d);
+            if (lane == 0) ink2_fold_put<S>(foldB, sgi, s, d);
+        }
+        const float score = ink2_fold_read<S>(foldB, lane) * metal::precise::rsqrt(float(H));
+        float mx = \(initialMax);
+        #pragma unroll
+        for (int s = 0; s < S; s++) mx = max(mx, simd_shuffle(score, ushort(s)));
+        const float ex = lane < S ? metal::precise::exp(score - mx) : 0.0f;
+        float total = 0.0f;
+        #pragma unroll
+        for (int s = 0; s < S; s++) total += simd_shuffle(ex, ushort(s));
+        const float prob = ex / total;
+        float ws[S];
+        #pragma unroll
+        for (int s = 0; s < S; s++) ws[s] = simd_shuffle(prob, ushort(s));
+        #pragma unroll
+        for (int i = 0; i < EPT; i++) {
+            float v = 0.0f;
+            #pragma unroll
+            for (int s = 0; s < S; s++) v = fma(ws[s], st[s][i], v);
+            \(output)[i] = v;
+        }
+
+        """
+    }
+
     /// The partial state of a mix: given (`p`), or (PRE) the post-attention
     /// convolution of `a` over its carried state `ap` plus `hid` unless the
     /// layer is a block boundary (written to `res`, next state to `an`).
@@ -922,7 +1031,7 @@ extension Inkling2Kernels {
     /// The attention residual over the S states (blocks then the partial):
     /// unweighted RMS norm per state, scores with the NQ learned queries
     /// times H^-1/2, softmax over states, weighted sum. NQ 0: the partial.
-    private static let mixBody = """
+    private static let mixBodyPrefix = """
         const size_t mixRowH = size_t(r) * H;
         #pragma unroll
         for (int s = 0; s < S - 1; s++) {
@@ -942,6 +1051,9 @@ extension Inkling2Kernels {
                 mix[0][i] = st[S - 1][i];
             }
         } else {
+        """
+
+    private static let mixBody = mixBodyPrefix + "\n" + """
             float ss[S];
             #pragma unroll
             for (int s = 0; s < S; s++) {
@@ -1289,16 +1401,34 @@ extension Inkling2Kernels {
         }
         """
 
-    private static func mixKernel(convolved: Bool, gates: Bool, projectionPairs: Bool = false, hoist: Bool = false, deferLiveRows: Bool = false) -> MLXFast.MLXFastKernel {
+    private static func mixKernel(convolved: Bool, gates: Bool, projectionPairs: Bool = false, hoist: Bool = false, deferLiveRows: Bool = false, ordered: Bool = false) -> MLXFast.MLXFastKernel {
         let partialInputs = convolved ? ["a", "ap", "cw", "hid"] : ["p"]
         let outputs = (gates ? ["pre", "hg"] : ["out"]) + (convolved ? ["res", "an"] : []) + (projectionPairs ? ["packedX"] : [])
         var head = mixPartial
         var body = mixOnceEnabled ? mixBodyOnce : mixBody
         var tail = gates ? mixGatePrep : (mixOnceEnabled ? mixNormsOnce : mixNorms)
+        if ordered {
+            precondition(hoist && deferLiveRows && mixOnceEnabled)
+            head = replacingOnce(head,
+                "threadgroup float red[RED_OFF + (NQ > 0 ? NQ : 1) * S * (NSGP + 1)];", orderedFoldScratch(outputs: "NN"))
+            body = mixBodyPrefix + orderedStateMix(query: "qvh[0]", output: "mix[0]", initialMax: "-INFINITY") + "}"
+            tail = replacingOnce(tail, "ink2_row_rsqrt<NN, NSGP>(nss, red, lane, sgi, rinv, eps);", """
+                #pragma unroll
+                for (int n = 0; n < NN; n++) {
+                    nss[n] = ink2_simd_total(nss[n]);
+                    if (lane == 0) ink2_fold_put<NN>(foldA, sgi, n, nss[n]);
+                }
+                const float localNorm = ink2_fold_rms<NN>(foldA, lane, rinv, eps);
+                #pragma unroll
+                for (int n = 0; n < NN; n++) nss[n] = simd_shuffle(localNorm, ushort(n));
+                """)
+        }
         if !convolved && !gates {
-            body = replacingOnce(
-                body, "qy[q * H + e]",
-                "qy[((SPLIT_Q ? int(threadgroup_position_in_grid.y) : 0) + q) * H + e]")
+            if !ordered {
+                body = replacingOnce(
+                    body, "qy[q * H + e]",
+                    "qy[((SPLIT_Q ? int(threadgroup_position_in_grid.y) : 0) + q) * H + e]")
+            }
             tail = replacingOnce(
                 tail, "const device NWT* nw = n == 0 ? nw0 : n == 1 ? nw1 : nw2;",
                 "const int ng = SPLIT_Q ? int(threadgroup_position_in_grid.y) : n;\n            const device NWT* nw = ng == 0 ? nw0 : ng == 1 ? nw1 : nw2;")
@@ -1325,9 +1455,11 @@ extension Inkling2Kernels {
                 body = replacingOnce(body, "constexpr int MQ = NQ > 0 ? NQ : 1;",
                     "const int lr = min(rowsTotal, max(1, liveRows[0]));\nif (r >= lr) return;\nconstexpr int MQ = NQ > 0 ? NQ : 1;")
             }
-            body = replacingOnce(
-                body, "qv[i] = e < H ? qy[((SPLIT_Q ? int(threadgroup_position_in_grid.y) : 0) + q) * H + e] : 0.0f;",
-                "qv[i] = qvh[q][i];")
+            if !ordered {
+                body = replacingOnce(
+                    body, "qv[i] = e < H ? qy[((SPLIT_Q ? int(threadgroup_position_in_grid.y) : 0) + q) * H + e] : 0.0f;",
+                    "qv[i] = qvh[q][i];")
+            }
             tail = replacingOnce(
                 tail, "static_cast<T>(float(nw[e]) * (mix[q][i] * scale));", "static_cast<T>(nwh[n][i] * (mix[q][i] * scale));")
             pre = """
@@ -1354,13 +1486,13 @@ extension Inkling2Kernels {
                 """
         }
         return MLXFast.metalKernel(
-            name: "inkling2_layer_mix_\(convolved ? "conv" : "given")_\(gates ? "gates" : "norms")" + (projectionPairs ? "_pairs" : "") + (hoist ? (deferLiveRows ? "_h2" : "_h") : ""),
+            name: "inkling2_layer_mix_\(convolved ? "conv" : "given")_\(gates ? "gates" : "norms")" + (projectionPairs ? "_pairs" : "") + (hoist ? (deferLiveRows ? "_h2" : "_h") : "") + (ordered ? "_ordered" : ""),
             inputNames: partialInputs + [
                 "b0", "b1", "b2", "b3", "b4", "b5", "qy", "nw0", "nw1", "nw2", "m", "prm",
             ] + (convolved ? ["lp", "liveRows"] : ["liveRows"]),
             outputNames: outputs,
             source: head + pre + (convolved ? mixPartialConvolved : mixPartialGiven) + body + tail,
-            header: rowHeader + (projectionPairs ? "\n" + projectionPairHeader : ""),
+            header: rowHeader + (projectionPairs ? "\n" + projectionPairHeader : "") + (ordered ? orderedFoldHeader : ""),
             // The post-attention mix reads its conv state (a column view of the
             // packed state) and the messages through strides; every other input
             // is a kernel output, the layer input or a stored parameter.
@@ -1369,6 +1501,8 @@ extension Inkling2Kernels {
 
     private static let pairedProjectionMixKernel = mixKernel(convolved: false, gates: false, projectionPairs: true)
     private static let pairedProjectionMixHoistKernel = mixKernel(convolved: false, gates: false, projectionPairs: true, hoist: true)
+    private static let pairedProjectionMixOrderedKernel = mixKernel(convolved: false, gates: false, projectionPairs: true, hoist: true, deferLiveRows: true, ordered: true)
+    private static let givenNormsMixOrderedKernel = mixKernel(convolved: false, gates: false, hoist: true, deferLiveRows: true, ordered: true)
     private static let pairedProjectionMixHoistV2Kernel = mixKernel(convolved: false, gates: false, projectionPairs: true, hoist: true, deferLiveRows: true)
     private static let givenNormsMixHoistKernel = mixKernel(convolved: false, gates: false, hoist: true)
     private static let givenNormsMixHoistV2Kernel = mixKernel(convolved: false, gates: false, hoist: true, deferLiveRows: true)
@@ -1390,7 +1524,7 @@ extension Inkling2Kernels {
     /// the row mix for `r`, keeps `gsel`'s gate input in threadgroup memory,
     /// and computes `OUTS` down outputs with `SK` lanes each (exact split-GEMV
     /// bits). Threadgroup `grid.x == 0` writes `hg` (and `res`/`an`).
-    private static func mixDownKernel(convolved: Bool, hoist: Bool = false, deferLiveRows: Bool = false) -> MLXFast.MLXFastKernel {
+    private static func mixDownKernel(convolved: Bool, hoist: Bool = false, deferLiveRows: Bool = false, ordered: Bool = false) -> MLXFast.MLXFastKernel {
         let partialInputs = convolved ? ["a", "ap", "cw", "hid"] : ["p"]
         let outputs = ["hg", "dn"] + (convolved ? ["res", "an"] : [])
         var head = replacingOnce(
@@ -1464,6 +1598,7 @@ if constexpr (MD_MMA_OK) {
         #pragma unroll
         for (int i = 0; i < EPT; i++) mix_q[i] = st[S - 1][i];
     } else {
+""" + (ordered ? orderedStateMix(query: "qvh", output: "mix_q", initialMax: "score") : "\n" + """
         #pragma unroll
         for (int s = 0; s < S; s++) {
             float a = 0.0f;
@@ -1518,6 +1653,7 @@ if constexpr (MD_MMA_OK) {
             for (int s = 0; s < S; s++) v = fma(ws[s], st[s][i], v);
             mix_q[i] = v;
         }
+""" + "\n") + """
     }
     if (nbLocal == 0) {
         #pragma unroll
@@ -1532,6 +1668,16 @@ if constexpr (MD_MMA_OK) {
         g0 = fma(mix_q[i], mix_q[i], g0); g1 = fma(mv[i], mv[i], g1);
     }
     const float t0 = ink2_simd_total(g0), t1 = ink2_simd_total(g1);
+""" + (ordered ? """
+
+    if (lane == 0) {
+        ink2_fold_put<2>(foldA, sgi, 0, t0);
+        ink2_fold_put<2>(foldA, sgi, 1, t1);
+    }
+    const float scaleHM = ink2_fold_rms<2>(foldA, lane, rinv, 1e-6f);
+    const float hs = simd_broadcast_first(scaleHM), ms = simd_shuffle(scaleHM, ushort(1));
+
+""" : "\n" + """
     if (lane == 0) { red[0 * RSTR + sgi] = t0; red[1 * RSTR + sgi] = t1; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid < 2) {
@@ -1542,6 +1688,7 @@ if constexpr (MD_MMA_OK) {
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float hs = red[2 * RSTR], ms = red[2 * RSTR + 1];
+""" + "\n") + """
     #pragma unroll
     for (int i = 0; i < EPT; i++) {
         const int e = tid + NT * i;
@@ -1679,7 +1826,16 @@ if (tid < OUTS * SK) {
 
                 """)
             mma = replacingOnce(mma, "mv[i] = e < H ? float(m[mBase + e * ms2]) : 0.0f;", "mv[i] = mvh[i];")
-            mma = replacingOnce(mma, "qv[i] = e < H ? qy[qsel * H + e] : 0.0f;", "qv[i] = qvh[i];")
+            if ordered {
+                // Only selected for MD_MMA_OK. The general GEMV
+                // body needs red, so omit it from this dedicated MMA source.
+                precondition(deferLiveRows)
+                head = replacingOnce(head,
+                    "threadgroup float red[MMA_DOWN ? MRED : (RED_OFF + (NQ > 0 ? NQ : 1) * S * (NSGP + 1))];",
+                    orderedFoldScratch(outputs: "2"))
+            } else {
+                mma = replacingOnce(mma, "qv[i] = e < H ? qy[qsel * H + e] : 0.0f;", "qv[i] = qvh[i];")
+            }
             if deferLiveRows {
                 // `SK_HOIST & 64` Wave-2: issue md_wb, p, mvh, qvh before liveRows[0] (stays <=63g on g17s S=5).
                 head = replacingOnce(head, "if (r >= min(rowsTotal, max(1, liveRows[0]))) {\n    return;\n}\n", "")
@@ -1689,14 +1845,15 @@ if (tid < OUTS * SK) {
             }
         }
         return MLXFast.metalKernel(
-            name: "inkling2_layer_mix_down_\(convolved ? "conv" : "given")" + (hoist ? (deferLiveRows ? "_h2" : "_h") : ""),
+            name: "inkling2_layer_mix_down_\(convolved ? "conv" : "given")" + (hoist ? (deferLiveRows ? "_h2" : "_h") : "") + (ordered ? "_ordered" : ""),
             inputNames: partialInputs + [
                 "b0", "b1", "b2", "b3", "b4", "b5", "qy", "nw0", "nw1", "nw2", "m", "prm",
                 "dw0", "dw1", "dw2",
             ] + (convolved ? ["lp", "liveRows"] : ["liveRows"]),
             outputNames: outputs,
-            source: head + "\n" + (convolved ? conv : mixPartialGiven) + "\n" + mma + "\n" + fallbackBody + "\n" + body,
-            header: rowHeader + stagedLoaderHeader + mmaHelper,
+            source: head + "\n" + (convolved ? conv : mixPartialGiven) + "\n" + mma
+                + (ordered ? "" : "\n" + fallbackBody + "\n" + body),
+            header: rowHeader + stagedLoaderHeader + mmaHelper + (ordered ? orderedFoldHeader : ""),
             ensureRowContiguous: !convolved)
     }
 
@@ -1704,6 +1861,7 @@ if (tid < OUTS * SK) {
         mixDownKernel(convolved: false), mixDownKernel(convolved: true),
     ]
     private static let mixDownGivenHoistKernel = mixDownKernel(convolved: false, hoist: true)
+    private static let mixDownGivenOrderedKernel = mixDownKernel(convolved: false, hoist: true, deferLiveRows: true, ordered: true)
     private static let mixDownGivenHoistV2Kernel = mixDownKernel(convolved: false, hoist: true, deferLiveRows: true)
 
     /// Down-projection outputs per threadgroup of the fused mix + down
@@ -1786,7 +1944,12 @@ if (tid < OUTS * SK) {
         let mdHoist = (skHoist & 8) != 0 && convolved == nil && mmaDown && hoistDW
         let mdHoistV2 = mdHoist && (skHoist & 64) != 0
         if mdHoist { key.f += mdHoistV2 ? (2 << 20) : (1 << 20) }
-        let kernel = mdHoistV2 ? mixDownGivenHoistV2Kernel : (mdHoist ? mixDownGivenHoistKernel : mixDownKernels[convolved == nil ? 0 : 1])
+        let ordered = mdHoistV2 && orderedFold(1, dtype, hidden, rows) && gateInputType == .bfloat16
+            && rank == 64 && sk == 8 && (1...5).contains(s) && (nn == 1 || nn == 3)
+        if ordered { key.f |= 1 << 24 }
+        let kernel = ordered ? mixDownGivenOrderedKernel
+            : mdHoistV2 ? mixDownGivenHoistV2Kernel
+            : mdHoist ? mixDownGivenHoistKernel : mixDownKernels[convolved == nil ? 0 : 1]
         let launch = (launchCache ?? LocalLaunchCache.current).launch(key) {
             var t: [(String, any KernelTemplateArg)] = [
                 ("T", dtype), ("NWT", normType), ("H", hidden), ("S", s), ("NQ", nq), ("NN", nn),
@@ -2595,7 +2758,7 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
 
     /// Fused (post-attention conv or given residual) + block-residual mix + MLP RMSNorm +
     /// multi-row router + expert plan for non-gate visits (`ROWS = 2..8`, `E = 128`, `SK = 8`).
-    private static func mixNormRouterKernel(convolved: Bool, hoist: Bool = false, deferLiveRows: Bool = false) -> MLXFast.MLXFastKernel {
+    private static func mixNormRouterKernel(convolved: Bool, hoist: Bool = false, deferLiveRows: Bool = false, ordered: Bool = false) -> MLXFast.MLXFastKernel {
         let partialSrc: String
         if convolved {
             var conv = replacingOnce(
@@ -2647,6 +2810,7 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
                 #pragma unroll
                 for (int i = 0; i < EPT; i++) mv[i] = st[S - 1][i];
             } else {
+            """ + (ordered ? orderedStateMix(query: "qvh", output: "mv", initialMax: "score") : "\n" + """
                 #pragma unroll
                 for (int s = 0; s < S; s++) {
                     float a = 0.0f;
@@ -2701,6 +2865,7 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
                     for (int s = 0; s < S; s++) v = fma(ws[s], st[s][i], v);
                     mv[i] = v;
                 }
+            """ + "\n") + """
             }
             """ + "\n" + fusedRouterPrefetchDecl + "\n" + """
             float ns = 0.0f;
@@ -2737,7 +2902,15 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
         if hoist {
             // `SK_HOIST & 4`: router weight prefetch, queries and norm weights before the row mix.
             bd = replacingOnce(bd, fusedRouterPrefetchDecl, "")
-            bd = replacingOnce(bd, "qv[i] = e < H ? qy[e] : 0.0f;", "qv[i] = qvh[i];")
+            if ordered {
+                precondition(deferLiveRows)
+                // The existing nscale pass uses the first 32 words of A
+                // after the score barrier. It does not touch the live B.
+                hd = replacingOnce(hd, "threadgroup float red[S * RSTR + S + 4];",
+                    orderedFoldScratch(outputs: "1") + "\nthreadgroup float* red = (threadgroup float*)foldA;")
+            } else {
+                bd = replacingOnce(bd, "qv[i] = e < H ? qy[e] : 0.0f;", "qv[i] = qvh[i];")
+            }
             bd = replacingOnce(bd, "float(nw0[e])", "nwh[i]")
             hd += "\n" + fusedRouterPrefetchDecl + "\n" + """
                 float qvh[EPT], nwh[EPT];
@@ -2761,11 +2934,11 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
             }
         }
         return MLXFast.metalKernel(
-            name: (convolved ? "inkling2_mix_conv_norm_router" : "inkling2_mix_given_norm_router") + (hoist ? (deferLiveRows ? "_h2" : "_h") : ""),
+            name: (convolved ? "inkling2_mix_conv_norm_router" : "inkling2_mix_given_norm_router") + (hoist ? (deferLiveRows ? "_h2" : "_h") : "") + (ordered ? "_ordered" : ""),
             inputNames: partialInputs + middleInputs,
             outputNames: outputs,
             source: hd + "\n" + partialSrc + "\n" + bd + "\n" + tl,
-            header: fusedMlpRouterHeader,
+            header: fusedMlpRouterHeader + (ordered ? orderedFoldHeader : ""),
             ensureRowContiguous: !convolved,
             mutableInputs: ["counters"])
     }
@@ -2773,6 +2946,7 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
     private static let mixConvNormRouterKernel = mixNormRouterKernel(convolved: true)
     private static let mixGivenNormRouterKernel = mixNormRouterKernel(convolved: false)
     private static let mixGivenNormRouterHoistKernel = mixNormRouterKernel(convolved: false, hoist: true)
+    private static let mixGivenNormRouterOrderedKernel = mixNormRouterKernel(convolved: false, hoist: true, deferLiveRows: true, ordered: true)
     private static let mixGivenNormRouterHoistV2Kernel = mixNormRouterKernel(convolved: false, hoist: true, deferLiveRows: true)
 
     /// Fused `gate_tail_scale_reduce` + multi-row router + expert plan for MLP message-gate visits
@@ -2798,22 +2972,45 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
 
     /// `SK_HOIST & 64` Wave-2 `gate_tail_scale_router`: additionally hoists `rbias[e]` and `prm[0]`
     /// before `liveRows[0]` & barrier (`53 GPR / 0 B spill` on `g17s`, 0-ULP identical).
-    private static let gateTailScaleRouterHoistV2Kernel = MLXFast.metalKernel(
-        name: "inkling2_gate_tail_scale_router_h2",
-        inputNames: ["vals", "nw", "prm", "liveRows", "rw", "rbias", "rparams", "counters"],
-        outputNames: ["mlpOut", "indices", "weights", "selection", "logits", "items", "order"],
-        source: {
-            var s = gateTailScaleRouterHoistSource
-            s = replacingOnce(s, "const size_t rH = size_t(r) * H;",
-                "const size_t rH = size_t(r) * H;\n            const float rbi = tid < OPG ? rbias[grp * OPG + tid] : 0.0f;\n            const float epsH = prm[0];")
-            s = replacingOnce(s, "red[NSGP] = metal::precise::rsqrt(t / float(H) + prm[0]);",
-                "red[NSGP] = metal::precise::rsqrt(t / float(H) + epsH);")
-            s = replacingOnce(s, "atomic_store_explicit(&selOut[size_t(r) * E + e], sc + rbias[e], memory_order_relaxed);",
-                "atomic_store_explicit(&selOut[size_t(r) * E + e], sc + rbi, memory_order_relaxed);")
-            return s
-        }(),
-        header: fusedMlpRouterHeader,
-        mutableInputs: ["counters"])
+    private static let gateTailScaleRouterHoistV2Kernel = makeScaleRouterHoistV2(ordered: false)
+    private static let gateTailScaleRouterOrderedKernel = makeScaleRouterHoistV2(ordered: true)
+
+    private static func makeScaleRouterHoistV2(ordered: Bool) -> MLXFast.MLXFastKernel {
+        var s = gateTailScaleRouterHoistSource
+        s = replacingOnce(s, "const size_t rH = size_t(r) * H;",
+            "const size_t rH = size_t(r) * H;\n            const float rbi = tid < OPG ? rbias[grp * OPG + tid] : 0.0f;\n            const float epsH = prm[0];")
+        s = replacingOnce(s, "red[NSGP] = metal::precise::rsqrt(t / float(H) + prm[0]);",
+            "red[NSGP] = metal::precise::rsqrt(t / float(H) + epsH);")
+        s = replacingOnce(s, "atomic_store_explicit(&selOut[size_t(r) * E + e], sc + rbias[e], memory_order_relaxed);",
+            "atomic_store_explicit(&selOut[size_t(r) * E + e], sc + rbi, memory_order_relaxed);")
+        if ordered {
+            s = replacingOnce(s, "threadgroup float red[NSGP + 1];", "threadgroup float4 foldA[8];")
+            s = replacingOnce(s, """
+                if (lane == 0) red[sgi] = ss;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (tid == 0) {
+                    float t = 0.0f;
+                    #pragma unroll
+                    for (int s = 0; s < NSGP; s++) t += red[s];
+                    red[NSGP] = metal::precise::rsqrt(t / float(H) + epsH);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                const float scale = red[NSGP];
+                """, """
+                if (lane == 0) ink2_fold_put<1>(foldA, sgi, 0, ss);
+                const float normSum = ink2_fold_read<1>(foldA, lane);
+                const float localScale = lane == 0 ? metal::precise::rsqrt(normSum / float(H) + epsH) : 0.0f;
+                const float scale = simd_broadcast_first(localScale);
+                """)
+        }
+        return MLXFast.metalKernel(
+            name: "inkling2_gate_tail_scale_router_h2" + (ordered ? "_ordered" : ""),
+            inputNames: ["vals", "nw", "prm", "liveRows", "rw", "rbias", "rparams", "counters"],
+            outputNames: ["mlpOut", "indices", "weights", "selection", "logits", "items", "order"],
+            source: s,
+            header: fusedMlpRouterHeader + (ordered ? orderedFoldHeader : ""),
+            mutableInputs: ["counters"])
+    }
 
     private static var gateTailScaleRouterHoistSource: String {
         var h = replacingOnce(gateTailScaleRouterBody, """
@@ -3799,7 +3996,10 @@ extension Inkling2Kernels {
         let pairs = onProjectionPairs != nil && convolved == nil && !gates && rows == 3 && dtype == .bfloat16 && hidden % 32 == 0
         let mixHoist = (skHoist & 32) != 0 && convolved == nil && !gates
         let mixHoistV2 = mixHoist && (skHoist & 64) != 0
-        let kernel = mixHoistV2 ? (pairs ? pairedProjectionMixHoistV2Kernel : givenNormsMixHoistV2Kernel)
+        let ordered = mixHoistV2 && mixOnceEnabled && orderedFold(8, dtype, hidden, rows)
+            && (1...5).contains(s) && (splitQ || nq == 0 || nq == 1) && (nn == 1 || nn == 3)
+        let kernel = ordered ? (pairs ? pairedProjectionMixOrderedKernel : givenNormsMixOrderedKernel)
+            : mixHoistV2 ? (pairs ? pairedProjectionMixHoistV2Kernel : givenNormsMixHoistV2Kernel)
             : mixHoist ? (pairs ? pairedProjectionMixHoistKernel : givenNormsMixHoistKernel)
             : pairs ? pairedProjectionMixKernel : mixKernels[convolved == nil ? 0 : 1][gates ? 1 : 0]
         var key = LaunchKey(kernel: 30, dtype: dtype, weightType: normType, a: hidden, b: rows)
@@ -3808,6 +4008,7 @@ extension Inkling2Kernels {
             + (partialType == .float32 ? 8 : 0) + (capture ? 16 : 0) + (splitQ ? 32 : 0) + (pairs ? 64 : 0)
         key.e = (convolved?.tokens ?? 0) + 1000 * ks
         key.f = (messageType == .float32 ? 0 : messageType == .bfloat16 ? 1 : 2) + (mixHoistV2 ? (2 << 20) : (mixHoist ? (1 << 20) : 0))
+        if ordered { key.f |= 1 << 24 }
         let launch = (launchCache ?? LocalLaunchCache.current).launch(key) {
             let outs = (gates ? [[nn, rows, 2 * hidden], [nn, rows, hidden]] : [[nn, rows, hidden]])
                 + (convolved.map { [[rows, hidden], [capture ? rows : rows / $0.tokens, $0.state.dim(1), hidden]] } ?? [])
@@ -3956,8 +4157,13 @@ extension Inkling2Kernels {
         let routerHoist = (skHoist & 4) != 0
         let routerHoistV2 = routerHoist && (skHoist & 64) != 0
         if routerHoist { key.e += routerHoistV2 ? (2 << 20) : (1 << 20) }
+        let ordered = routerHoistV2 && orderedFold(2, dtype, hidden, rows) && topK == 8 && (1...5).contains(s)
+        if ordered { key.e |= 1 << 24 }
         let launch = launchCache.launch(key) {
-            (routerHoistV2 ? mixGivenNormRouterHoistV2Kernel : (routerHoist ? mixGivenNormRouterHoistKernel : mixGivenNormRouterKernel)).prepare(
+            let kernel = ordered ? mixGivenNormRouterOrderedKernel
+                : routerHoistV2 ? mixGivenNormRouterHoistV2Kernel
+                : routerHoist ? mixGivenNormRouterHoistKernel : mixGivenNormRouterKernel
+            return kernel.prepare(
                 template: [
                     ("T", dtype), ("NWT", norm.dtype), ("H", hidden), ("S", s), ("NQ", nq),
                     ("E", experts), ("TOPK", topK), ("SK", sk), ("OPG", opg), ("ROWS", rows), ("ITEMS", slots), ("SLOT", slot),
@@ -4099,8 +4305,13 @@ extension Inkling2Kernels {
         let routerHoist = (skHoist & 2) != 0
         let routerHoistV2 = routerHoist && (skHoist & 64) != 0
         if routerHoist { rkey.e += routerHoistV2 ? (2 << 20) : (1 << 20) }
+        let ordered = routerHoistV2 && orderedFold(4, dtype, hidden, rows) && topK == 8 && rank == 64
+        if ordered { rkey.e |= 1 << 24 }
         let launch = launchCache.launch(rkey) {
-            (routerHoistV2 ? gateTailScaleRouterHoistV2Kernel : (routerHoist ? gateTailScaleRouterHoistKernel : gateTailScaleRouterKernel)).prepare(
+            let kernel = ordered ? gateTailScaleRouterOrderedKernel
+                : routerHoistV2 ? gateTailScaleRouterHoistV2Kernel
+                : routerHoist ? gateTailScaleRouterHoistKernel : gateTailScaleRouterKernel
+            return kernel.prepare(
                 template: [
                     ("T", dtype), ("NWT", norm.dtype), ("H", hidden),
                     ("E", experts), ("TOPK", topK), ("SK", sk), ("OPG", opg), ("ROWS", rows), ("ITEMS", slots), ("SLOT", slot),
