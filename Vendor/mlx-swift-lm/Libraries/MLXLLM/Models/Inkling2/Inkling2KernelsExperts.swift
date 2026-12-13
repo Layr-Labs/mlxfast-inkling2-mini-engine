@@ -674,10 +674,11 @@ extension Inkling2Kernels {
         let v = Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_GEMV2_SC5_TG"] ?? "") ?? 64
         return [32, 64, 128].contains(v) ? v : 64
     }()
-    /// 0-ULP `MX8-Pair6-CF1B` max active-expert bucket (`0` default off — `UE8M0-3b PF1=1` wins live M5 Max; `1` B<=1, `2` B<=2 opt-in).
+    /// 0-ULP `MX8-Pair6-CF1B` v2 max pairs per work item (`3` default: gateUp items with 1-3 pairs run
+    /// PF1 + 256 B TG LUT + simd_any escape skip + sublane epilogue; `0` off, `1` B<=1, `2` B<=2).
     static let expertMxPair6MaxB: Int = {
-        let v = Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MX8_PAIR6"] ?? "") ?? 0
-        return max(0, min(2, v))
+        let v = Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MX8_PAIR6"] ?? "") ?? 3
+        return max(0, min(3, v))
     }()
     /// Enable `MX8-Pair6-CF1B` on Down (`K = 1152`) as well as GateUp (`K = 2304`, default off).
     static let expertMxPair6Down: Bool = {
@@ -3371,14 +3372,16 @@ inline void ink2e_group_mxfp8_sc3_r1(
     }
 }
 
-// 0-ULP (j,q) 8-lane Direct-half2 MX8-Pair6-CF1B (0B TG, PF=0, 633 GB/s K=2304, 601 GB/s K=1152).
+// 0-ULP (j,q) 8-lane Direct-half2 MX8-Pair6-CF1B v2: PF1 superblock prefetch, 256 B TG LUT (planned gateUp),
+// simd_any escape-cursor skip, NP 1..3 (per-accumulator j-outer/q-inner FMA order == Sc3 / MX_U4).
 inline uint ink2e_mxp6_emask(uint c) { const uint x = c & (c >> 3); return x & (x >> 1) & (x >> 2) & 0x00041041u; }
 inline uint ink2e_mxp6_eh2(uchar b) { return ((uint(b) & 15u) << 10) | ((uint(b) >> 4) << 26); }
-template <typename T, int NP>
+template <typename T, int NP, typename LP>
 __attribute__((always_inline))
 inline void ink2e_mxp6_row(
-    uint smw, uint bw, uint em, float sf, const device uint* lut, const device uchar* esc, thread uint& ep,
-    const device uint* xs0, const device uint* xs1, thread float& a0, thread float& a1) {
+    uint smw, uint bw, uint em, float sf, LP lut, const device uchar* esc, thread uint& ep,
+    const device uint* xs0, const device uint* xs1, const device uint* xs2,
+    thread float& a0, thread float& a1, thread float& a2) {
     const uint p0 = bw & 63u, p1 = (bw >> 6) & 63u, p2 = (bw >> 12) & 63u, p3 = (bw >> 18) & 63u;
     uint e0 = lut[p0], e1 = lut[p1], e2 = lut[p2], e3 = lut[p3];
     if (__builtin_expect(em != 0u, 0)) {
@@ -3391,41 +3394,65 @@ inline void ink2e_mxp6_row(
         const uint b = (smw >> (q * 8)) & 0xFFu, t = (b & 0x0Fu) | ((b & 0xF0u) << 12);
         const float2 wf = float2(as_type<half2>(((t & 0x00080008u) << 12) | ((t & 0x00070007u) << 7) | es[q])) * sf;
         a0 = ink2e_fma_f2<T>(wf, xs0[q * 4], a0);
-        if constexpr (NP == 2) a1 = ink2e_fma_f2<T>(wf, xs1[q * 4], a1);
+        if constexpr (NP >= 2) a1 = ink2e_fma_f2<T>(wf, xs1[q * 4], a1);
+        if constexpr (NP >= 3) a2 = ink2e_fma_f2<T>(wf, xs2[q * 4], a2);
     }
 }
-template <typename T, typename WT, int K, int SK, int NP, int DIV, bool ALL_FIT, typename PL>
+template <typename T, typename WT, int K, int SK, int NP, int DIV, bool ALL_FIT, int P6PF = 0, typename PL, typename LP>
 __attribute__((always_inline))
 inline void ink2e_mxp6_dot_r1(
     const device T* x, PL list, const device WT* row, const device uchar* srow,
-    const device uint* p6, const device uint* p6Off, const device uchar* esc, const device uint* lut,
+    const device uint* p6, const device uint* p6Off, const device uchar* esc, LP lut,
     size_t warpIdx, ink2e_mxsc3_regs sc, int sub, uint lane, thread float* acc) {
     constexpr uint NSB = uint(K / 32), FULL = NSB / 8u, REM = NSB % 8u;
     const device uint* x1 = (const device uint*)x;
     const uint u0 = (uint(list[0]) / uint(DIV)) * uint(K / 2);
-    const uint u1 = (NP == 2) ? ((uint(list[1]) / uint(DIV)) * uint(K / 2)) : 0u;
+    uint u1 = 0u, u2 = 0u;
+    if constexpr (NP >= 2) u1 = (uint(list[1]) / uint(DIV)) * uint(K / 2);
+    if constexpr (NP >= 3) u2 = (uint(list[2]) / uint(DIV)) * uint(K / 2);
     const device uint* base = p6 + warpIdx * (FULL * 224u);
     uint cursor = p6Off[warpIdx], sw = sc.sw;
-    float a0 = 0.0f, a1 = 0.0f;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
+    uint4 sm = uint4(0u); uint2 c01 = uint2(0u); uint c2 = 0u;
+    if constexpr (P6PF > 0 && FULL > 0u) {
+        sm = ((const device uint4*)base)[lane];
+        c01 = ((const device uint2*)(base + 128u))[lane];
+        c2 = base[192u + lane];
+    }
     #pragma clang loop unroll(disable)
     for (uint it = 0u; it < FULL; it++, sw >>= 3) {
-        const device uint* sp = base + it * 224u;
-        const uint4 sm = ((const device uint4*)sp)[lane];
-        const uint2 c01 = ((const device uint2*)(sp + 128u))[lane];
-        const uint c2 = sp[192u + lane];
+        if constexpr (P6PF == 0) {
+            const device uint* sp = base + it * 224u;
+            sm = ((const device uint4*)sp)[lane];
+            c01 = ((const device uint2*)(sp + 128u))[lane];
+            c2 = sp[192u + lane];
+        }
+        uint4 nsm = sm; uint2 nc01 = c01; uint nc2 = c2;
+        if constexpr (P6PF > 0) {
+            if (it + 1u < FULL) {
+                const device uint* nsp = base + (it + 1u) * 224u;
+                nsm = ((const device uint4*)nsp)[lane];
+                nc01 = ((const device uint2*)(nsp + 128u))[lane];
+                nc2 = nsp[192u + lane];
+            }
+        }
         const uint b0 = c01.x & 0xFFFFFFu, b1 = (c01.x >> 24) | ((c01.y & 0xFFFFu) << 8);
         const uint b2 = (c01.y >> 16) | ((c2 & 0xFFu) << 16), b3 = c2 >> 8;
         const uint m0 = ink2e_mxp6_emask(b0), m1 = ink2e_mxp6_emask(b1), m2 = ink2e_mxp6_emask(b2), m3 = ink2e_mxp6_emask(b3);
         const uint cnt = popcount(m0) + popcount(m1) + popcount(m2) + popcount(m3);
-        const uint ps = simd_prefix_exclusive_sum(cnt);
-        uint ep = cursor + ps; cursor += simd_broadcast(ps + cnt, 31);
+        uint ep = 0u;
+        if (simd_any(cnt != 0u)) {
+            const uint ps = simd_prefix_exclusive_sum(cnt);
+            ep = cursor + ps; cursor += simd_broadcast(ps + cnt, 31);
+        }
         const uint s = uint(sub) + it * 8u;
         const float sf = ink2e_mxsc3_scale<ALL_FIT>(sc, srow, int(s), sw);
-        const device uint *xs0 = x1 + u0 + s * 16u, *xs1 = x1 + u1 + s * 16u;
-        ink2e_mxp6_row<T, NP>(sm.x, b0, m0, sf, lut, esc, ep, xs0, xs1, a0, a1);
-        ink2e_mxp6_row<T, NP>(sm.y, b1, m1, sf, lut, esc, ep, xs0 + 1, xs1 + 1, a0, a1);
-        ink2e_mxp6_row<T, NP>(sm.z, b2, m2, sf, lut, esc, ep, xs0 + 2, xs1 + 2, a0, a1);
-        ink2e_mxp6_row<T, NP>(sm.w, b3, m3, sf, lut, esc, ep, xs0 + 3, xs1 + 3, a0, a1);
+        const device uint *xs0 = x1 + u0 + s * 16u, *xs1 = x1 + u1 + s * 16u, *xs2 = x1 + u2 + s * 16u;
+        ink2e_mxp6_row<T, NP>(sm.x, b0, m0, sf, lut, esc, ep, xs0, xs1, xs2, a0, a1, a2);
+        ink2e_mxp6_row<T, NP>(sm.y, b1, m1, sf, lut, esc, ep, xs0 + 1, xs1 + 1, xs2 + 1, a0, a1, a2);
+        ink2e_mxp6_row<T, NP>(sm.z, b2, m2, sf, lut, esc, ep, xs0 + 2, xs1 + 2, xs2 + 2, a0, a1, a2);
+        ink2e_mxp6_row<T, NP>(sm.w, b3, m3, sf, lut, esc, ep, xs0 + 3, xs1 + 3, xs2 + 3, a0, a1, a2);
+        sm = nsm; c01 = nc01; c2 = nc2;
     }
     if constexpr (REM > 0u) {
         if (uint(sub) < REM) {
@@ -3437,17 +3464,18 @@ inline void ink2e_mxp6_dot_r1(
             else {
                 #pragma unroll
                 for (int j = 0; j < 4; j++) {
-                    const device uint *p0 = x1 + u0 + s * 16u + j, *p1 = x1 + u1 + s * 16u + j;
+                    const device uint *p0 = x1 + u0 + s * 16u + j, *p1 = x1 + u1 + s * 16u + j, *p2 = x1 + u2 + s * 16u + j;
                     #pragma unroll
                     for (int q = 0; q < 4; q++) {
                         const float2 wf = ink2e_mxfp8_pair_j16(w0, w1, j, q) * sf;
                         a0 = ink2e_fma_f2<T>(wf, p0[q * 4], a0); a1 = ink2e_fma_f2<T>(wf, p1[q * 4], a1);
+                        if constexpr (NP >= 3) a2 = ink2e_fma_f2<T>(wf, p2[q * 4], a2);
                     }
                 }
             }
         }
     }
-    acc[0] = a0; if constexpr (NP == 2) acc[1] = a1;
+    acc[0] = a0; if constexpr (NP >= 2) acc[1] = a1; if constexpr (NP >= 3) acc[2] = a2;
 }
 """
 
@@ -4286,15 +4314,16 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
         }
         return "const float v = ink2e_chain_total<SK>(acc[0]);\nif (valid && sub == 0) out[size_t(pair) * N + n] = static_cast<T>(" + (nvfp4 ? "v * ((gs[expert] / 2688.0f) * (NARROW_MUL ? 128.0f : 1.0f))" : "v") + ");\n"
     }
-    private static func mxP6BlockLoop(div: String) -> String {
+    private static func mxP6BlockLoop(div: String, lut: String = "lut32") -> String {
         """
 const size_t r0 = size_t(expert) * uint(N) + row, wIdx = size_t(expert) * uint(N / 4) + (row >> 2);
 const ink2e_mxsc3_regs scRegs = ink2e_mxsc3_preload<MODE>(sc3 + wIdx * 32u, row & 3u, uint(sub));
 for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
     const int nb = SINGLE ? pairs : min(MAXP, pairs - first); float acc[MAXP];
-    if (nb == 1) ink2e_mxp6_dot_r1<T, WT, K, SK, 1, \(div), ALL_FIT>(x, ink2_list + first, w + r0 * ink2_row_stride<2, K>(), sc + r0 * ink2_scale_stride<2, K>(), p6, p6Off, esc, lut32, wIdx, scRegs, sub, lane, acc);
-    else if (P6_MAXB >= 2 && nb == 2) ink2e_mxp6_dot_r1<T, WT, K, SK, 2, \(div), ALL_FIT>(x, ink2_list + first, w + r0 * ink2_row_stride<2, K>(), sc + r0 * ink2_scale_stride<2, K>(), p6, p6Off, esc, lut32, wIdx, scRegs, sub, lane, acc);
-    else ink2e_group_mxfp8_sc3_r1<T, WT, K, SK, MAXP, \(div), PF1, ALL_FIT, MXOPT>(x, ink2_list + first, nb, w + r0 * ink2_row_stride<2, K>(), sc + r0 * ink2_scale_stride<2, K>(), scRegs, sub, acc, 1);
+    if (nb == 1) ink2e_mxp6_dot_r1<T, WT, K, SK, 1, \(div), ALL_FIT, PF1>(x, ink2_list + first, w + r0 * ink2_row_stride<2, K>(), sc + r0 * ink2_scale_stride<2, K>(), p6, p6Off, esc, \(lut), wIdx, scRegs, sub, lane, acc);
+    else if (P6_MAXB >= 2 && MAXP >= 2 && nb == 2) ink2e_mxp6_dot_r1<T, WT, K, SK, 2, \(div), ALL_FIT, PF1>(x, ink2_list + first, w + r0 * ink2_row_stride<2, K>(), sc + r0 * ink2_scale_stride<2, K>(), p6, p6Off, esc, \(lut), wIdx, scRegs, sub, lane, acc);
+    else if (P6_MAXB >= 3 && MAXP >= 3 && nb == 3) ink2e_mxp6_dot_r1<T, WT, K, SK, 3, \(div), ALL_FIT, PF1>(x, ink2_list + first, w + r0 * ink2_row_stride<2, K>(), sc + r0 * ink2_scale_stride<2, K>(), p6, p6Off, esc, \(lut), wIdx, scRegs, sub, lane, acc);
+    else ink2e_group_mxfp8_sc3_r1<T, WT, K, SK, MAXP, \(div), PF1, ALL_FIT, MXOPT, MX_U4>(x, ink2_list + first, nb, w + r0 * ink2_row_stride<2, K>(), sc + r0 * ink2_scale_stride<2, K>(), scRegs, sub, acc, 1);
 
 """
     }
@@ -4328,7 +4357,7 @@ const uint lane = thread_index_in_simdgroup;
 const size_t r0 = size_t(expert) * uint(N) + row, wIdx = size_t(expert) * uint(N / 4) + (row >> 2);
 const ink2e_mxsc3_regs scR = ink2e_mxsc3_preload<MODE>(sc3 + wIdx * 32u, row & 3u, uint(sub));
 int pl[1] = {pair}; float acc[1];
-if constexpr (USE_P6) ink2e_mxp6_dot_r1<T, WT, K, SK, 1, TOPK, ALL_FIT>(x, pl, w + r0 * ink2_row_stride<2, K>(), sc + r0 * ink2_scale_stride<2, K>(), p6, p6Off, esc, lut32, wIdx, scR, sub, lane, acc);
+if constexpr (USE_P6) ink2e_mxp6_dot_r1<T, WT, K, SK, 1, TOPK, ALL_FIT, PF1>(x, pl, w + r0 * ink2_row_stride<2, K>(), sc + r0 * ink2_scale_stride<2, K>(), p6, p6Off, esc, lut32, wIdx, scR, sub, lane, acc);
 else ink2e_group_mxfp8_sc3_r1<T, WT, K, SK, 1, TOPK, PF1, ALL_FIT, 0>(x, pl, 1, w + r0 * ink2_row_stride<2, K>(), sc + r0 * ink2_scale_stride<2, K>(), scR, sub, acc, 1);
 """ + gemv2Epi(up: true, nvfp4: false), header: expertsGemvHeader)
 
@@ -4347,15 +4376,20 @@ else ink2e_group_mxfp8_sc3_r1<T, WT, K, SK, 1, 1, PF1, ALL_FIT, 0>(x, pl, 1, w +
     private static let plannedGateUpGroupBlocksMxP6Kernel = makePlannedGateUpMxP6Kernel(withTouch: false)
     private static let plannedGateUpGroupBlocksMxP6TouchKernel = makePlannedGateUpMxP6Kernel(withTouch: true)
     private static func makePlannedGateUpMxP6Kernel(withTouch: Bool) -> MLXFast.MLXFastKernel {
-        rowLimitedKernel(
-            name: withTouch ? "inkling2_experts_gate_up_group_blocks_mxp6_touch" : "inkling2_experts_gate_up_group_blocks_mxp6",
+        let baseName = withTouch ? "inkling2_experts_gate_up_group_blocks_mxp6_touch" : "inkling2_experts_gate_up_group_blocks_mxp6"
+        let epilogue: String = mxActSublaneEnabled ? mxSc3SublaneEpilogue : ""
+        return rowLimitedKernel(
+            name: mxActSublaneEnabled ? baseName + "_sl" : baseName,
             inputNames: (withTouch ? ["slcDep"] : []) + ["x", "items", "order", "w", "sc3", "sc", "p6", "p6Off", "esc", "lut32", "caps"], outputNames: ["out"],
             source: (withTouch ? "(void)slcDep;\n" : "") + plannedGroupPreamble + "\n" + """
 const int sub = int(tid) % SK, local = int(tid) / SK, hsel = local % 2, perTile = int(nt) / SK / 2;
 const uint lane = thread_index_in_simdgroup;
 const int i = int(threadgroup_position_in_grid.x) * perTile + local / 2;
 const bool valid = i < N / 2; const uint row = uint(2 * (valid ? i : 0) + hsel);
-""" + "\n" + mxP6BlockLoop(div: "TOPK") + """
+threadgroup uint lutTG[64];
+for (uint t = tid; t < 64u; t += nt) lutTG[t] = lut32[t];
+threadgroup_barrier(mem_flags::mem_threadgroup);
+""" + "\n" + mxP6BlockLoop(div: "TOPK", lut: "lutTG") + epilogue + """
     #pragma unroll
     for (int p = 0; p < MAXP; p++) {
         if (p >= nb) break;
@@ -4991,6 +5025,8 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                 let mpOpt = isMx ? expertMxfp8MultiPairOpt : expertSc5MultiPairOpt
                 let p6 = (isMx && expertMxPair6MaxB >= 1) ? Inkling2MX8Pair6.lookup(gateUp.weight) : nil
                 let p6B = p6 != nil ? expertMxPair6MaxB : 0
+                // Pair6 v2 (PF1 + TG LUT + NP<=3) and its sublane epilogue variant; kid 88/588 is MX-only, so the !isMx 4e12+ terms are 0.
+                let p6Tag: Int = p6 != nil ? (mxActSublaneEnabled ? 4_000_000_000_000 : 2_000_000_000_000) : 0
                 let hasTouch = slcDep != nil
                 let usePlane3 = !isMx && rows == 3 && topK == 8 && hidden == 2304
                     && x.dtype == .bfloat16 && packedPlan
@@ -5000,7 +5036,7 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                     a: ps.mode + 10 * maxPairs + (singleBlock ? 100 : 0) + 1000 * pf + 10_000 * mpOpt
                         + (ps.allFit ? 100_000 : 0) + (!isMx && expertSc5Split ? 200_000 : 0)
                         + (actTable ? 400_000 : 0) + 1_000_000 * upThreads + 1_000_000_000 * p6B + (moeBit4 ? 4_000_000_000 : 0)
-                        + (useWTile ? 16_000_000_000 : 0) + (usePlane3 ? 32_000_000_000 : 0) + (packedPlan ? 1_000_000_000_000 : 0)
+                        + (useWTile ? 16_000_000_000 : 0) + (usePlane3 ? 32_000_000_000 : 0) + (packedPlan ? 1_000_000_000_000 : 0) + p6Tag
                         + (!isMx ? 4_000_000_000_000 * expertDecUnpack + (useBitrev ? 128_000_000_000_000 : 0)
                             + (useSwShift ? 512_000_000_000_000 : 0) + (useNarrow ? 1_024_000_000_000_000 : 0) : 0),
                     b: gateUp.outputs, c: hidden, d: experts, e: topK, f: rows)
@@ -6600,24 +6636,43 @@ final class Inkling2MX8Pair6Bank: @unchecked Sendable {
 enum Inkling2MX8Pair6 {
     private static let lock = NSLock()
     nonisolated(unsafe) private static var banks: [ObjectIdentifier: (MLXArray, Inkling2MX8Pair6Bank?)] = [:]
+    /// GPU-verified banks only (`mm == 0`). Replaced wholesale at the end of `warm(_:)`, which runs
+    /// from `Inkling2Model.prepare()`: before any decode, and again after every parameter update.
+    /// Decode only reads this table, so `lookup` takes no per-launch lock.
+    nonisolated(unsafe) private static var published: [ObjectIdentifier: Inkling2MX8Pair6Bank] = [:]
     nonisolated(unsafe) static let dummyU32: MLXArray = { let a = MLXArray.zeros([1], dtype: .uint32); eval(a); return a }()
     nonisolated(unsafe) static let dummyU8: MLXArray = { let a = MLXArray.zeros([1], dtype: .uint8); eval(a); return a }()
 
+    @inline(__always)
     static func lookup(_ weight: MLXArray) -> Inkling2MX8Pair6Bank? {
-        lock.withLock { banks[ObjectIdentifier(weight)]?.1 }
+        published[ObjectIdentifier(weight)]
     }
 
     static func warm(_ model: Inkling2Model) {
-        for layer in model.model.layers {
+        let gpu = GPU.deviceInfo()
+        // Ranked-host codec (Apple GPU family `*17s`); `DARKBLOOM_INKLING2_MX8_PAIR6_ANY_GPU=1` is a dev-host compile/verify override.
+        guard gpu.architecture.hasSuffix("17s")
+            || ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MX8_PAIR6_ANY_GPU"] == "1"
+        else { return }
+        let limit = Int(clamping: gpu.maxRecommendedWorkingSetSize)
+        var next: [ObjectIdentifier: (MLXArray, Inkling2MX8Pair6Bank?)] = [:]
+        layers: for layer in model.model.layers {
             let list = [Inkling2Kernels.weights(of: layer.mlp.experts.gateUp)]
                 + (Inkling2Kernels.expertMxPair6Down ? [Inkling2Kernels.weights(of: layer.mlp.experts.down)] : [])
             for bank in list {
                 guard let b = bank, b.format == .mxfp8, b.outputs % 4 == 0, b.inputs == 2304 || b.inputs == 1152 else { continue }
                 let id = ObjectIdentifier(b.weight)
-                if lock.withLock({ banks[id] != nil }) { continue }
-                let built = encodeAndVerify(b.weight, experts: b.experts, n: b.outputs, k: b.inputs)
-                lock.withLock { if banks[id] == nil { banks[id] = (b.weight, built) } }
+                if let prior = lock.withLock({ banks[id] }), prior.0 === b.weight { next[id] = prior; continue }
+                // `packKernel` output is `[E*N/4, (K/256)*224]` uint32 plus `warpOff` (`E*N/4` uint32); keep 1 GB headroom.
+                let warps = b.experts * (b.outputs / 4)
+                let need = warps * (b.inputs / 256) * 896 + warps * 4
+                guard Memory.activeMemory + need + (1 << 30) < limit else { break layers }
+                next[id] = (b.weight, encodeAndVerify(b.weight, experts: b.experts, n: b.outputs, k: b.inputs))
             }
+        }
+        lock.withLock {
+            banks = next
+            published = next.compactMapValues { $0.1 }
         }
         Memory.clearCache()
     }
