@@ -564,7 +564,8 @@ extension EngineLoopV2 {
                         previousTopTwoMargin: nil,
                         needsHistoryTransition: mtp.tracksPersistentHistory,
                         tokensCount: rec.tokens.count,
-                        kvOffset: rec.numComputedTokens)
+                        kvOffset: rec.numComputedTokens,
+                        preview: round.lookupPreview?.afterAcceptance(accepted == 3 && confirmed == 4))
                     sampler.mtpRoundDidCommit(requestIDs: [id])
                     if rejected > 0
                         && !Self.mtpCanSkipEagerCompositionStale(mtp: mtp, backend: backend)
@@ -1348,7 +1349,10 @@ extension EngineLoopV2 {
                     previousTopTwoMargin: previousTopTwoMargin,
                     needsHistoryTransition: mtp.tracksPersistentHistory,
                     tokensCount: rec.tokens.count,
-                    kvOffset: rec.numComputedTokens)
+                    kvOffset: rec.numComputedTokens,
+                    preview: round.lookupPreview?.afterAcceptance(
+                        accepted == 3 && confirmed == 4 && committedDraftCount == 3
+                            && kept[3] == outcome.targets[3]))
             }
         }
 

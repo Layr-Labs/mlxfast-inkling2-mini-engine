@@ -9,6 +9,49 @@ import MLX
 
 extension EngineLoopV2 {
 
+    // Post-verify DSpark cannot run through deferred lookup history. Only
+    // borrow read-fenced history. Never start a second transaction.
+    private func previewNextLookup(
+        _ verify: CBv2MTPRoundInFlight.Verify, driver: CBv2MTPRoundDriver
+    ) throws -> CBv2MTPLookupPreview? {
+        guard Self.mtpPostVerifySpeculationEnabled, Self.mtpLookupSpecMode == 2,
+            driver.usesBurstDepth, nativeShutdownState == nil,
+            verify.rows.count == 1, !verify.hasSiblingFlag, !verify.hasAcceptMask,
+            verify.constraintLogits == nil, verify.logprobs == nil, verify.diagnostics.isEmpty,
+            verify.shortlistIDs == nil, verify.rows[0].freeSpan == nil,
+            let rec = scheduler.record(for: verify.rows[0].id),
+            !rec.cancelRequested, !rec.isPaused, rec.request.positionState == nil,
+            rec.pendingSamples == 4, rec.request.maxTokens - rec.generatedTokenCount >= 8,
+            let state = verify.rows[0].assistantState,
+            let bound = (cacheProvider as? CBv2LayerCacheBank)?.kvCaches, bound.count >= 2,
+            let a = bound[0] as? PagedLayerCache, let b = bound[1] as? PagedLayerCache,
+            let projector = driver.drafter as? any CBv2MTPLookupProjecting,
+            let workspace = projector.takeLookupWorkspace()
+        else { return nil }
+
+        defer { projector.returnLookupWorkspace() }
+        guard let ids = CBv2MTPLookupPreview.predict(rec.tokens) else { return nil }
+        return try CBv2MTPVerificationRowLimit.$current.withValue(.init(Self.mtpLookupRowLimit)) {
+            guard let recurrent = recurrentStates[rec.id],
+                let history = CBv2LookupHistory(
+                    rows: verify.rows[0].storageRows, state: recurrent, start: rec.numComputedTokens),
+                history.bindLookupTables([a, b]),
+                let prefix = projector.lookupPrefix(ids: ids, history: history, state: state, workspace: workspace)
+            else { return nil }
+            // After publishing a read edge, propagate any submission error
+            // through the engine's normal failed-step drain.
+            try withSpeculativeCommandBuffers {
+                try withError { fault in
+                    history.publishReadEdges()
+                    prefix.publishReuseEdges()
+                    asyncEval(prefix.roots)
+                    try fault.check()
+                }
+            }
+            return CBv2MTPLookupPreview(rec, state, ids: ids, prefix: prefix)
+        }
+    }
+
     /// Execute a plan containing MTP work. Graph construction includes seed
     /// decodes, frozen-KV drafting, target-authoritative verification, ordinary
     /// decode neighbors, and per-request prefill chunks.
@@ -165,6 +208,9 @@ extension EngineLoopV2 {
             try nativeWorkSubmitted()
             if let verify = graph.verify {
                 mtpSpeculateAfterVerify(verify, driver: mtp, earlyContext: earlyContext)
+                if verify.skippedDrafter, verify.k == 3, work.count == 1 {
+                    step.mtpRound?.lookupPreview = try previewNextLookup(verify, driver: mtp)
+                }
             }
             if CBv2StepProfiler.enabled {
                 CBv2StepProfiler.record(

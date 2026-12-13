@@ -17,6 +17,8 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
     public let model: Inkling2DSparkModel
     public let target: any Inkling2DSparkTarget
     public let head: Inkling2DSparkFoldedHead
+    // Reused across short-lived engines of this same loaded model.
+    let lookupStorage = Inkling2LookupStorage()
     private let identity: ObjectIdentifier
     private let draftLimit: Int
     private let rowSkipParameters: MLXArray?

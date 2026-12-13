@@ -2527,7 +2527,10 @@ extension Inkling2Kernels {
                                 qw[PF1] = ink2e_sc5_weight<K, WTILE>(wq, ns, it + PF1, rowInTile);
                             }
                             if constexpr (NARROW_MUL && (DEC_UNPACK >= 1 || DEC_BITREV)) {
-                                if constexpr (PLANE_ALL) {
+                                // Four gate/up rows per SIMD group address identical x vectors
+                                // at each sublane. Let the device coalesce their aligned reads.
+                                constexpr bool vectorX = K == 2304 && SK == 8 && DIV == 8 && WTILE;
+                                if constexpr (PLANE_ALL && !vectorX) {
                                     a0 = ink2e_dot_nvfp4_plane_h2<T, DEC_BITREV>(
                                         qw[0], ink2e_sc5_h2<MODE, ALL_FIT, SW_SHIFT>(sc, sw, srow, s, it), xp0 + s * 4, a0);
                                 } else {
@@ -3812,13 +3815,13 @@ inline void ink2e_mxp6_dot_r1(
                 }
             }
             const int sgPairs = (DT < 32 && PACK_PLAN && SINGLE) ? simd_max(pairs) : pairs;
-            const int effExpert = (DT < 32 && PACK_PLAN && SINGLE && expert < 0) ? simd_max(expert) : expert;
-            if (effExpert >= 0) {
+            // DT16: share the loop count, not the expert. Scale shuffles and each
+            // stored SK=8 reduction stay within a live half. All lanes still join the barrier.
+            if (expert >= 0) {
                 uint effPw = ink2_pw;
                 if constexpr (DT < 32 && PACK_PLAN && SINGLE) {
-                    const uint s0 = (pairs >= 1) ? ((ink2_pw >> 9u) & 31u) : 0u;
-                    if (pairs == 0) effPw = 0u;
-                    else if (pairs == 1) effPw = (ink2_pw & 0x00003FFFu) | (s0 << 14u) | (s0 << 19u);
+                    const uint s0 = (ink2_pw >> 9u) & 31u;
+                    if (pairs == 1) effPw = (ink2_pw & 0x00003FFFu) | (s0 << 14u) | (s0 << 19u);
                     else if (pairs == 2) effPw = (ink2_pw & 0x0007FFFFu) | (s0 << 19u);
                 }
                 const auto ink2_list = ink2e_make_pair_list<PACK_PLAN>(order, effPw, ink2_off);
@@ -3827,11 +3830,11 @@ inline void ink2e_mxp6_dot_r1(
                 const int n = int(threadgroup_position_in_grid.x) * (int(nt) / SK) + nl;
                 const bool valid = n < N;
                 const uint row = valid ? uint(n) : 0u;
-                const size_t r0 = size_t(effExpert) * uint(N) + row;
-                const float inv = (gs[effExpert] / 2688.0f) * (NARROW_MUL ? 128.0f : 1.0f);
+                const size_t r0 = size_t(expert) * uint(N) + row;
+                const float inv = (gs[expert] / 2688.0f) * (NARROW_MUL ? 128.0f : 1.0f);
                 constexpr uint TILE_STRIDE = (MODE == 2) ? 80u : ((MODE == 1) ? 96u : 48u);
                 const device uint* tileBase = sc5
-                    + (size_t(effExpert) * uint(N / 4) + (row >> 2)) * TILE_STRIDE;
+                    + (size_t(expert) * uint(N / 4) + (row >> 2)) * TILE_STRIDE;
                 const auto wBase = ink2e_sc5_weight_base<K, WTILE>(w, r0, uint(sub));
                 const uint4 firstWeight = WTILE && sub < K / 32
                     ? *((const device uint4*)wBase) : uint4(0);
@@ -4035,7 +4038,7 @@ inline void ink2e_mxp6_dot_r1(
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FUSED_DOWN_POST_PAR_ROWS"] != "0"
     /// `DARKBLOOM_INKLING2_FUSED_DOWN_DT16=0` disables `Halb-Kachel` (`DT=16, PT=2, TG=384, PF1=1`)
     /// on `W=3` packed-plan `fusedDownPostSc5` (default ON; `0-ULP`, halves TG size `768 -> 384` for
-    /// `2` concurrent TGs/core and `1,152` TGs with zero-divergence `simd_max(pairs)` pairing).
+    /// `2` concurrent TGs/core and `1,152` TGs with `simd_max(pairs)` pairing for live slots).
     static let fusedDownPostDT16Enabled =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FUSED_DOWN_DT16"] != "0"
     /// `DARKBLOOM_INKLING2_PARTAIL_SHUF=0` disables reusing each live row's rounded `h3` MoE combine
@@ -4591,7 +4594,8 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
     static func expertsUpDown(
         _ x: MLXArray, indices: MLXArray, gateUp: Inkling2ExpertWeights,
         down: Inkling2ExpertWeights, gateCap: Float, upCap: Float,
-        skipDeadZero: Bool = false, slcDep: MLXArray? = nil, planeProbe: GateUpPlaneProbe? = nil
+        skipDeadZero: Bool = false, slcDep: MLXArray? = nil, planeProbe: GateUpPlaneProbe? = nil,
+        lookupPlan: LookupPlan? = nil
     ) -> MLXArray? {
         guard active, x.ndim == 2, indices.ndim == 2, indices.dim(0) == x.dim(0),
             covers(
@@ -4816,6 +4820,11 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                 if let planeProbe {
                     groupRouting = [planeProbe.items, planeProbe.order]
                     packedPlan = true
+                } else if let p = lookupPlan {
+                    guard p.indices === idx, p.experts == experts, p.topK == topK,
+                        p.rows == rows, p.slots == slots else { return nil }
+                    groupRouting = [p.items, p.order]
+                    packedPlan = p.packed
                 } else if let cached = fusedPlans.lookup(
                     indices: idx, experts: experts, topK: topK, rows: rows, slots: slots)
                 {
@@ -5958,6 +5967,41 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
     /// once. Two slots alternate per launch; the last threadgroup clears both,
     /// so a launch that never finished is cleared by the next one that does.
     /// No fill dispatch per launch.
+    // One private result per visit. The real router is never reserved or
+    // incremented during a prediction, even if graph construction fails.
+    struct LookupRoute {
+        let router: Inkling2Router
+        let stream: MLX.Stream
+        let original: MLXArray
+        let before: UInt64
+        var slot: Int { Int((before &+ 1) & 1) }
+    }
+
+    struct LookupPlan {
+        let indices: MLXArray
+        let items: MLXArray
+        let order: MLXArray
+        let experts: Int
+        let topK: Int
+        let rows: Int
+        let slots: Int
+        let packed: Bool
+
+        func publish() {
+            Inkling2Kernels.storeFusedPlan(
+                indices: indices, items: items, order: order, experts: experts,
+                topK: topK, rows: rows, slots: slots, packed: packed)
+        }
+    }
+
+    static func lookupRoute(_ router: Inkling2Router) -> LookupRoute? {
+        routerWorkspaces.snapshot(router, stream: MLX.Stream.defaultStream)
+    }
+
+    static func commitRoutes(_ first: LookupRoute, _ second: LookupRoute) -> Bool {
+        routerWorkspaces.commit(first, second, stream: MLX.Stream.defaultStream)
+    }
+
     private final class RouterWorkspaces: @unchecked Sendable {
         private struct Key: Hashable {
             let router: ObjectIdentifier
@@ -5971,6 +6015,33 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
         }
         private let lock = NSLock()
         private var entries: [Key: Entry] = [:]
+
+        func snapshot(_ router: Inkling2Router, stream: MLX.Stream) -> LookupRoute? {
+            let key = Key(router: ObjectIdentifier(router), stream: ObjectIdentifier(stream))
+            return lock.withLock {
+                guard let e = entries[key] else { return nil }
+                return LookupRoute(router: router, stream: stream, original: e.counters, before: e.launches)
+            }
+        }
+
+        // Under one lock, compare both full generations and counter owners
+        // before advancing either. No preview shader has bound these words.
+        func commit(_ first: LookupRoute, _ second: LookupRoute, stream: MLX.Stream) -> Bool {
+            guard first.stream === stream, second.stream === stream,
+                first.router !== second.router else { return false }
+            let a = Key(router: ObjectIdentifier(first.router), stream: ObjectIdentifier(stream))
+            let b = Key(router: ObjectIdentifier(second.router), stream: ObjectIdentifier(stream))
+            return lock.withLock {
+                guard var u = entries[a], var v = entries[b],
+                    u.counters === first.original, v.counters === second.original,
+                    u.launches == first.before, v.launches == second.before else { return false }
+                u.launches &+= 1
+                v.launches &+= 1
+                entries[a] = u
+                entries[b] = v
+                return true
+            }
+        }
 
         func next(_ router: Inkling2Router, stream: MLX.Stream) -> (counters: MLXArray, slot: Int) {
             let key = Key(router: ObjectIdentifier(router), stream: ObjectIdentifier(stream))

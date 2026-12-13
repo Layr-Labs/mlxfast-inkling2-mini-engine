@@ -982,3 +982,44 @@ public protocol CBv2PositionedRecurrentSteppableModel:
         recurrentState: [CBv2RecurrentStateEvaluation], positionIds: MLXArray?
     ) -> MLXArray
 }
+
+// Read the already submitted capture without binding or resolving a second
+// generation. Commit(keepPositions: 4) must install these very same roots.
+package struct CBv2LookupCapture {
+    fileprivate let owner: CBv2RecurrentRequestState
+    fileprivate let generation: UInt64
+    fileprivate let raw: [CBv2RecurrentLayerState]
+
+    package func previous(_ slot: Int) -> (MLXArray, MLXArray) {
+        (raw[slot].conv![3 ..< 4], raw[slot].ssm![3 ..< 4])
+    }
+}
+
+extension CBv2RecurrentRequestState {
+    func lookupCapture() -> CBv2LookupCapture? {
+        guard !isReleased, !bindingOpen, pending.count == 1, let q = pending.first,
+            q.capturedPositions == 4, q.prefixReplay == nil else { return nil }
+        var roots: [CBv2RecurrentLayerState] = []
+        for index in 0 ..< 2 {
+            guard let i = layout.slot(for: index),
+                let conv = q.layers[i].conv, let ssm = q.layers[i].ssm,
+                conv.dtype == .bfloat16, ssm.dtype == .bfloat16,
+                conv.shape == [4, 3, 2048], ssm.shape == [4, 3, 4608] else { return nil }
+            roots.append(q.layers[i])
+        }
+        return CBv2LookupCapture(owner: self, generation: q.id, raw: roots)
+    }
+}
+
+extension CBv2RecurrentStateEvaluation {
+    package func acceptsLookup(_ snapshot: CBv2LookupCapture) -> Bool {
+        guard owner === snapshot.owner, generation == snapshot.generation &+ 1,
+            inputSliceRange == 3 ..< 4, !evaluated, !finalized, stagedCount == 0 else { return false }
+        for index in 0 ..< 2 {
+            guard let i = layout.slot(for: index), input.indices.contains(i),
+                input[i].conv === snapshot.raw[index].conv,
+                input[i].ssm === snapshot.raw[index].ssm else { return false }
+        }
+        return true
+    }
+}

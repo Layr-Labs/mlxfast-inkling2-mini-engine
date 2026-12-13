@@ -134,6 +134,29 @@ enum PagedSegmentTransfers {
         }
     }
 
+    // The live install uses the stock VBASE-specialized scatter. Exercise
+    // every possible class on scratch, never on a warm sequence's pages.
+    static func warmLookupScatter(group: PagedKVGroup, keys: MLXArray, values: MLXArray) {
+        guard let layout = group.segmentLayout else { return }
+        let vec = v2Enabled ? 8 : 1
+        let dx = 128 / vec, ty = min(8, 256 / dx)
+        let triples = records([0, 1, 0, 1, 1, 1, 2, 1, 2, 3, 1, 3])
+        let previous = MLXArray([Int32(0)])
+        var usable = 1
+        while usable <= layout.maximumUsablePages {
+            let base = (usable + 1) * 8 * 16 * 128
+            let storage = MLXArray.zeros([2, usable + 1, 8, 16, 128], dtype: .bfloat16)
+            let edge = kernel(reading: false, dtype: .bfloat16)(
+                [keys, values, storage, triples, previous],
+                template: [("T", DType.bfloat16), ("H", 8), ("D", 128), ("S", 16),
+                           ("VBASE", base), ("V", vec)],
+                grid: (dx, 8, 4), threadGroup: (dx, ty, 1),
+                outputShapes: [[1]], outputDTypes: [.int32])[0]
+            eval(edge)
+            usable <<= 1
+        }
+    }
+
     static func records(_ triples: [Int32]) -> MLXArray {
         precondition(triples.count % 3 == 0)
         if triples.count >= 24 { return MLXArray(triples) }

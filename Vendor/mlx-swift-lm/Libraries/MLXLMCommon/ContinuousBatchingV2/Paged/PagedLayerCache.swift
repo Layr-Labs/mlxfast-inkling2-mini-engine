@@ -2896,3 +2896,243 @@ package final class CBv2ModelAttentionBucketCache {
     var rows: [UInt64: RowItems] = [:]
     var plan: Plan?
 }
+
+// Engine-thread only. Snapshot metadata, never a second sequence binding.
+// A page first allocated by the real write has no speculative physical ID.
+package final class CBv2LookupHistory {
+    package let start: Int
+    package let capture: CBv2LookupCapture
+    private struct Slot {
+        let row: PagedSequenceKV
+        let group: PagedKVGroup
+        let version: Int
+        let handles: [PagedKVPageHandle]
+    }
+    private let slots: [Slot]
+    private var readFences: [MLXArray] = []
+
+    init?(rows: [CBv2SequenceKV], state: CBv2RecurrentRequestState, start: Int) {
+        guard rows.count >= 2, start >= 4, start <= 1024, let capture = state.lookupCapture() else { return nil }
+        var picked: [Slot] = []
+        for index in 0 ..< 2 {
+            guard let row = rows[index] as? PagedSequenceKV, !row.isReleased,
+                !row.pool.usesStepOwnedAttention, row.pool.config.pageSize == 16,
+                !row.pool.writeValidation.isFaulted, row.pool.config.maxPrefillChunk >= 4,
+                row.groupKey.quantization == nil, !row.groupKey.isAsymmetric,
+                row.groupKey.kvHeads == 8, row.groupKey.headDim == 128,
+                row.groupKey.valueHeadDim == 128, row.groupKey.dtype == .bfloat16,
+                row.absoluteOffset == start, row.speculativeBase == start - 4,
+                row.baseOffset == 0, row.oldestValidPosition == 0, row.frozenHighWater == 0,
+                let window = row.windowSize, start <= window,
+                row.speculativeHeadroom >= 4, start + 4 <= row.maxLength,
+                row.table.count >= (start + 15) / 16,
+                row.decodeTableLength >= (start + 19) / 16,
+                row.reservedPages >= (start + 19) / 16 else { return nil }
+            let group = row.pool.group(row.groupKey)
+            guard let layout = group.segmentLayout,
+                Set(row.table.map { layout.segmentIndex(page: $0) }).count == 1,
+                row.table.allSatisfy({ group.isAllocatable($0) && group.refCounts[Int($0)] == 1 })
+            else { return nil }
+            picked.append(Slot(row: row, group: group, version: row.tableVersion,
+                               handles: row.table.map { group.currentHandle($0) }))
+        }
+        guard picked[0].row !== picked[1].row, picked[0].row.pool === picked[1].row.pool,
+            picked[0].group === picked[1].group
+        else { return nil }
+        slots = picked
+        self.start = start
+        self.capture = capture
+    }
+
+    package func window(_ index: Int) -> Int { slots[index].row.windowSize! }
+    package func tableLength(_ index: Int) -> Int { slots[index].row.decodeTableLength }
+
+    // Borrow only the already bound, immutable single-segment device tables.
+    // A stale or multi-segment binding declines before building either layer.
+    private var sources: [(storage: MLXArray, table: MLXArray)] = []
+
+    func bindLookupTables(_ caches: [PagedLayerCache]) -> Bool {
+        guard caches.count == 2, sources.isEmpty else { return false }
+        for i in 0 ..< 2 {
+            let s = slots[i], row = s.row
+            guard let binding = caches[i].modelAttentionSegmentTables,
+                binding.fingerprint.count == 1, binding.fingerprint[0].serial == row.serial,
+                binding.fingerprint[0].tableVersion == s.version,
+                binding.order.count == 1, let table = binding.tables,
+                table.dtype == .int32, table.size >= (start + 15) / 16,
+                let segment = s.group.segments[binding.order[0]],
+                segment.storage.dtype == .bfloat16, segment.storage.ndim == 5,
+                segment.valueOffset == segment.storage.dim(1) * 16384,
+                segment.storage.size == 2 * segment.valueOffset
+            else { return false }
+            sources.append((segment.storage, table))
+        }
+        return true
+    }
+
+    package func copyHistory(
+        _ copy: (MLXArray, MLXArray, MLXArray, Int) -> MLXArray
+    ) -> [MLXArray] {
+        var edge = slots[0].group.writeFence
+        let result = sources.enumerated().map { i, source in
+            edge = copy(source.storage, source.table, edge, i)
+            return edge
+        }
+        readFences = [edge, edge]
+        return result
+    }
+
+    package func warmScatter(keys: MLXArray, values: MLXArray) {
+        PagedSegmentTransfers.warmLookupScatter(group: slots[0].group, keys: keys, values: values)
+    }
+
+    package func publishReadEdges() {
+        slots[0].group.writeFence = readFences[0]
+    }
+
+    // Validate the entire transaction first. Both copies are already private.
+    package func check(
+        _ caches: [PagedLayerCache], recurrent: CBv2RecurrentStateEvaluation
+    ) -> CBv2LookupCheck {
+        guard caches.count >= 2 else { return .owner }
+        guard readFences.count == 2 else { return .fence }
+        guard recurrent.acceptsLookup(capture) else { return .slice }
+        var result = CBv2LookupCheck.adopted
+        for i in 0 ..< 2 {
+            let slot = slots[i], row = slot.row, g = slot.group, cache = caches[i]
+            guard cache.matchesLookup(row, group: g, slot: i), !row.isReleased else { return .owner }
+            // As in Inkling2EngineStepState, bind to the sequence. Rollback
+            // need not refresh the unused eager mirror on an unchanged bind.
+            guard cache.singleRowAbsoluteOffset == start, row.absoluteOffset == start,
+                row.speculativeBase == start, row.baseOffset == 0 else { return .offset }
+            guard !row.pool.writeValidation.isFaulted, row.frozenHighWater == 0,
+                row.tableVersion == slot.version, row.table.count == slot.handles.count,
+                row.reservedPages >= (start + 19) / 16 else { return .pages }
+            guard g.writeFence === readFences[i] else { return .fence }
+            for (j, h) in slot.handles.enumerated() {
+                guard row.table[j] == h.page, g.isValid(h), g.refCounts[Int(h.page)] == 1
+                else { return .pages }
+            }
+            if Int(cache.hostPositionOffsets[0]) != start { result = .adoptedWithDrift }
+        }
+        return result
+    }
+}
+
+extension PagedLayerCache {
+    fileprivate func matchesLookup(
+        _ row: PagedSequenceKV, group: PagedKVGroup, slot: Int
+    ) -> Bool {
+        layerIndex == slot && pagedRows.count == 1 && pagedRows[0] === row
+            && ownedGroup === group && pool === row.pool && boundSpanContext == nil
+            && cachedPositionOffsets == nil && hostPositionOffsets.count == 1
+    }
+
+    // In the actual verify's write transaction, with the normal fault,
+    // allocation, rollback and evaluation machinery. No early submission.
+    package func installLookup(keys: MLXArray, values: MLXArray) {
+        pagedRows[0].write(keys: keys, values: values)
+        refreshLookupTable()
+        retainedPrefillKV = []
+        advancePositionOffsets(by: 4)
+        recordGroupWriteFence()
+    }
+
+    // Reproduce the ordinary single-row binding after any newly allocated
+    // page, so a subsequent preview can borrow its table without an upload.
+    private func refreshLookupTable() {
+        let rows = pagedRows, singleRow = true
+        if let group = ownedGroup, let layout = group.segmentLayout {
+            let segmentTables: CBv2ModelAttentionSegmentTables
+            if let cached = modelAttentionSegmentTables,
+                cached.fingerprint.count == rows.count,
+                (singleRow
+                    ? (cached.fingerprint[0].serial == rows[0].serial
+                        && cached.fingerprint[0].tableVersion == rows[0].tableVersion)
+                    : zip(cached.fingerprint, rows).allSatisfy({
+                        $0.serial == $1.serial && $0.tableVersion == $1.tableVersion
+                    }))
+            {
+                segmentTables = cached
+            } else if singleRow, let cached = modelAttentionSegmentTables,
+                cached.fingerprint.count == 1,
+                cached.fingerprint[0].serial == rows[0].serial,
+                cached.order.count == 1,
+                cached.tables != nil,
+                case let row = rows[0],
+                case let prevCount = cached.tableCount,
+                row.table.count > prevCount,
+                row.tableVersion == cached.fingerprint[0].tableVersion + (row.table.count - prevCount),
+                case let seg0 = cached.order[0],
+                group.segments[seg0] != nil,
+                modelAttentionFlatBuffer.count >= prevCount,
+                row.table[prevCount...].allSatisfy({
+                    layout.segmentIndex(page: $0) == seg0
+                        && layout.localPage($0) < Self.modelAttentionMaximumLocalPages
+                })
+            {
+                let width = max(8, row.table.count)
+                if modelAttentionFlatBuffer.count < width {
+                    modelAttentionFlatBuffer.append(
+                        contentsOf: repeatElement(Int32(0), count: width - modelAttentionFlatBuffer.count))
+                }
+                for slot in prevCount ..< row.table.count {
+                    modelAttentionFlatBuffer[slot] = Int32(layout.localPage(row.table[slot]))
+                }
+                let tables = modelAttentionFlatBuffer.withUnsafeBufferPointer {
+                    MLXArray(UnsafeBufferPointer(rebasing: $0[0 ..< width]), [1, width])
+                }
+                segmentTables = CBv2ModelAttentionSegmentTables(
+                    fingerprint: [(row.serial, row.tableVersion)],
+                    order: cached.order, binding: cached.binding,
+                    tables: tables, tableCount: row.table.count)
+                modelAttentionSegmentTables = segmentTables
+            } else if singleRow, let firstPage = rows[0].table.first,
+                case let seg0 = layout.segmentIndex(page: firstPage),
+                group.segments[seg0] != nil,
+                rows[0].table.allSatisfy({
+                    layout.segmentIndex(page: $0) == seg0
+                        && layout.localPage($0) < Self.modelAttentionMaximumLocalPages
+                })
+            {
+                let row = rows[0], width = max(8, row.table.count)
+                if modelAttentionFlatBuffer.count < width {
+                    modelAttentionFlatBuffer.append(
+                        contentsOf: repeatElement(Int32(0), count: width - modelAttentionFlatBuffer.count))
+                }
+                for (slot, page) in row.table.enumerated() {
+                    modelAttentionFlatBuffer[slot] = Int32(layout.localPage(page))
+                }
+                for slot in row.table.count ..< width { modelAttentionFlatBuffer[slot] = 0 }
+                let tables = modelAttentionFlatBuffer.withUnsafeBufferPointer {
+                    MLXArray(UnsafeBufferPointer(rebasing: $0[0 ..< width]), [1, width])
+                }
+                segmentTables = CBv2ModelAttentionSegmentTables(
+                    fingerprint: [(row.serial, row.tableVersion)],
+                    order: [seg0], binding: [seg0: 0],
+                    tables: tables, tableCount: row.table.count)
+                modelAttentionSegmentTables = segmentTables
+            } else {
+                let fingerprint = rows.map { (serial: $0.serial, tableVersion: $0.tableVersion) }
+                var ids = Set(rows.flatMap { $0.table.map { layout.segmentIndex(page: $0) } })
+                let order = ids.sorted()
+                let binding = Dictionary(uniqueKeysWithValues: order.enumerated().map { ($1, $0) })
+                var tables: MLXArray?
+                let width = max(8, rows.map(\.table.count).max() ?? 0)
+                if !order.isEmpty && order.count <= Self.modelAttentionMaximumBindings
+                    && order.allSatisfy({ group.segments[$0] != nil }),
+                    let flat = Self.modelAttentionSegmentEntries(
+                        tables: rows.map(\.table), width: width,
+                        binding: { binding[layout.segmentIndex(page: $0)]! },
+                        localPage: { layout.localPage($0) })
+                {
+                    tables = MLXArray(flat, [rows.count, width])
+                }
+                segmentTables = CBv2ModelAttentionSegmentTables(
+                    fingerprint: fingerprint, order: order, binding: binding, tables: tables,
+                    tableCount: singleRow ? rows[0].table.count : 0)
+                modelAttentionSegmentTables = segmentTables
+            }
+        }
+    }
+}

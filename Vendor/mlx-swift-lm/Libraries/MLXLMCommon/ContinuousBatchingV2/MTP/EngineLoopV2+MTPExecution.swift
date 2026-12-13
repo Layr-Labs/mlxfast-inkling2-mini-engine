@@ -1,4 +1,4 @@
-// Derived from submission 000e11c2-83bd-4beb-b8d7-83ff5fee56c9's EngineLoopV2+MTPExecution.swift (Apache 2.0). Changed for: none; taken unchanged into terrapinelf's union entry.
+// Derived from submission 000e11c2-83bd-4beb-b8d7-83ff5fee56c9's EngineLoopV2+MTPExecution.swift (Apache 2.0). Changed to bind a validated private prefix to one verify graph.
 // EngineLoopV2+MTPExecution.swift
 //
 // MTP row classification and lazy MLX graph construction.
@@ -1401,10 +1401,41 @@ extension EngineLoopV2 {
         } else {
             siblingFlag = nil
         }
+        // A fresh lookup and the real plan remain authoritative. At this
+        // point the carry has been validated and consumed for this request.
+        var lookupPrefix: (any CBv2MTPLookupPrefix)?
+        if let carry = verifyRows.first?.carry, let p = carry.preview {
+            if !skippedDrafter || batch != 1 || k != 3 || !mtp.usesBurstDepth
+                || nativeShutdownState != nil || siblingFlag != nil || rowMetadata[0].freeSpan != nil
+                || verifyRows[0].count != 4 || verifyRows[0].rec.request.positionState != nil
+                || verifyRows[0].rec.cancelRequested || verifyRows[0].rec.isPaused
+            {
+                CBv2LookupCheck.plan.report()
+            } else if rowLimit !== Self.mtpLookupRowLimit {
+                CBv2LookupCheck.mask.report()
+            } else if let state = rowMetadata[0].assistantState,
+                p.request == ObjectIdentifier(verifyRows[0].rec), p.assistant == ObjectIdentifier(state)
+            {
+                if p.offset != carry.kvOffset || p.offset != verifyRows[0].start {
+                    CBv2LookupCheck.offset.report()
+                } else if let proposal = lookupProposal, proposal.count == 3,
+                    p.ids[0] == seedTokens[0], p.ids[1] == proposal[0],
+                    p.ids[2] == proposal[1], p.ids[3] == proposal[2]
+                {
+                    lookupPrefix = p.prefix
+                } else {
+                    CBv2LookupCheck.ids.report()
+                }
+            } else {
+                CBv2LookupCheck.owner.report()
+            }
+        }
         let target = try CBv2MTPSiblingVerifyFlag.$current.withValue(siblingFlag.map { .init($0) }) {
             try CBv2MTPVerificationRowLimit.$current.withValue(rowLimit.map { .init($0) }) {
-                try mtpBuildTargetVerification(
-                    columns: targetColumns, draftBlock: blockDraftIDs, rows: verifyRows, driver: mtp)
+                try CBv2MTPLookupScope.withPrefix(lookupPrefix) {
+                    try mtpBuildTargetVerification(
+                        columns: targetColumns, draftBlock: blockDraftIDs, rows: verifyRows, driver: mtp)
+                }
             }
         }
         cacheInnerState.append(contentsOf: target.cacheInnerState)
@@ -1607,6 +1638,22 @@ extension EngineLoopV2 {
                     GPU.withCommandBufferLimits(limits) { eval(targets) }
                 } else {
                     eval(targets)
+                }
+                // Use the engine's two real four-row warm verifies, with
+                // opposite next router slots, while their captures are live.
+                if depth == 3, mtp.usesBurstDepth, Self.mtpLookupSpecMode == 2,
+                    Self.mtpPostVerifySpeculationEnabled, storageRows.count >= 2,
+                    let projector = mtp.drafter as? any CBv2MTPLookupProjecting,
+                    let history = CBv2LookupHistory(
+                        rows: storageRows, state: recState, start: storageRows[0].absoluteOffset),
+                    let a = caches[0] as? PagedLayerCache, let b = caches[1] as? PagedLayerCache,
+                    history.bindLookupTables([a, b])
+                {
+                    CBv2MTPVerificationRowLimit.$current.withValue(
+                        .init(Self.mtpLookupRowLimit)
+                    ) {
+                        projector.warmLookup(history: history)
+                    }
                 }
                 try? ev.rollback()
                 if pass == 0 {

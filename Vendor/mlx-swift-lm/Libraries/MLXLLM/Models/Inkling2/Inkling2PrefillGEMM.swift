@@ -70,6 +70,8 @@ enum Inkling2PrefillGEMM {
         name: "pp_64x128_2x4", bm: 64, bn: 128, bk: 32, wm: 2, wn: 4, swizMax: 2)
     private static let pp64x64 = FastConfig(
         name: "pp_64x64_2x2", bm: 64, bn: 64, bk: 32, wm: 2, wn: 2, swizMax: 3)
+    private static let pp64x64Tall = FastConfig(
+        name: "pp_64x64_1x2_m4", bm: 64, bn: 64, bk: 32, wm: 1, wn: 2, swizMax: 3)
     private static let pp32x128 = FastConfig(
         name: "pp_32x128_1x4", bm: 32, bn: 128, bk: 32, wm: 1, wn: 4, swizMax: 3)
     private static let pp32x64 = FastConfig(
@@ -122,7 +124,8 @@ enum Inkling2PrefillGEMM {
         ) {
             let span = 1 << swiz
             let gx = (tilesN * span) * config.threads, gy = (tilesM + span - 1) / span
-            return ppFastKernel.prepare(
+            let kernel = config == pp64x64Tall ? ppTallKernel : ppFastKernel
+            return kernel.prepare(
                 template: [
                     ("T", xFlat.dtype), ("N", n), ("K", k), ("SWIZ", swiz),
                     ("WM", config.wm), ("WN", config.wn),
@@ -160,7 +163,11 @@ enum Inkling2PrefillGEMM {
                     : (Inkling2PrefillGEMM.all64Enabled
                         ? Inkling2PrefillGEMM.pp64x64
                         : Inkling2PrefillGEMM.pp32x128))
-            guard let cfg = candidate, k % cfg.bk == 0 else { return nil }
+            guard let selected = candidate, k % selected.bk == 0 else { return nil }
+            // Leave the small-N split-K path, output projection and explicit overrides alone.
+            let tall = !Inkling2PrefillGEMM.envFastConfig.forced && selected == Inkling2PrefillGEMM.pp64x64
+                && dtype == .bfloat16 && k == 2304 && n > 1024 && n % selected.bn == 0
+            let cfg = tall ? Inkling2PrefillGEMM.pp64x64Tall : selected
             let xSynth = sin((MLXArray(0 ..< (benchM * k)).asType(.float32) * Float(0.0017)) - Float(0.4))
                 .asType(dtype).reshaped(benchM, k)
             eval(xSynth, w)
@@ -997,6 +1004,81 @@ dg::mma<T>(c00, c01, a0, b1_0, b1_1);
 dg::mma<T>(c10, c11, a1, b1_0, b1_1);
 dg::store_frag16x32<T, N, ALIGN_M, ALIGN_N>(y, M, r0, c0, fc, c00, c01);
 dg::store_frag16x32<T, N, ALIGN_M, ALIGN_N>(y, M, r0 + 16, c0, fc, c10, c11);
+"""#,
+        header: header, ensureRowContiguous: true)
+
+    // Regular BF16 input projections. Each SIMD group reuses one weight pair
+    // across four 16-row fragments. Keep the original two-stage K pipeline.
+    private static let ppTallKernel = MLXFast.metalKernel(
+        name: "inkling2_prefill_gemm_pp64x64_m4",
+        inputNames: ["x", "w"], outputNames: ["y"],
+        source: #"""
+const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+const int M = int(x_shape[0]);
+const int ty = (SWIZ > 0) ? ((int(threadgroup_position_in_grid.y) << SWIZ) + (int(threadgroup_position_in_grid.x) & ((1 << SWIZ) - 1))) : int(threadgroup_position_in_grid.y);
+const int tx = (SWIZ > 0) ? (int(threadgroup_position_in_grid.x) >> SWIZ) : int(threadgroup_position_in_grid.x);
+const int r0 = ty * (WM * 64) + (int(sg) / WN) * 64, c0 = tx * (WN * 32) + (int(sg) % WN) * 32;
+if (r0 >= M || c0 >= N) return;
+const short2 fc = dg::coord(lane);
+const device T* ap = ALIGN_M ? (x + size_t(r0 + int(fc.y)) * K + int(fc.x)) : (x + size_t(r0) * K + int(fc.x));
+const int ao0 = ALIGN_M ? 0 : (min(r0 + int(fc.y), M - 1) - r0) * K;
+const int ao1 = ALIGN_M ? 8 * K : (min(r0 + int(fc.y) + 8, M - 1) - r0) * K;
+const int ao2 = ALIGN_M ? 16 * K : (min(r0 + int(fc.y) + 16, M - 1) - r0) * K;
+const int ao3 = ALIGN_M ? 24 * K : (min(r0 + int(fc.y) + 24, M - 1) - r0) * K;
+const int ao4 = ALIGN_M ? 32 * K : (min(r0 + int(fc.y) + 32, M - 1) - r0) * K;
+const int ao5 = ALIGN_M ? 40 * K : (min(r0 + int(fc.y) + 40, M - 1) - r0) * K;
+const int ao6 = ALIGN_M ? 48 * K : (min(r0 + int(fc.y) + 48, M - 1) - r0) * K;
+const int ao7 = ALIGN_M ? 56 * K : (min(r0 + int(fc.y) + 56, M - 1) - r0) * K;
+const device T* bp = ALIGN_N ? (w + size_t(c0 + int(fc.y)) * K + int(fc.x)) : (w + size_t(c0) * K + int(fc.x));
+const int bo0 = ALIGN_N ? 0 : (min(c0 + int(fc.y), N - 1) - c0) * K;
+const int bo1 = ALIGN_N ? 8 * K : (min(c0 + int(fc.y) + 8, N - 1) - c0) * K;
+const int bo2 = ALIGN_N ? 16 * K : (min(c0 + int(fc.y) + 16, N - 1) - c0) * K;
+const int bo3 = ALIGN_N ? 24 * K : (min(c0 + int(fc.y) + 24, N - 1) - c0) * K;
+vec<float, 8> c00 = 0.0f, c01 = 0.0f, c10 = 0.0f, c11 = 0.0f;
+vec<float, 8> c20 = 0.0f, c21 = 0.0f, c30 = 0.0f, c31 = 0.0f;
+vec<T, 8> a0, a1, a2, a3, b0_0, b0_1, b1_0, b1_1;
+dg::load_pair(a0, a1, ap, ao0, ao1, ao2, ao3);
+dg::load_pair(a2, a3, ap, ao4, ao5, ao6, ao7);
+dg::load_pair(b0_0, b0_1, bp, bo0, bo1, bo2, bo3);
+_Pragma("clang loop unroll(disable)")
+for (int k0 = 0; k0 < K - 32; k0 += 32) {
+    dg::load_pair(b1_0, b1_1, bp + 16, bo0, bo1, bo2, bo3);
+    dg::mma<T>(c00, c01, a0, b0_0, b0_1);
+    dg::load_frag(a0, ap + 16, ao0, ao1);
+    dg::mma<T>(c10, c11, a1, b0_0, b0_1);
+    dg::load_frag(a1, ap + 16, ao2, ao3);
+    dg::mma<T>(c20, c21, a2, b0_0, b0_1);
+    dg::load_frag(a2, ap + 16, ao4, ao5);
+    dg::mma<T>(c30, c31, a3, b0_0, b0_1);
+    dg::load_frag(a3, ap + 16, ao6, ao7);
+    ap += 32; bp += 32;
+    dg::load_pair(b0_0, b0_1, bp, bo0, bo1, bo2, bo3);
+    dg::mma<T>(c00, c01, a0, b1_0, b1_1);
+    dg::load_frag(a0, ap, ao0, ao1);
+    dg::mma<T>(c10, c11, a1, b1_0, b1_1);
+    dg::load_frag(a1, ap, ao2, ao3);
+    dg::mma<T>(c20, c21, a2, b1_0, b1_1);
+    dg::load_frag(a2, ap, ao4, ao5);
+    dg::mma<T>(c30, c31, a3, b1_0, b1_1);
+    dg::load_frag(a3, ap, ao6, ao7);
+}
+dg::load_pair(b1_0, b1_1, bp + 16, bo0, bo1, bo2, bo3);
+dg::mma<T>(c00, c01, a0, b0_0, b0_1);
+dg::load_frag(a0, ap + 16, ao0, ao1);
+dg::mma<T>(c10, c11, a1, b0_0, b0_1);
+dg::load_frag(a1, ap + 16, ao2, ao3);
+dg::mma<T>(c20, c21, a2, b0_0, b0_1);
+dg::load_frag(a2, ap + 16, ao4, ao5);
+dg::mma<T>(c30, c31, a3, b0_0, b0_1);
+dg::load_frag(a3, ap + 16, ao6, ao7);
+dg::mma<T>(c00, c01, a0, b1_0, b1_1);
+dg::mma<T>(c10, c11, a1, b1_0, b1_1);
+dg::mma<T>(c20, c21, a2, b1_0, b1_1);
+dg::mma<T>(c30, c31, a3, b1_0, b1_1);
+dg::store_frag16x32<T, N, ALIGN_M, ALIGN_N>(y, M, r0, c0, fc, c00, c01);
+dg::store_frag16x32<T, N, ALIGN_M, ALIGN_N>(y, M, r0 + 16, c0, fc, c10, c11);
+dg::store_frag16x32<T, N, ALIGN_M, ALIGN_N>(y, M, r0 + 32, c0, fc, c20, c21);
+dg::store_frag16x32<T, N, ALIGN_M, ALIGN_N>(y, M, r0 + 48, c0, fc, c30, c31);
 """#,
         header: header, ensureRowContiguous: true)
 

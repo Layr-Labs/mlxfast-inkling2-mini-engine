@@ -200,6 +200,35 @@ final class Inkling2EngineStepState: Inkling2StepState {
         }
     }
 
+    // No cache or recurrent bindings. The two pre-filled slots are immutable
+    // inputs for the private specialization of decoderLayer.
+    init(configuration: Inkling2TextConfiguration, history: CBv2LookupHistory,
+         core: Inkling2KernelAttentionCore) {
+        self.configuration = configuration
+        self.core = core
+        dtype = .bfloat16
+        caches = []
+        kvCaches = []
+        pagedCaches = nil
+        recurrentState = []
+        hasCustomPositionIds = false
+        isLongPrefill = false
+        capturesPositions = true
+        rowOffsets = [history.start]
+        let o = Int32(history.start)
+        positions = MLXArray([o, o + 1, o + 2, o + 3], [1, 4])
+        gatheredSlots = (0 ..< 2).map { index in
+            let (conv, ssm) = history.capture.previous(index)
+            let (post, mlp) = split(ssm, axis: -1)
+            return PackedConvSlot(conv: conv, postAttention: post, postMLP: mlp)
+        }
+    }
+
+    func stageLookup(slot: Int, conv: MLXArray, ssm: MLXArray) {
+        pendingFlushSlots.append(slot)
+        stagePackedConvStates(slot: slot, conv: conv, ssm: ssm, length: 4)
+    }
+
     func packedConvStates(slot: Int) -> PackedConvSlot {
         if let cached = gatheredSlots[slot] { return cached }
         let k = configuration.convKernelSize - 1

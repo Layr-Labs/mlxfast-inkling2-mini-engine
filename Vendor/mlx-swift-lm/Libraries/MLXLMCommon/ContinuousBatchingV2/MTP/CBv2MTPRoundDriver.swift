@@ -73,6 +73,59 @@ struct CBv2MTPCarry {
     /// `rec.numComputedTokens` at capture (== the row's KV absoluteOffset,
     /// the round anchor).
     let kvOffset: Int
+    var preview: CBv2MTPLookupPreview? = nil
+}
+
+/// Owned first by one in-flight round, then by its single-use validated carry.
+/// Predictions never enter the lookup index, sampler or assistant history.
+final class CBv2MTPLookupPreview {
+    let request: ObjectIdentifier
+    let assistant: ObjectIdentifier
+    let offset: Int
+    let ids: [Int32]
+    let prefix: any CBv2MTPLookupPrefix
+
+    init(_ rec: CBv2ScheduledRequest, _ state: any CBv2MTPRequestState,
+         ids: [Int32], prefix: any CBv2MTPLookupPrefix) {
+        request = ObjectIdentifier(rec)
+        assistant = ObjectIdentifier(state)
+        offset = rec.numComputedTokens
+        self.ids = ids
+        self.prefix = prefix
+    }
+
+    func afterAcceptance(_ full: Bool) -> CBv2MTPLookupPreview? {
+        guard full else {
+            CBv2LookupCheck.partial.report()
+            return nil
+        }
+        return self
+    }
+
+    // Mirror the default longest, most recent match with three available
+    // continuations. Extend periodically if the copy overlaps the suffix.
+    static func predict(_ tokens: [Int]) -> [Int32]? {
+        let end = tokens.count
+        guard end >= 8 else { return nil }
+        let cap = min(end - 4, 16)
+        var best = 3, distance = 0
+        for d in 3...(end - 4) {
+            let bound = min(cap, end - d)
+            if bound <= best { break }
+            if tokens[end - d - 1] != tokens[end - 1] { continue }
+            var n = 1
+            while n < bound && tokens[end - d - n - 1] == tokens[end - n - 1] { n += 1 }
+            if n > best { best = n; distance = d }
+        }
+        guard distance > 0 else { return nil }
+        var ids: [Int32] = []
+        ids.reserveCapacity(4)
+        for j in 3...6 {
+            guard let token = Int32(exactly: tokens[end - distance + j % distance]) else { return nil }
+            ids.append(token)
+        }
+        return ids
+    }
 }
 
 /// Next round's `draftBlock` launched at the top of `finalizeMTPRound`.
@@ -186,6 +239,7 @@ final class CBv2MTPRoundInFlight {
 
     /// nil when this round only seeded (no row had a valid carry yet).
     let verify: Verify?
+    var lookupPreview: CBv2MTPLookupPreview?
     /// Seed rows: (request, row index into seedHidden/seedPolicyTopTwoValues).
     /// The opt-in media fallback compacts these to REAL hidden-producing text
     /// rows; ordinary legacy cohorts retain their original decode indices. Their
@@ -785,6 +839,7 @@ final class CBv2MTPRoundDriver {
         guard let carry = carries[rec.id] else { return .none }
         guard carryMatches(carry, rec: rec) else {
             if prelaunchedDraft?.rowIDs.contains(rec.id) == true { discardPrelaunchedDraft() }
+            if carry.preview != nil { CBv2LookupCheck.plan.report() }
             carries.removeValue(forKey: rec.id)
             return .stale
         }
@@ -818,7 +873,7 @@ final class CBv2MTPRoundDriver {
         id: CBv2RequestID, token: Int, hidden: MLXArray,
         shortlist: MLXArray? = nil, previousTopTwoMargin: Double? = nil,
         needsHistoryTransition: Bool = false,
-        tokensCount: Int, kvOffset: Int
+        tokensCount: Int, kvOffset: Int, preview: CBv2MTPLookupPreview? = nil
     ) {
         guard !targetOnlyMediaRequests.contains(id) else { return }
         if tracksPersistentHistory,
@@ -831,7 +886,7 @@ final class CBv2MTPRoundDriver {
             token: token, hidden: hidden, shortlist: shortlist,
             previousTopTwoMargin: previousTopTwoMargin,
             needsHistoryTransition: needsHistoryTransition,
-            tokensCount: tokensCount, kvOffset: kvOffset)
+            tokensCount: tokensCount, kvOffset: kvOffset, preview: preview)
         if let observer = carryStoredObserverForTesting {
             observer(
                 .init(

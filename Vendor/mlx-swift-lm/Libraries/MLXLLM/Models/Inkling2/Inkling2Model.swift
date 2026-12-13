@@ -50,6 +50,13 @@ private final class Inkling2PreparedModelCell: @unchecked Sendable {
     private var current: Snapshot?
     func invalidate() { lock.withLock { current = nil } }
 
+    var firstTwo: [Inkling2Kernels.PreparedLayer]? {
+        lock.withLock {
+            guard let layers = current?.layers, layers.count >= 2, let a = layers[0], let b = layers[1] else { return nil }
+            return [a, b]
+        }
+    }
+
     func snapshot(for model: Inkling2TextModel, dtype: DType, hidden: Int) -> Snapshot {
         let mq = model.messageInput.query
         if let s = lock.withLock({ current }), s.dtype == dtype, s.hidden == hidden, s.messageQuerySrc === mq { return s }
@@ -105,6 +112,8 @@ public final class Inkling2TextModel: Module {
         return try super.update(
             parameters: parameters, verify: verify, path: path, modulePath: modulePath)
     }
+
+    fileprivate var lookupLayers: [Inkling2Kernels.PreparedLayer]? { _prepared.firstTwo }
 
     /// Normed token embeddings in the model dtype.
     public func embed(_ tokens: MLXArray) -> MLXArray {
@@ -281,7 +290,27 @@ public final class Inkling2TextModel: Module {
             }
         }
 
-        for layer in 0 ..< c.loop.coreStart { run(layer, pass: 0, messages: nil) }
+        if nextFlush == 2, stepCtx?.rows == 4, stepCtx?.b == 1, visitOutput == nil,
+            let prefix = CBv2MTPLookupScope.current as? Inkling2LookupPrefix,
+            let engine, let preparedLayers,
+            prefix.adopt(self, engine, prepared: preparedLayers, stride: flushStride)
+        {
+            for (j, dst) in prefix.visits.enumerated() {
+                if capture.contains(j) { captured[j] = dst.input }
+                if layers[j].isBlockBoundary { blocks.append(dst.input) }
+            }
+            hidden = prefix.hidden
+            visit = 2
+            // Send the two scatters with the first real continuation layer.
+            // Stream the next two, then restore the stock 8,14,... boundaries.
+            nextFlush = 3
+            run(2, pass: 0, messages: nil)
+            nextFlush = 5
+            run(3, pass: 0, messages: nil)
+            run(4, pass: 0, messages: nil)
+            nextFlush = 8
+        }
+        for layer in visit ..< c.loop.coreStart { run(layer, pass: 0, messages: nil) }
         let preLoopHidden = hidden
         let preLoopBlocks = blocks
         for layer in c.loop.coreStart ..< c.loop.coreEnd { run(layer, pass: 0, messages: nil) }
@@ -696,5 +725,179 @@ public enum Inkling2Checkpoint {
             }
         }
         return out
+    }
+}
+
+/// Owned only by the producing verify and its full-accept, single-use carry.
+private final class Inkling2LookupPrefix: CBv2MTPLookupPrefix, @unchecked Sendable {
+    let owner: Inkling2TextModel
+    let history: CBv2LookupHistory
+    let embedding, norm, limit, hidden: MLXArray
+    let visits: [Inkling2LookupVisit]
+    let roots: [MLXArray]
+    let stride: Int
+    private(set) var decision: CBv2LookupCheck = .plan
+
+    init?(_ target: Inkling2Model, ids: [Int32], history: CBv2LookupHistory, workspace: Inkling2LookupWorkspace) {
+        let model = target.model, c = model.configuration
+        guard ids.count == 4, ids.allSatisfy({ $0 >= 0 && Int($0) < model.embedding.weight.dim(0) }),
+            let limit = CBv2MTPVerificationRowLimit.current?.array,
+            !Inkling2PrefillStep.active, Inkling2Diagnostics.section == nil,
+            Inkling2StageFusion.active, Inkling2StageFusion.rmsNormCastFuseEnabled,
+            Inkling2Kernels.fusedLayerActive, Inkling2PagedAttention.fusedAttnPrepActive,
+            let core = target.pagedAttentionCore as? Inkling2KernelAttentionCore,
+            model.embedding.weight.dtype == .bfloat16, target.activationDType == .bfloat16,
+            c.loop.coreStart >= 5, c.hiddenSize == 2304, c.headDim == 128,
+            c.attentionHeads == 24, c.kvHeads == 8, c.convKernelSize == 4,
+            let plan = Inkling2EarlySubmit.plan(length: 4, prefill: false, rowExact: true),
+            plan.first == 2, plan.stride == 6, let prepared = model.lookupLayers
+        else { return nil }
+
+        let state = Inkling2EngineStepState(configuration: c, history: history, core: core)
+        var x = model.embed(MLXArray(ids, [1, 4]))
+        guard let step = Inkling2Kernels.StepContext(inputs: x, state: state) else { return nil }
+        for j in 0 ..< 2 {
+            let layer = model.layers[j]
+            guard !layer.isFull, layer.attention.window == history.window(j),
+                c.slot(layer: j, pass: 0) == j, prepared[j].convKernel == 4,
+                prepared[j].matches(layer, dtype: .bfloat16, hidden: c.hiddenSize) else { return nil }
+        }
+
+        let copies = history.copyHistory { storage, pages, previous, j in
+            let work = workspace.visits[j]
+            let padded = ((history.start + 19) / 16) * 16
+            return Inkling2LookupWorkspace.gather(
+                [storage, pages, state.positions, previous, work.released, work.segment],
+                grid: (16, 8, padded), threadGroup: (16, 8, 1),
+                outputShapes: [[1]], outputDTypes: [.int32])[0]
+        }
+        guard copies.count == 2 else { return nil }
+        var stages: [Inkling2LookupVisit] = [], outputs: [MLXArray] = [], blocks: [MLXArray] = []
+        for j in 0 ..< 2 {
+            let layer = model.layers[j]
+            guard let route = Inkling2Kernels.lookupRoute(layer.mlp.router) else { return nil }
+            let dst = Inkling2LookupVisit(
+                layer: prepared[j], input: x, history: history, index: j, readEdge: copies[j],
+                workspace: workspace, route: route, positions: state.positions)
+            guard let y = Inkling2Kernels.decoderLayer(
+                layer, prepared: prepared[j], x, blocks: blocks, flatMessages: nil,
+                messages: nil, slot: j, state: state, step: step, destination: dst),
+                let released = dst.released, dst.plan != nil,
+                let (k, v) = dst.kv, let (conv, ssm) = dst.recurrent,
+                k.shape == [8, 4, 128], v.shape == k.shape,
+                conv.shape == [4, 3, 2048], ssm.shape == [4, 3, 4608],
+                k.dtype == .bfloat16, v.dtype == .bfloat16,
+                conv.dtype == .bfloat16, ssm.dtype == .bfloat16 else { return nil }
+            if layer.isBlockBoundary { blocks.append(x) }
+            stages.append(dst)
+            outputs += [k, v, conv, ssm, released]
+            x = y
+        }
+        owner = model
+        self.history = history
+        self.limit = limit
+        embedding = model.embedding.weight
+        norm = model.embeddingNorm.weight
+        visits = stages
+        hidden = x
+        roots = [x] + outputs
+        stride = plan.stride
+    }
+
+    func publishReuseEdges() {
+        for dst in visits { dst.scratch.released = dst.released! }
+    }
+
+    // Validate all state before allowing either slot to publish. No recovery
+    // via the old path once a real transaction has begun writing.
+    func adopt(_ model: Inkling2TextModel, _ engine: Inkling2EngineStepState,
+               prepared: [Inkling2Kernels.PreparedLayer?], stride: Int) -> Bool {
+        guard self.stride == stride, engine.capturesPositions, engine.dtype == .bfloat16,
+            !engine.hasCustomPositionIds, engine.core is Inkling2KernelAttentionCore,
+            engine.recurrentState.count == 1, engine.stagedRoots.isEmpty else { return false }
+        guard limit === CBv2MTPVerificationRowLimit.current?.array else { decision = .mask; return false }
+        guard engine.rowOffsets == [history.start] else { decision = .offset; return false }
+        guard owner === model, embedding === model.embedding.weight, norm === model.embeddingNorm.weight,
+            let pages = engine.caches as? [PagedLayerCache], prepared.count >= visits.count
+        else { decision = .owner; return false }
+        for (j, dst) in visits.enumerated() {
+            guard prepared[j] === dst.layer, model.layers[j].attention.window == history.window(j),
+                dst.layer.matches(model.layers[j], dtype: .bfloat16, hidden: 2304)
+            else { decision = .owner; return false }
+        }
+        decision = history.check(pages, recurrent: engine.recurrentState[0])
+        guard decision == .adopted || decision == .adoptedWithDrift else { return false }
+        guard Inkling2Kernels.commitRoutes(visits[0].route, visits[1].route) else {
+            decision = .router
+            return false
+        }
+        for (j, dst) in visits.enumerated() {
+            dst.plan!.publish()
+            let (keys, values) = dst.kv!, (conv, ssm) = dst.recurrent!
+            pages[j].installLookup(keys: keys, values: values)
+            engine.stageLookup(slot: j, conv: conv, ssm: ssm)
+            if let (ids, rows) = dst.expertIDs { dst.layer.recordExpertIds(ids, liveRows: rows, slot: j) }
+        }
+        return true
+    }
+}
+
+extension Inkling2DSparkDrafter: CBv2MTPLookupProjecting {
+    // One writer for graph construction through submission. Reuse only on
+    // the same stream, ordered by the two device-side release edges. A busy
+    // or unwarmed drafter simply declines. No lease is held until adoption.
+    package func takeLookupWorkspace() -> (any CBv2LookupWorkspace)? {
+        guard lookupStorage.lock.try() else { return nil }
+        guard let w = lookupStorage.ready, w.warmSlots == [3, 3],
+            w.stream === MLX.Stream.defaultStream else {
+            lookupStorage.lock.unlock()
+            return nil
+        }
+        return w
+    }
+
+    package func returnLookupWorkspace() {
+        lookupStorage.lock.unlock()
+    }
+
+    package func warmLookup(history: CBv2LookupHistory) {
+        lookupStorage.lock.lock()
+        defer { lookupStorage.lock.unlock() }
+        guard let target = target as? Inkling2Model else { return }
+        let workspace = lookupStorage.ready ?? Inkling2LookupWorkspace()
+        guard workspace.stream === MLX.Stream.defaultStream, workspace.warmSlots != [3, 3] else { return }
+        let warm = Inkling2RowExact.$active.withValue(true) {
+            Inkling2RowExact.withPrefill(blockRows: target.invariantPrefillBlockRows) {
+                Inkling2LookupPrefix(target, ids: [1, 2, 3, 4], history: history, workspace: workspace)
+            }
+        }
+        guard let warm else { return }
+        history.publishReadEdges()
+        warm.publishReuseEdges()
+        eval(warm.roots)
+        for (i, dst) in warm.visits.enumerated() {
+            workspace.warmSlots[i] |= 1 << dst.route.slot
+        }
+        if workspace.warmSlots == [3, 3], let kv = warm.visits[0].kv {
+            history.warmScatter(keys: kv.0, values: kv.1)
+        }
+        lookupStorage.ready = workspace
+    }
+
+    package func lookupPrefix(
+        ids: [Int32], history: CBv2LookupHistory, state: any CBv2MTPRequestState,
+        workspace raw: any CBv2LookupWorkspace
+    ) -> (any CBv2MTPLookupPrefix)? {
+        guard let workspace = raw as? Inkling2LookupWorkspace, workspace.warmSlots == [3, 3],
+            workspace.stream === MLX.Stream.defaultStream,
+            let s = state as? State, s.owner == ObjectIdentifier(self), !s.released,
+            s.stagedInputCount == 3, !s.pending.isEmpty, s.speculation == nil,
+            let target = target as? Inkling2Model
+        else { return nil }
+        return Inkling2RowExact.$active.withValue(true) {
+            Inkling2RowExact.withPrefill(blockRows: target.invariantPrefillBlockRows) {
+                Inkling2LookupPrefix(target, ids: ids, history: history, workspace: workspace)
+            }
+        }
     }
 }
