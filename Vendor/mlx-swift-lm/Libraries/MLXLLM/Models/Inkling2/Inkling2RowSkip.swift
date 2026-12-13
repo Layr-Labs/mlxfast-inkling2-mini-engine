@@ -32,6 +32,20 @@ enum Inkling2RowSkip {
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ROW_SKIP_EARLY_EXIT"] != "0"
     static var threshold: Float { threshold2 }
 
+    /// One immutable previous W3 result and this verification's device token view.
+    /// Layout: branch, bin (0 means unobserved), A/B/C, pA/pAC/pB, two
+    /// triples of (count, sum of linear residuals, sum of sibling residuals).
+    struct Feedback {
+        static let words = 14
+        let history: MLXArray
+        let votes: MLXArray
+    }
+
+    static var initialFeedback: Feedback? {
+        guard Inkling2SiblingVerify.feedbackEnabled && Inkling2Kernels.fusedLayerActive else { return nil }
+        return constants.emptyFeedback
+    }
+
     private final class Constants: @unchecked Sendable {
         let one = MLXArray([Float(1)])
         let oneRow = MLXArray([Int32(1)])
@@ -40,7 +54,13 @@ enum Inkling2RowSkip {
         let five = MLXArray([Int32(5)])
         let unlimited = MLXArray([Int32(1 << 20)])
         let emptySibling = MLXArray([Int32(-1), Int32(0)])
-        init() { eval(one, oneRow, three, four, five, unlimited, emptySibling) }
+        let emptyFeedback = Feedback(
+            history: MLXArray([Int32](repeating: 0, count: Feedback.words)),
+            votes: MLXArray([Int32(-1), -1, -1], [1, 3]))
+        init() {
+            eval(one, oneRow, three, four, five, unlimited, emptySibling,
+                 emptyFeedback.history, emptyFeedback.votes)
+        }
     }
     private static let constants = Constants()
     static var one: MLXArray { constants.one }

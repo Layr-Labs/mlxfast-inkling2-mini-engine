@@ -3123,6 +3123,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
     }
 
     private struct StripLayer {
+        let index: Int
         let up, down: Bank
         let gu, gd: RegNaxBank
         let caps, factors: MLXArray
@@ -3132,6 +3133,96 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
     private struct StripInput {
         let x, indices, weights: MLXArray
         let rows: Int
+    }
+
+    /// One load-time pass. Neither the execution order of the model nor the
+    /// number of times a physical bank may be installed depends on its weight.
+    private final class StripSweep {
+        let model: Inkling2Model
+        let order: [Int]
+        let physical: Bool
+        let trace: Bool
+        var active = false
+        var deadline: UInt64 = .max
+        var expired = false
+        var memoryStop = false
+        var checked = [Int]()
+        var attempted = 0, accepted = 0, padding = 0
+        var tail = Set<Int>(), tested = Set<Int>(), installed = Set<Int>()
+        var slow = Set<Int>(), mismatched = Set<Int>()
+
+        init(_ model: Inkling2Model) {
+            self.model = model
+            let env = ProcessInfo.processInfo.environment
+            let baseline = env["DARKBLOOM_INKLING2_PREFILL_STRIP_ORDER"]?.lowercased() == "physical"
+            physical = baseline
+            trace = env["DARKBLOOM_INKLING2_PREFILL_STRIP_TRACE"] == "1"
+            let config = model.model.configuration
+            let indices = Array(model.model.layers.indices)
+            func visits(_ i: Int) -> Int { config.isLoopLayer(i) ? config.loop.passes : 1 }
+            order = baseline ? indices : indices.sorted {
+                let a = visits($0), b = visits($1)
+                return a == b ? $0 < $1 : a > b
+            }
+        }
+
+        func inTime() -> Bool {
+            if deadline == .max || DispatchTime.now().uptimeNanoseconds < deadline { return true }
+            expired = true
+            return false
+        }
+
+        func ready(_ limit: Int) -> Bool {
+            guard inTime() else { return false }
+            guard Memory.activeMemory + (1 << 30) < limit else { memoryStop = true; return false }
+            return true
+        }
+
+        func shouldTryTail(_ batch: [StripLayer]) -> Bool {
+            if trace { tail.formUnion(batch.map(\.index)) }
+            return !physical && !batch.isEmpty
+        }
+
+        // Keep only indices after checkStrip. In particular do not retain a
+        // rejected wide-scale allocation or the pre-installation bank objects.
+        // A filler always runs its *current* plan in both measurement arms.
+        func fixedPeers(for batch: [StripLayer]) -> [StripLayer]? {
+            if batch.count == 4 { return [] }
+            guard !physical, (1 ... 3).contains(batch.count) else { return nil }
+            var used = Set(batch.map(\.index))
+            guard used.count == batch.count else { return nil }
+            var peers = [StripLayer]()
+            for i in checked where used.insert(i).inserted {
+                let m = model.model.layers[i].mlp
+                guard let up = Bank(m.experts.gateUp), let dn = Bank(m.experts.down),
+                    let gu = Inkling2MoEPrefill.regNaxLookup(up.weight),
+                    let gd = Inkling2MoEPrefill.regNaxLookup(dn.weight),
+                    (gu.wideScales != nil) == (gd.wideScales != nil),
+                    gu.useTriple == gd.useTriple, gu.directHalf == gd.directHalf, gu.pair3 == gd.pair3
+                else { continue }
+                let c = Inkling2MoEPrefill.constants
+                peers.append(StripLayer(index: i, up: up, down: dn, gu: gu, gd: gd,
+                    caps: c.caps(m.gateSoftcap, m.upSoftcap),
+                    factors: c.activationFactors(m.gateSoftcap, m.upSoftcap),
+                    upScales: gu.wideScales ?? c.bytes, downScales: gd.wideScales ?? c.bytes))
+                if batch.count + peers.count == 4 { return peers }
+            }
+            return nil
+        }
+
+        func report(_ stage: String) {
+            guard trace else { return }
+            let core = installed.filter { model.model.configuration.isLoopLayer($0) }
+            let dropped = tail.subtracting(tested)
+            let line = "[moe-strip] stage=\(stage) order=\(physical ? "physical" : "visits")"
+                + " active=\(active) attempted=\(attempted) adopted=\(accepted)"
+                + " deadline=\(expired) memory=\(memoryStop) dropped=\(dropped.count)"
+                + " residual=\(tail.sorted()) omitted=\(dropped.sorted()) fillers=\(padding)"
+                + " checked=\(Set(checked).sorted()) tested=\(tested.sorted())"
+                + " installed=\(installed.sorted()) core=\(core.sorted())"
+                + " timingRejected=\(slow.subtracting(installed).sorted()) mismatch=\(mismatched.sorted())\n"
+            FileHandle.standardError.write(Data(line.utf8))
+        }
     }
 
     private static func stripInput(
@@ -3228,10 +3319,15 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
 
     // Use four distinct physical layers per observation. Include grouping,
     // projections and ordinary weighted combination in both dependent chains.
-    private static func selectStrips(_ layers: [StripLayer], samples: [StripInput], triple: Bool = false,
-        direct: Bool = false, priorWide: Bool = false, adaptive: Bool = false, pair3: Bool = false,
-        deadline: UInt64 = .max) -> Bool {
-        guard layers.count == 4 else { return false }
+    private static func selectStrips(_ layers: [StripLayer], sweep: StripSweep, samples: [StripInput],
+        triple: Bool = false, direct: Bool = false, priorWide: Bool = false, adaptive: Bool = false,
+        pair3: Bool = false) -> Bool {
+        guard let fixed = sweep.fixedPeers(for: layers), layers.count + fixed.count == 4 else { return false }
+        if sweep.trace {
+            sweep.attempted += 1
+            sweep.padding += fixed.count
+            sweep.tested.formUnion(layers.map(\.index))
+        }
         let timed = direct || pair3
         var medians = [Double]()
         for s in samples {
@@ -3247,17 +3343,24 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                     x = runStripSample(x, s, layer, wide: useWide,
                         share48: trial && triple, direct: trial && direct).combined
                 }
+                for peer in fixed {
+                    x = runStripSample(x, s, peer, wide: peer.gu.wideScales != nil,
+                        share48: peer.gu.useTriple, direct: peer.gu.directHalf, pair3: peer.gu.pair3).combined
+                }
                 return x
             }
-            if timed && DispatchTime.now().uptimeNanoseconds >= deadline { return false }
+            if timed && !sweep.inTime() { return false }
             let ref = chain(false), alt = chain(true)
             eval(ref, alt)
             let finite = all(isFinite(ref))
             let equal = all(ref.view(dtype: .uint16) .== alt.view(dtype: .uint16))
             eval(finite, equal)
-            guard finite.item(Bool.self) && equal.item(Bool.self) else { return false }
+            guard finite.item(Bool.self) && equal.item(Bool.self) else {
+                if sweep.trace { sweep.mismatched.formUnion(layers.map(\.index)) }
+                return false
+            }
             func elapsed(_ trial: Bool) -> Double {
-                if timed && DispatchTime.now().uptimeNanoseconds >= deadline { return 0 }
+                if timed && !sweep.inTime() { return 0 }
                 let out = chain(trial)
                 let start = DispatchTime.now().uptimeNanoseconds
                 eval(out)
@@ -3272,14 +3375,46 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
             }
             ratios.sort()
             let median = (ratios[2] + ratios[3]) * 0.5
-            guard median < 1, ratios[3] < 1 else { return false }
+            guard median < 1, ratios[3] < 1 else {
+                if sweep.trace { sweep.slow.formUnion(layers.map(\.index)) }
+                return false
+            }
             medians.append(median)
         }
-        return medians.count == 3 && medians.sorted()[1] <= 0.975
+        let wins = medians.count == 3 && medians.sorted()[1] <= 0.975
+        if sweep.trace && !wins { sweep.slow.formUnion(layers.map(\.index)) }
+        return wins
+    }
+
+    // Only the candidate prefix is eligible for installation. The fixed
+    // suffix is local to selectStrips and cannot enter this transaction.
+    @discardableResult
+    private static func installStrips(
+        _ batch: [StripLayer], sweep: StripSweep, make: (StripLayer) -> (RegNaxBank, RegNaxBank)
+    ) -> Bool {
+        let installed = regNaxLock.withLock {
+            for b in batch {
+                let u = ObjectIdentifier(b.up.weight), d = ObjectIdentifier(b.down.weight)
+                guard regNaxBanks[u]?.1 === b.gu, regNaxBanks[d]?.1 === b.gd else { return false }
+            }
+            for b in batch {
+                let (up, down) = make(b)
+                regNaxBanks[ObjectIdentifier(b.up.weight)] = (b.up.weight, up)
+                regNaxBanks[ObjectIdentifier(b.down.weight)] = (b.down.weight, down)
+            }
+            return true
+        }
+        if installed && sweep.trace {
+            sweep.accepted += 1
+            sweep.installed.formUnion(batch.map(\.index))
+        }
+        return installed
     }
 
     private static func prepareStrips(_ model: Inkling2Model) {
         #if os(macOS)
+        let sweep = StripSweep(model)
+        defer { sweep.report("wide") }
         guard #available(macOS 26.2, *), envFlag("DARKBLOOM_INKLING2_PREFILL_WIDE"),
             regNaxActive, useActivationFactors, Device.defaultDevice().deviceType == .gpu,
             regNaxAdaptMode == 3, Inkling2PrefillOpt.moePlanPar == 0,
@@ -3292,6 +3427,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         let limit = Int(clamping: gpu.maxRecommendedWorkingSetSize)
         guard gpu.architecture.hasSuffix("17s"), Memory.activeMemory + (2 << 30) < limit else { return }
         gateUpGridLock.withLock {
+            sweep.active = true
             let boundaries = stripInput(counts: [
                 1, 15, 16, 17, 32, 49, 64, 65, 79, 80, 81, 95, 96, 97, 161, 177
             ], seed: 877)
@@ -3312,9 +3448,15 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                     isW13: p.isW13, chunks: p.chunks, allFit: p.allFit, rawGroups: p.rawGroups, bitrev: p.bitrev,
                     gateUpTraversal: p.gateUpTraversal, downTraversal: p.downTraversal, wideScales: scales)
             }
-            for layer in model.model.layers {
-                guard Memory.activeMemory + (1 << 30) < limit else { break }
-                let m = layer.mlp
+            func tryGroup(_ group: [StripLayer]) {
+                guard selectStrips(group, sweep: sweep, samples: tests) else { return }
+                installStrips(group, sweep: sweep) { b in
+                    (marked(b.gu, b.upScales), marked(b.gd, b.downScales))
+                }
+            }
+            for i in sweep.order {
+                guard sweep.ready(limit) else { break }
+                let m = model.model.layers[i].mlp
                 guard m.router.topK == 8, m.gateSoftcap.isFinite, m.gateSoftcap > 0,
                     m.upSoftcap.isFinite, m.upSoftcap > 0,
                     let up = Bank(m.experts.gateUp), let dn = Bank(m.experts.down),
@@ -3324,28 +3466,24 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                     let upScales = makeWideScales(up, up: true),
                     let downScales = makeWideScales(dn, up: false)
                 else { continue }
-                let item = StripLayer(up: up, down: dn, gu: gu, gd: gd,
+                let item = StripLayer(index: i, up: up, down: dn, gu: gu, gd: gd,
                     caps: constants.caps(m.gateSoftcap, m.upSoftcap),
                     factors: constants.activationFactors(m.gateSoftcap, m.upSoftcap),
                     upScales: upScales, downScales: downScales)
-                guard checkStrip(boundaries, item), checkStrip(tests[batch.count % 3], item) else { continue }
+                guard checkStrip(boundaries, item),
+                    checkStrip(tests[batch.count % 3], item)
+                else {
+                    if sweep.trace { sweep.mismatched.insert(i) }
+                    continue
+                }
+                sweep.checked.append(i)
                 batch.append(item)
                 if batch.count == 4 {
-                    if selectStrips(batch, samples: tests) {
-                        regNaxLock.withLock {
-                            for b in batch {
-                                let u = ObjectIdentifier(b.up.weight), d = ObjectIdentifier(b.down.weight)
-                                guard regNaxBanks[u]?.1 === b.gu, regNaxBanks[d]?.1 === b.gd else { return }
-                            }
-                            for b in batch {
-                                regNaxBanks[ObjectIdentifier(b.up.weight)] = (b.up.weight, marked(b.gu, b.upScales))
-                                regNaxBanks[ObjectIdentifier(b.down.weight)] = (b.down.weight, marked(b.gd, b.downScales))
-                            }
-                        }
-                    }
+                    tryGroup(batch)
                     batch.removeAll(keepingCapacity: true)
                 }
             }
+            if sweep.shouldTryTail(batch), !sweep.memoryStop, sweep.ready(limit) { tryGroup(batch) }
         }
         #endif
     }
@@ -3355,6 +3493,8 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
     // Keep the original weight chunks and the verified per-tile hints.
     private static func prepareTripleRows(_ model: Inkling2Model) {
         #if os(macOS)
+        let sweep = StripSweep(model)
+        defer { sweep.report("triple") }
         guard #available(macOS 26.2, *),
             Inkling2PrefillOpt.moeBK16TightUp == 2, Inkling2PrefillOpt.moeBK16Tight == 1,
             regNaxActive, useActivationFactors, Device.defaultDevice().deviceType == .gpu,
@@ -3368,6 +3508,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         let limit = Int(clamping: gpu.maxRecommendedWorkingSetSize)
         guard gpu.architecture.hasSuffix("17s"), Memory.activeMemory + (2 << 30) < limit else { return }
         gateUpGridLock.withLock {
+            sweep.active = true
             let boundaries = stripInput(counts: [
                 1, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65, 95, 96, 97
             ], seed: 877)
@@ -3388,9 +3529,15 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                     isW13: p.isW13, chunks: p.chunks, allFit: p.allFit, rawGroups: p.rawGroups, hintedGS: p.hintedGS, bitrev: p.bitrev,
                     gateUpTraversal: p.gateUpTraversal, downTraversal: p.downTraversal, useTriple: true)
             }
-            for layer in model.model.layers {
-                guard Memory.activeMemory + (1 << 30) < limit else { break }
-                let m = layer.mlp
+            func tryGroup(_ group: [StripLayer]) {
+                guard selectStrips(group, sweep: sweep, samples: tests, triple: true) else { return }
+                installStrips(group, sweep: sweep) { b in
+                    (marked(b.gu), marked(b.gd))
+                }
+            }
+            for i in sweep.order {
+                guard sweep.ready(limit) else { break }
+                let m = model.model.layers[i].mlp
                 guard m.router.topK == 8, m.gateSoftcap.isFinite, m.gateSoftcap > 0,
                     m.upSoftcap.isFinite, m.upSoftcap > 0,
                     let up = Bank(m.experts.gateUp), let dn = Bank(m.experts.down),
@@ -3398,28 +3545,24 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                     let gu = regNaxLookup(up.weight), let gd = regNaxLookup(dn.weight),
                     gu.isW13, !gd.isW13, checked(up, gu), checked(dn, gd)
                 else { continue }
-                let item = StripLayer(up: up, down: dn, gu: gu, gd: gd,
+                let item = StripLayer(index: i, up: up, down: dn, gu: gu, gd: gd,
                     caps: constants.caps(m.gateSoftcap, m.upSoftcap),
                     factors: constants.activationFactors(m.gateSoftcap, m.upSoftcap),
                     upScales: constants.bytes, downScales: constants.bytes)
-                guard checkStrip(boundaries, item, triple: true), checkStrip(tests[batch.count % 3], item, triple: true) else { continue }
+                guard checkStrip(boundaries, item, triple: true),
+                    checkStrip(tests[batch.count % 3], item, triple: true)
+                else {
+                    if sweep.trace { sweep.mismatched.insert(i) }
+                    continue
+                }
+                sweep.checked.append(i)
                 batch.append(item)
                 if batch.count == 4 {
-                    if selectStrips(batch, samples: tests, triple: true) {
-                        regNaxLock.withLock {
-                            for b in batch {
-                                let u = ObjectIdentifier(b.up.weight), d = ObjectIdentifier(b.down.weight)
-                                guard regNaxBanks[u]?.1 === b.gu, regNaxBanks[d]?.1 === b.gd else { return }
-                            }
-                            for b in batch {
-                                regNaxBanks[ObjectIdentifier(b.up.weight)] = (b.up.weight, marked(b.gu))
-                                regNaxBanks[ObjectIdentifier(b.down.weight)] = (b.down.weight, marked(b.gd))
-                            }
-                        }
-                    }
+                    tryGroup(batch)
                     batch.removeAll(keepingCapacity: true)
                 }
             }
+            if sweep.shouldTryTail(batch), !sweep.memoryStop, sweep.ready(limit) { tryGroup(batch) }
         }
         #endif
     }
@@ -3430,6 +3573,8 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
     // remaining wide groups only if the optional time allowance permits.
     private static func prepareDirectHalf(_ model: Inkling2Model) {
         #if os(macOS)
+        let sweep = StripSweep(model)
+        defer { sweep.report("direct") }
         guard #available(macOS 26.2, *), dualPanelEnabled, envFlag("DARKBLOOM_INKLING2_PREFILL_WIDE"),
             regNaxActive, useActivationFactors, Device.defaultDevice().deviceType == .gpu,
             regNaxAdaptMode == 3, Inkling2PrefillOpt.moePlanPar == 0,
@@ -3443,7 +3588,8 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         let limit = Int(clamping: gpu.maxRecommendedWorkingSetSize)
         guard gpu.architecture.hasSuffix("17s"), Memory.activeMemory + (2 << 30) < limit else { return }
         gateUpGridLock.withLock {
-            let deadline = DispatchTime.now().uptimeNanoseconds + 6_000_000_000
+            sweep.active = true
+            sweep.deadline = DispatchTime.now().uptimeNanoseconds + 6_000_000_000
             let boundaries = stripInput(counts: [
                 1, 15, 16, 17, 32, 49, 64, 65, 79, 80, 81, 95, 96, 97, 161, 177
             ], seed: 877)
@@ -3453,7 +3599,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                 stripInput(rows: 31 * 16, hot: 3, seed: 313),
             ]
             func ready() -> Bool {
-                DispatchTime.now().uptimeNanoseconds < deadline && Memory.activeMemory + (1 << 30) < limit
+                sweep.ready(limit)
             }
             func checked(_ b: Bank, _ p: RegNaxBank) -> Bool {
                 guard b.stored(dtype: .bfloat16), b.format == .nvfp4, p.format == .nvfp4,
@@ -3477,32 +3623,37 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                     gateUpTraversal: p.gateUpTraversal, downTraversal: p.downTraversal,
                     wideScales: adaptive ? nil : p.wideScales, directHalf: true)
             }
-            func tryGroup(_ batch: [StripLayer], wide: Bool, adaptive: Bool) -> Bool {
-                guard batch.count == 4 else { return false }
+            func verify(_ batch: [StripLayer], wide: Bool, adaptive: Bool) -> Bool {
                 for (i, b) in batch.enumerated() {
                     guard ready(), checkStrip(boundaries, b, direct: true, priorWide: wide, adaptive: adaptive),
                         ready(), checkStrip(tests[i % 3], b, direct: true, priorWide: wide, adaptive: adaptive)
-                    else { return false }
-                }
-                guard ready(), selectStrips(batch, samples: tests, direct: true, priorWide: wide,
-                    adaptive: adaptive, deadline: deadline), ready() else { return false }
-                return regNaxLock.withLock {
-                    for b in batch {
-                        let u = ObjectIdentifier(b.up.weight), d = ObjectIdentifier(b.down.weight)
-                        guard regNaxBanks[u]?.1 === b.gu, regNaxBanks[d]?.1 === b.gd else { return false }
+                    else {
+                        if sweep.trace && !sweep.expired && !sweep.memoryStop { sweep.mismatched.insert(b.index) }
+                        return false
                     }
-                    for b in batch {
-                        regNaxBanks[ObjectIdentifier(b.up.weight)] = (b.up.weight, enabled(b.gu, adaptive: adaptive))
-                        regNaxBanks[ObjectIdentifier(b.down.weight)] = (b.down.weight, enabled(b.gd, adaptive: adaptive))
-                    }
-                    return true
+                    sweep.checked.append(b.index)
                 }
+                return true
+            }
+            func selectVerified(_ batch: [StripLayer], wide: Bool, adaptive: Bool) -> Bool {
+                guard ready(), selectStrips(batch, sweep: sweep, samples: tests, direct: true, priorWide: wide,
+                        adaptive: adaptive), ready() else { return false }
+                return installStrips(batch, sweep: sweep) { b in
+                    (enabled(b.gu, adaptive: adaptive), enabled(b.gd, adaptive: adaptive))
+                }
+            }
+            func tryGroup(_ batch: [StripLayer], wide: Bool, adaptive: Bool) -> Bool {
+                verify(batch, wide: wide, adaptive: adaptive)
+                    && selectVerified(batch, wide: wide, adaptive: adaptive)
             }
             var retryWide = [[StripLayer]]()
             var batches = [[StripLayer](), [StripLayer]()]
-            for layer in model.model.layers {
-                guard ready() else { return }
-                let m = layer.mlp
+            for i in sweep.order {
+                guard ready() else {
+                    for partial in batches { _ = sweep.shouldTryTail(partial) }
+                    return
+                }
+                let m = model.model.layers[i].mlp
                 guard m.router.topK == 8, m.gateSoftcap.isFinite, m.gateSoftcap > 0,
                     m.upSoftcap.isFinite, m.upSoftcap > 0,
                     let up = Bank(m.experts.gateUp), let dn = Bank(m.experts.down),
@@ -3515,7 +3666,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                 guard spec.bk == 16, spec.useACT else { continue }
                 let wide = gu.wideScales != nil
                 let index = wide ? 1 : 0
-                let item = StripLayer(up: up, down: dn, gu: gu, gd: gd,
+                let item = StripLayer(index: i, up: up, down: dn, gu: gu, gd: gd,
                     caps: constants.caps(m.gateSoftcap, m.upSoftcap),
                     factors: constants.activationFactors(m.gateSoftcap, m.upSoftcap),
                     upScales: gu.wideScales ?? constants.ones, downScales: gd.wideScales ?? constants.ones)
@@ -3528,9 +3679,24 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                     }
                 }
             }
+            let tails = batches.indices.filter { sweep.shouldTryTail(batches[$0]) }
             for batch in retryWide {
                 guard ready() else { return }
                 _ = tryGroup(batch, wide: true, adaptive: false)
+            }
+            // The wide and narrow tails can supply each other with distinct
+            // checked peers even when neither bucket reached four layers.
+            var verifiedTails = Set<Int>()
+            for index in tails {
+                guard ready() else { return }
+                if verify(batches[index], wide: index == 1, adaptive: true) { verifiedTails.insert(index) }
+            }
+            for index in tails {
+                guard ready() else { return }
+                let batch = batches[index]
+                if verifiedTails.contains(index),
+                    selectVerified(batch, wide: index == 1, adaptive: true) { continue }
+                if index == 1, ready() { _ = tryGroup(batch, wide: true, adaptive: false) }
             }
         }
         #endif
@@ -3543,6 +3709,8 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
     // gate favours it.
     private static func preparePair3(_ model: Inkling2Model) {
         #if os(macOS)
+        let sweep = StripSweep(model)
+        defer { sweep.report("pair3") }
         guard #available(macOS 26.2, *), pair3Enabled, envFlag("DARKBLOOM_INKLING2_PREFILL_WIDE"),
             regNaxActive, useActivationFactors, Device.defaultDevice().deviceType == .gpu,
             Inkling2PrefillOpt.nvNarrowMul, Inkling2PrefillOpt.nvUnpack12Op
@@ -3551,7 +3719,8 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         let limit = Int(clamping: gpu.maxRecommendedWorkingSetSize)
         guard gpu.architecture.hasSuffix("17s"), Memory.activeMemory + (2 << 30) < limit else { return }
         gateUpGridLock.withLock {
-            let deadline = DispatchTime.now().uptimeNanoseconds + 6_000_000_000
+            sweep.active = true
+            sweep.deadline = DispatchTime.now().uptimeNanoseconds + 6_000_000_000
             let boundaries = stripInput(counts: [
                 1, 16, 17, 32, 33, 40, 47, 48, 49, 80, 96, 97, 113, 120, 128, 177
             ], seed: 877)
@@ -3561,7 +3730,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                 stripInput(rows: 31 * 16, hot: 3, seed: 313),
             ]
             func ready() -> Bool {
-                DispatchTime.now().uptimeNanoseconds < deadline && Memory.activeMemory + (1 << 30) < limit
+                sweep.ready(limit)
             }
             func enabled(_ p: RegNaxBank) -> RegNaxBank {
                 RegNaxBank(format: p.format, experts: p.experts, outputs: p.outputs, inputs: p.inputs,
@@ -3575,25 +3744,25 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                     let direct = b.gu.directHalf && b.gd.directHalf
                     guard ready(), checkStrip(boundaries, b, direct: direct, pair3: true),
                         ready(), checkStrip(tests[i % 3], b, direct: direct, pair3: true)
-                    else { return }
+                    else {
+                        if sweep.trace && !sweep.expired && !sweep.memoryStop { sweep.mismatched.insert(b.index) }
+                        return
+                    }
+                    sweep.checked.append(b.index)
                 }
-                guard ready(), selectStrips(batch, samples: tests, pair3: true, deadline: deadline), ready()
+                guard ready(), selectStrips(batch, sweep: sweep, samples: tests, pair3: true), ready()
                 else { return }
-                regNaxLock.withLock {
-                    for b in batch {
-                        let u = ObjectIdentifier(b.up.weight), d = ObjectIdentifier(b.down.weight)
-                        guard regNaxBanks[u]?.1 === b.gu, regNaxBanks[d]?.1 === b.gd else { return }
-                    }
-                    for b in batch {
-                        regNaxBanks[ObjectIdentifier(b.up.weight)] = (b.up.weight, enabled(b.gu))
-                        regNaxBanks[ObjectIdentifier(b.down.weight)] = (b.down.weight, enabled(b.gd))
-                    }
+                installStrips(batch, sweep: sweep) { b in
+                    (enabled(b.gu), enabled(b.gd))
                 }
             }
             var batch = [StripLayer]()
-            for layer in model.model.layers {
-                guard ready() else { return }
-                let m = layer.mlp
+            for i in sweep.order {
+                guard ready() else {
+                    _ = sweep.shouldTryTail(batch)
+                    return
+                }
+                let m = model.model.layers[i].mlp
                 guard m.router.topK == 8, m.gateSoftcap.isFinite, m.gateSoftcap > 0,
                     m.upSoftcap.isFinite, m.upSoftcap > 0,
                     let up = Bank(m.experts.gateUp), let dn = Bank(m.experts.down),
@@ -3602,7 +3771,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                     gu.isW13, !gd.isW13, !gu.pair3, !gd.pair3,
                     let upScales = gu.wideScales, let downScales = gd.wideScales
                 else { continue }
-                batch.append(StripLayer(up: up, down: dn, gu: gu, gd: gd,
+                batch.append(StripLayer(index: i, up: up, down: dn, gu: gu, gd: gd,
                     caps: constants.caps(m.gateSoftcap, m.upSoftcap),
                     factors: constants.activationFactors(m.gateSoftcap, m.upSoftcap),
                     upScales: upScales, downScales: downScales))
@@ -3611,6 +3780,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                     batch.removeAll(keepingCapacity: true)
                 }
             }
+            if sweep.shouldTryTail(batch), ready() { tryGroup(batch) }
         }
         #endif
     }

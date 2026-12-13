@@ -12,6 +12,22 @@ public enum Inkling2SiblingVerify {
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
     }()
 
+    static let feedbackEnabled = enabled
+        && ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ROW_FEEDBACK"] != "0"
+
+    /// Keep the public one-word flag separate from the private observation.
+    /// Only the verifier that actually uses this proposal can mark it eligible.
+    struct Proposal {
+        let flag: MLXArray
+        let history: MLXArray?
+        var verified = false
+
+        init(_ output: MLXArray) {
+            flag = output[0 ..< 1]
+            history = output.dim(0) == Inkling2RowSkip.Feedback.words ? output : nil
+        }
+    }
+
     /// Minimum `p(d0_top2)` required to fork slot 2 to `d0_top2` when `p2 > p1 * p_step1`
     /// (zero overlap penalty thanks to sibling-aware post-verify `speculateNextRound`).
     public static let minSecondProb: Float = {

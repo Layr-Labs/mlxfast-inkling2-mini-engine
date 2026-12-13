@@ -3892,7 +3892,88 @@ public final class Inkling2DSparkModel: Module {
     /// Fused Stage-2 exact BF16 top-K refinement (`512` threads = `16` SGs for `SMALL_M` (`M <= 512`) or
     /// `1024` threads = `32` SGs; `ulong`-packed order-preserving bitonic top-K; supports `APPEND_PREV ∈ 0...3`,
     /// `GATE_STEP` dead-step early-return, and optional `STEP ∈ 0...3` cumulative + marginal + tail-calibrated row-skip gate).
-    private static func makeExactTopKSource(rowSkip: Bool) -> String {
+    private static func makeExactTopKSource(rowSkip: Bool, feedback: Bool = false) -> String {
+        // Only lane zero runs this fragment. The previous proposal and its target
+        // votes belong to the same verified prefix. T1 is needed only on an A hit.
+        // A masked C or a fork still exposes that prefix through the A row.
+        let update = feedback ? """
+            const int oldBin = rowHistory[1];
+            const int t0 = rowVotes[0];
+            const bool hitA = t0 == rowHistory[2];
+            const int t1 = hitA ? rowVotes[1] : -1;
+            const bool observed = oldBin != 0 && t0 >= 0 && (!hitA || t1 >= 0);
+            int samples = 0;
+            float errL = 0.0f, errS = 0.0f;
+            #pragma unroll
+            for (int bin = 1; bin <= 2; ++bin) {
+                const int offset = 8 + 3 * (bin - 1);
+                int n = rowHistory[offset];
+                float l = as_type<float>(rowHistory[offset + 1]);
+                float s = as_type<float>(rowHistory[offset + 2]);
+                if (observed && oldBin == bin) {
+                    if (n >= 32) { n = 16; l *= 0.5f; s *= 0.5f; }
+                    n += 1;
+                    l += float(hitA && t1 == rowHistory[4]) - as_type<float>(rowHistory[6]);
+                    s += float(t0 == rowHistory[3]) - as_type<float>(rowHistory[7]);
+                }
+                sibOut[offset] = n;
+                sibOut[offset + 1] = as_type<int>(l);
+                sibOut[offset + 2] = as_type<int>(s);
+                if (bin == newBin) { samples = n; errL = l; errS = s; }
+            }
+            """ : ""
+        // A gated step has no C. Absorb the previous observation, but never
+        // train on the dummy token that fills this step's unused slot.
+        let gatedFeedback = feedback ? """
+            const int newBin = 0;
+            for (int i = 1; i < 8; ++i) sibOut[i] = 0;
+            \(update)
+            """ : ""
+        let adjust = feedback ? """
+            const bool usable = prevRows == 2 && prev0[b] >= 0 && sibTok >= 0
+                && sibTok != prev0[b] && gi != 0xFFFFFFFFu && isfinite(top)
+                && sibP2 > 0.0f && isfinite(sibP2) && isfinite(cumP) && isfinite(prevP);
+            const int newBin = usable ? ((linKeep3 && cumP - sibP2 > 0.15f) ? 1 : 2) : 0;
+            sibOut[1] = newBin;
+            sibOut[2] = prev0[b];
+            sibOut[3] = sibTok;
+            sibOut[4] = int(gi);
+            sibOut[5] = as_type<int>(prevP);
+            sibOut[6] = as_type<int>(cumP);
+            sibOut[7] = as_type<int>(sibP2);
+            \(update)
+            if (usable && samples >= 4) {
+                // Shrink toward the drafter and limit the effect of a short run.
+                const float inv = 1.0f / float(samples + 4);
+                const float qL = p >= rowSkipParams[6]
+                    ? clamp(cumP + clamp(errL * inv, -0.15f, 0.15f), 0.0f, 1.0f) : 0.0f;
+                const float qS = sibP2 >= sibMinP
+                    ? clamp(sibP2 + clamp(errS * inv, -0.15f, 0.15f), 0.0f, 1.0f) : 0.0f;
+                const float cost = 0.181f * (1.0f + prevP);
+                const float current = choice == 0 ? cost : (choice == 1 ? qL : qS);
+                if (max(cost, max(qL, qS)) > current + 0.035f) {
+                    choice = max(qL, qS) <= cost ? 0 : (qL >= qS ? 1 : 2);
+                }
+            }
+            """ : "sibOut[1] = 0;"
+        // 0 = omit the last row, 1 = continue A with C, 2 = try B at the root.
+        // Both the 16-candidate and general reductions use this same decision.
+        let chooseThird = """
+            const float sibMinP = lowP1 ? 0.12f : (rowSkipParams_shape[0] > 10 ? rowSkipParams[10] : 2.0f);
+            const float sibUpT = min(rowSkipParams[2], lowP1 ? 0.24f : (rowSkipParams_shape[0] > 11 ? rowSkipParams[11] : rowSkipParams[2]));
+            const float forkBias = lowP1 ? 1.25f : 1.0f;
+            const int sibTok = sibIn[0];
+            const float sibP2 = as_type<float>(sibIn[1]);
+            const bool linKeep3 = (prevRows == 2 && cumP >= rowSkipParams[2] && p >= rowSkipParams[6]);
+            const float sibThresh = linKeep3 ? sibMinP : max(sibMinP, sibUpT);
+            const bool fork = prevRows == 2 && sibTok >= 0 && sibTok != prev0[b]
+                && sibP2 >= sibThresh && sibP2 * forkBias > cumP;
+            int choice = fork ? 2 : (linKeep3 ? 1 : 0);
+            \(adjust)
+            if (choice == 2) token[2u * b + 1u] = sibTok;
+            rowCount[b] = choice == 0 ? prevRows : 3;
+            sibOut[0] = int(choice == 2);
+            """
         let gatePrefix = rowSkip ? """
         if constexpr (GATE_STEP > 0) {
             if (previousRowCount[b] <= GATE_STEP || previousProbability[b] < rowSkipParams[GATE_STEP + 1]) {
@@ -3919,6 +4000,7 @@ public final class Inkling2DSparkModel: Module {
                         rowCount[b] = previousRowCount[b];
                         sibOut[0] = 0; sibOut[1] = 0;
                     }
+                    \(gatedFeedback)
                 }
                 return;
             }
@@ -3971,21 +4053,7 @@ public final class Inkling2DSparkModel: Module {
                         sibOut[1] = as_type<int>(p2);
                         rowCount[b] = (prevRows == 1 && cumP >= rowSkipParams[1] && p >= rowSkipParams[5]) ? 2 : prevRows;
                     } else if constexpr (STEP == 1 && APPEND_PREV == 1) {
-                        const float sibMinP = lowP1 ? 0.12f : (rowSkipParams_shape[0] > 10 ? rowSkipParams[10] : 2.0f);
-                        const float sibUpT = min(rowSkipParams[2], lowP1 ? 0.24f : (rowSkipParams_shape[0] > 11 ? rowSkipParams[11] : rowSkipParams[2]));
-                        const float forkBias = lowP1 ? 1.25f : 1.0f;
-                        const int sibTok = sibIn[0];
-                        const float sibP2 = as_type<float>(sibIn[1]);
-                        const bool linKeep3 = (prevRows == 2 && cumP >= rowSkipParams[2] && p >= rowSkipParams[6]);
-                        const float sibThresh = linKeep3 ? sibMinP : max(sibMinP, sibUpT);
-                        if (prevRows == 2 && sibTok >= 0 && sibTok != prev0[b] && sibP2 >= sibThresh && sibP2 * forkBias > cumP) {
-                            token[2u * b + 1u] = sibTok;
-                            rowCount[b] = 3;
-                            sibOut[0] = 1; sibOut[1] = 0;
-                        } else {
-                            rowCount[b] = linKeep3 ? 3 : prevRows;
-                            sibOut[0] = 0; sibOut[1] = 0;
-                        }
+                        \(chooseThird)
                     } else {
                         rowCount[b] = (prevRows == STEP + 1 && cumP >= rowSkipParams[STEP + 1] && p >= rowSkipParams[STEP + 5]) ? (STEP + 2) : prevRows;
                         sibOut[0] = 0; sibOut[1] = 0;
@@ -4054,21 +4122,7 @@ public final class Inkling2DSparkModel: Module {
                         sibOut[1] = as_type<int>(p2);
                         rowCount[b] = (prevRows == 1 && cumP >= rowSkipParams[1] && p >= rowSkipParams[5]) ? 2 : prevRows;
                     } else if constexpr (STEP == 1 && APPEND_PREV == 1) {
-                        const float sibMinP = lowP1 ? 0.12f : (rowSkipParams_shape[0] > 10 ? rowSkipParams[10] : 2.0f);
-                        const float sibUpT = min(rowSkipParams[2], lowP1 ? 0.24f : (rowSkipParams_shape[0] > 11 ? rowSkipParams[11] : rowSkipParams[2]));
-                        const float forkBias = lowP1 ? 1.25f : 1.0f;
-                        const int sibTok = sibIn[0];
-                        const float sibP2 = as_type<float>(sibIn[1]);
-                        const bool linKeep3 = (prevRows == 2 && cumP >= rowSkipParams[2] && p >= rowSkipParams[6]);
-                        const float sibThresh = linKeep3 ? sibMinP : max(sibMinP, sibUpT);
-                        if (prevRows == 2 && sibTok >= 0 && sibTok != prev0[b] && sibP2 >= sibThresh && sibP2 * forkBias > cumP) {
-                            token[2u * b + 1u] = sibTok;
-                            rowCount[b] = 3;
-                            sibOut[0] = 1; sibOut[1] = 0;
-                        } else {
-                            rowCount[b] = linKeep3 ? 3 : prevRows;
-                            sibOut[0] = 0; sibOut[1] = 0;
-                        }
+                        \(chooseThird)
                     } else {
                         rowCount[b] = (prevRows == STEP + 1 && cumP >= rowSkipParams[STEP + 1] && p >= rowSkipParams[STEP + 5]) ? (STEP + 2) : prevRows;
                         sibOut[0] = 0; sibOut[1] = 0;
@@ -4329,15 +4383,20 @@ public final class Inkling2DSparkModel: Module {
         source: makeExactTopKSource(rowSkip: false),
         header: metalHeader)
 
-    private static let rowSkipTopKKernel: MLXFast.MLXFastKernel = {
+    private static let rowSkipTopKKernel = makeRowSkipTopKKernel(feedback: false)
+    private static let feedbackTopKKernel = makeRowSkipTopKKernel(feedback: true)
+
+    private static func makeRowSkipTopKKernel(feedback: Bool) -> MLXFast.MLXFastKernel {
         var inputs: [String] = ["partVal", "partIdx", "unembedding", "hiddenRow"]
         inputs.append(contentsOf: ["foldWeight", "latent", "foldBias", "tokenMap", "prev0", "prev1", "prev2"])
         inputs.append(contentsOf: ["previousProbability", "previousRowCount", "rowSkipParams", "sibIn"])
+        if feedback { inputs.append(contentsOf: ["rowHistory", "rowVotes"]) }
         let outputs: [String] = ["token", "probability", "rowCount", "sibOut"]
         return MLXFast.metalKernel(
-            name: "inkling2_dspark_exact_topk_row_limit", inputNames: inputs,
-            outputNames: outputs, source: makeExactTopKSource(rowSkip: true), header: metalHeader)
-    }()
+            name: feedback ? "inkling2_dspark_w3_feedback" : "inkling2_dspark_exact_topk_row_limit",
+            inputNames: inputs, outputNames: outputs,
+            source: makeExactTopKSource(rowSkip: true, feedback: feedback), header: metalHeader)
+    }
 
     /// Fused Stage-2 argmax reduction over `GROUPS` partial `(val, idx)` pairs -> `[B]` int32,
     /// mapping through `tokenMap` when `HAS_MAP == true`.
@@ -6149,7 +6208,8 @@ public final class Inkling2DSparkModel: Module {
         base: MLXArray, latent: MLXArray, head: Inkling2DSparkFoldedHead,
         hiddenRow: MLXArray?, shortlist: Inkling2DSparkShortlist?, step: Int,
         previousProbability: MLXArray, previousRowCount: MLXArray, parameters: MLXArray,
-        appendPrev: [MLXArray] = [], gateStep: Int = 0, previousSiblingState: MLXArray? = nil
+        appendPrev: [MLXArray] = [], gateStep: Int = 0, previousSiblingState: MLXArray? = nil,
+        feedback: Inkling2RowSkip.Feedback? = nil
     ) -> Inkling2DSparkRowSelection {
         let c = configuration
         func fallback() -> Inkling2DSparkRowSelection {
@@ -6234,15 +6294,19 @@ public final class Inkling2DSparkModel: Module {
         inputs.append(contentsOf: [head.foldWeight, latent, head.foldBias, shortlist?.rows ?? part[1], prev0, prev1, prev2])
         inputs.append(contentsOf: [previousProbability, previousRowCount, parameters, previousSiblingState ?? Inkling2RowSkip.emptySibling])
         let topKThreads = totalCands <= 512 ? 512 : 1024
-        let out = Self.runCached(115, (step << 4) | activeGate, totalCands, topK, (hiddenRow.dim(1) << 3) | (nPrev << 1) | (hasMap ? 1 : 0), inputs) {
+        let useFeedback = step == 1 && nPrev == 1 && feedback != nil
+        if useFeedback, let feedback { inputs.append(contentsOf: [feedback.history, feedback.votes]) }
+        let variant = (step << 4) | activeGate | (useFeedback ? 0x100 : 0)
+        let out = Self.runCached(115, variant, totalCands, topK, (hiddenRow.dim(1) << 3) | (nPrev << 1) | (hasMap ? 1 : 0), inputs) {
             let template: [(String, any KernelTemplateArg)] = [
                 ("M", totalCands), ("K_TOP", topK), ("K_DIM", hiddenRow.dim(1)), ("HAS_MAP", hasMap),
                 ("APPEND_PREV", nPrev), ("STEP", step), ("GATE_STEP", activeGate),
             ]
             let tokShape = nPrev > 0 ? [1, nPrev + 1] : [1]
-            let shapes: [[Int]] = [tokShape, [1], [1], [2]]
+            let shapes: [[Int]] = [tokShape, [1], [1], [useFeedback ? Inkling2RowSkip.Feedback.words : 2]]
             let dtypes: [DType] = [.int32, .float32, .int32, .int32]
-            return Self.rowSkipTopKKernel.prepare(
+            let kernel = useFeedback ? Self.feedbackTopKKernel : Self.rowSkipTopKKernel
+            return kernel.prepare(
                 template: template, grid: (topKThreads, 1, 1), threadGroup: (topKThreads, 1, 1),
                 outputShapes: shapes, outputDTypes: dtypes)
         }
@@ -6254,7 +6318,8 @@ public final class Inkling2DSparkModel: Module {
         plan: Inkling2DSparkMarkovPlan, step: Int, latent: MLXArray,
         head: Inkling2DSparkFoldedHead, previousProbability: MLXArray, previousRowCount: MLXArray,
         parameters: MLXArray, appendPrev: [MLXArray] = [], gateStep: Int = 0,
-        previousSiblingState: MLXArray? = nil
+        previousSiblingState: MLXArray? = nil,
+        feedback: Inkling2RowSkip.Feedback? = nil
     ) -> Inkling2DSparkRowSelection {
         let stepRange = step ..< (step + 1)
         if let certified = head.certified, let lower = plan.lower, let upper = plan.upper,
@@ -6277,7 +6342,7 @@ public final class Inkling2DSparkModel: Module {
                 hiddenRow: plan.rows.map { $0[0..., stepRange, 0...].squeezed(axis: 1) },
                 shortlist: shortlist, step: step, previousProbability: previousProbability,
                 previousRowCount: previousRowCount, parameters: parameters, appendPrev: appendPrev,
-                gateStep: gateStep, previousSiblingState: previousSiblingState)
+                gateStep: gateStep, previousSiblingState: previousSiblingState, feedback: feedback)
         }
         return .init(
             ids: draftTokens(plan: plan, step: step, latent: latent, head: head, appendPrev: appendPrev),
