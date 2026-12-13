@@ -972,8 +972,20 @@ final class CBv2MTPRoundDriver {
         burstThreshold > 0 && run >= burstThreshold ? 3 : 2
     }
 
+    /// `DARKBLOOM_INKLING2_BURST_ALWAYS_D3=0` disables always-3 post-verify
+    /// burst speculation (default on when `burstThreshold > 0`): post-verify
+    /// speculation drafts three (dead drafter steps stay gated) and the plan
+    /// trims to the streak resolved by the round just finalized, eliminating
+    /// the one-round lag before depth three engages.
+    private static let burstAlwaysD3: Bool = {
+        guard burstThreshold > 0 else { return false }
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_BURST_ALWAYS_D3"]?.lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+
     func nextBurstDepth(for id: CBv2RequestID) -> Int {
-        Self.burstDepth(fastAdaptiveStates[id]?.burstRun ?? 0)
+        if Self.burstAlwaysD3 { return 3 }
+        return Self.burstDepth(fastAdaptiveStates[id]?.burstRun ?? 0)
     }
 
     var usesFastAdaptiveDepth: Bool {
@@ -992,7 +1004,10 @@ final class CBv2MTPRoundDriver {
             return min(max(offeredDepth, 0), config.maxDraftTokens)
         }
         if usesBurstDepth {
-            let cap = fastAdaptiveStates[id]?.burstPlan ?? 2
+            let cap =
+                Self.burstAlwaysD3
+                ? Self.burstDepth(fastAdaptiveStates[id]?.burstRun ?? 0)
+                : fastAdaptiveStates[id]?.burstPlan ?? 2
             return max(0, min(cap, offeredDepth, verificationLimit, remainingTokens - 1))
         }
         let state = fastAdaptiveStates[id] ?? CBv2MTPFastAdaptiveRequestState()
