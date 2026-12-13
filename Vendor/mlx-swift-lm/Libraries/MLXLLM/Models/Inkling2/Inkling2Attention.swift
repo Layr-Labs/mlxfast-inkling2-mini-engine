@@ -7,6 +7,14 @@ import MLX
 import MLXLMCommon
 import MLXNN
 
+/// Physical preparation arrays for the dense pass only. Ordinary inputs
+/// always retain the original layout, including for non-fused cache writes.
+struct Inkling2PrefillRowPairs {
+    let q: MLXArray
+    let k: MLXArray
+    let v: MLXArray
+}
+
 /// One slot's attention call. Shapes follow the frozen kernel interface.
 public struct Inkling2AttentionInputs {
     /// `[B, heads, L, headDim]`, model dtype.
@@ -35,6 +43,7 @@ public struct Inkling2AttentionInputs {
     /// paged attention epilogue (0-ULP identical to `Inkling2StageFusion.outputGate`).
     var outputGate: MLXArray? = nil
     var outputGateApplied: Inkling2GateApplied? = nil
+    var prefillRowPairs: Inkling2PrefillRowPairs? = nil
 }
 
 final class Inkling2GateApplied: @unchecked Sendable {
@@ -471,6 +480,7 @@ final class Inkling2Attention: Module {
         let sinks: MLXArray
         let keys: MLXArray
         let values: MLXArray
+        var prefillRowPairs: Inkling2PrefillRowPairs?
         if qTail == nil, let prepped = Inkling2ProjectionFusion.prepareAll(
             queryProducts: queryProducts, queryClip: queryClip,
             relativeProducts: relativeProducts, relativeClip: relativeClip,
@@ -481,6 +491,7 @@ final class Inkling2Attention: Module {
             valueProjected: products?.valueDynamic, eps: eps,
             kvHeads: kvHeads, logScale: logScale, slot: slot, state: state)
         {
+            prefillRowPairs = prepped.paired
             queries = prepped.queries.transposed(0, 2, 1, 3)
             relativeStates = prepped.relativeStates
             sinks = prepped.sinks.transposed(0, 2, 1)
@@ -556,7 +567,7 @@ final class Inkling2Attention: Module {
                 sinks: sinks, positions: queryPositions, window: window, scale: scale,
                 isPrefill: Inkling2PrefillStep.active && qTail == nil,
                 outputGate: prefillFusedGate,
-                outputGateApplied: gateApplied))
+                outputGateApplied: gateApplied, prefillRowPairs: prefillRowPairs))
         let gated: MLXArray
         if gateApplied?.value == true {
             gated = attended

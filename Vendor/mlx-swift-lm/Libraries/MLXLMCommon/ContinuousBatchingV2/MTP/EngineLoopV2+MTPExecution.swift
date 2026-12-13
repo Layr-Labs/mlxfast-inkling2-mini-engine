@@ -7,6 +7,14 @@ import Foundation
 import MLX
 import MLXFast
 
+/// A same-request, previously confirmed DSpark prediction may suggest an
+/// alternative prefix of an external proposal. This never installs state.
+public protocol CBv2MTPForecastPrefix: CBv2MTPRequestStatefulDrafter {
+    func forecastPrefix(
+        _ proposal: [Int], requestState: any CBv2MTPRequestState
+    ) -> MLXArray?
+}
+
 /// Fuses non-finite target invalidation (`flags[j] != 0 ? -1 : targets[j]`) and
 /// `[drafts, targets]` concatenation into one op so the acceptance packet rides
 /// the final target command buffer instead of splitting a tiny trailing CB.
@@ -1194,13 +1202,27 @@ extension EngineLoopV2 {
                 let bypassing = blockDrafter as? any CBv2MTPExternalDraftBypassing
             {
                 mtp.discardPrelaunchedDraft(detachedStates: detached)
+                // Read before external staging discards the old forecast, after cancellation.
+                // Keep the entire lookup verifier and its original full-width row limit.
+                let resolved: MLXArray?
+                if (k == 2 || k == 3), proposal.count == k, logitDiagnostic == nil,
+                    rowMetadata[0].freeSpan == nil,
+                    verifyRows[0].rec.request.tokenConstraint == nil,
+                    verifyRows[0].rec.request.stopStrings.isEmpty,
+                    verifyRows[0].rec.request.sampling.topLogprobs == 0,
+                    let resolver = blockDrafter as? any CBv2MTPForecastPrefix
+                {
+                    resolved = resolver.forecastPrefix(proposal, requestState: states[0])
+                } else {
+                    resolved = nil
+                }
                 if bypassing.stageExternalDraftRound(
                     seedHidden: carryHiddens[0], depth: k, requestState: states[0])
                 {
                     bypassedAssistant = true
                     lookupHit = true
                     skippedDrafter = true
-                    blockDraftIDs = MLXArray(proposal.map(Int32.init), [1, k])
+                    blockDraftIDs = resolved ?? MLXArray(proposal.map(Int32.init), [1, k])
                 } else {
                     externalBypassRefused = true
                 }

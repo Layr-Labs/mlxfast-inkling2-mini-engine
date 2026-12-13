@@ -123,9 +123,10 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
             bucketing: prefillKernel ? nil : bucketing
         ) { pages in
             precondition(pages.window == inputs.window, "Inkling2 slot \(slot): window mismatch")
-            let plan = self.plan(
+            var plan = self.plan(
                 engine: engine, pages.rows, queries: l, window: pages.window,
                 scale: inputs.scale)
+            if effectivePrefill { plan.prefillRowPairs = inputs.prefillRowPairs }
             let cache: Inkling2PagedAttention.PagedKV
             switch pages.storage {
             case .slab(let k, let v):

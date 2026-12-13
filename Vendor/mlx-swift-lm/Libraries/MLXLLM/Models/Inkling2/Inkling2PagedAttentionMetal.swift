@@ -1346,7 +1346,25 @@ enum Inkling2PagedAttentionMetal {
                 && thread_position_in_grid.z == 0) {
                 fence[0] = wfence[0] + 1;
             }
-            if (HAS_WRITE) {
+            if constexpr (PF_VECTOR && HAS_WRITE) {
+                // A fresh aligned tile owns one whole 16-position cache page.
+                static_assert(S == 16 && D == 128 && QPT == 16 && NS == 1 && GQA == 3 && TM);
+                const int entry = tables[(size_t)b * maxp + ((qstart + i0) / S) % int(tlen)];
+                if (pages.holds(entry)) {
+                    device T* kp = const_cast<device T*>(pages.key_page(entry)) + (size_t)kvh * S * D;
+                    device T* vp = const_cast<device T*>(pages.value_page(entry)) + (size_t)kvh * S * D;
+                    const size_t src = ((size_t(b) * KVH + kvh) * L + i0) * D;
+                    for (int j = blk_idx * 32 + int(tid); j < 256; j += 96) {
+                        const int d = (j >> 5) * D + (j & 31) * 4;
+                        const uint4 kpair = *reinterpret_cast<const device uint4*>(knew + src + j * 8);
+                        const uint4 vpair = *reinterpret_cast<const device uint4*>(vnew + src + j * 8);
+                        *reinterpret_cast<device uint2*>(kp + d) = kpair.xy;
+                        *reinterpret_cast<device uint2*>(kp + d + 8 * D) = kpair.zw;
+                        *reinterpret_cast<device uint2*>(vp + d) = vpair.xy;
+                        *reinterpret_cast<device uint2*>(vp + d + 8 * D) = vpair.zw;
+                    }
+                }
+            } else if (HAS_WRITE) {
                 if constexpr (NS == 1) {
                     constexpr int W_V = 16 / sizeof(T);
                     constexpr int W_DV = D / W_V;
@@ -1450,9 +1468,13 @@ enum Inkling2PagedAttentionMetal {
             const device T* kn = knew + (size_t)ink2::io_row<TM>(b, kvh, 0, KVH, L) * D;
             const device T* vn = vnew + (size_t)ink2::io_row<TM>(b, kvh, 0, KVH, L) * D;
             const int k_beg = (kmin / BK) * BK;
+            const int pair_l = fc.y * 256 + fc.x * 2;
+            const size_t pkv_base = (size_t(b) * KVH + kvh) * L * D + pair_l;
+            const size_t pq_base = ((size_t(b) * KVH + kvh) * L * GQA + i0 * GQA + pair0) * D + pair_l;
             uint pg_cur = (!DENSE_PREFILL && tlen > 0u) ? ((uint(k_beg) / uint(S)) % tlen) : 0u;
             for (int k0 = k_beg; k0 <= qlast; k0 += BK) {
                 const uint pg_next = (!DENSE_PREFILL && pg_cur + 1u < tlen) ? (pg_cur + 1u) : 0u;
+                const size_t pkv = pkv_base + size_t(k0 - qstart) * D;
                 const bool interior = k0 >= kall_lo && (DENSE_PREFILL || k0 >= base) && k0 + BK - 1 <= kall_hi;
                 const int dbase_raw = qfirst - (k0 + BK - 1);
                 constexpr bool ALIGN4 = (GQA >= 2 && REL % 4 == 0);
@@ -1546,18 +1568,24 @@ enum Inkling2PagedAttentionMetal {
                     const device T* qp1 = q + (size_t)qr1 * D + fc.x;
                     if constexpr (PREFILL_REG8 && DENSE_PREFILL && (NF % 2 == 0) && NF >= 2) {
                         auto load_qk = [&](int c, thread vec<T, 8>& qc, thread vec<T, 8>& ka, thread vec<T, 8>& kb) {
-                            const int co = c * 16;
-                            const vec<T, 4> qv0 = *reinterpret_cast<const device vec<T, 4>*>(qp0 + co);
-                            const vec<T, 4> qv1 = *reinterpret_cast<const device vec<T, 4>*>(qp1 + co);
-                            const vec<T, 4> x0 = *reinterpret_cast<const device vec<T, 4>*>(kp0 + co);
-                            const vec<T, 4> y0 = *reinterpret_cast<const device vec<T, 4>*>(kp2 + co);
-                            const vec<T, 4> x1 = *reinterpret_cast<const device vec<T, 4>*>(kp0 + s8 + co);
-                            const vec<T, 4> y1 = *reinterpret_cast<const device vec<T, 4>*>(kp2 + s8 + co);
-                            _Pragma("clang loop unroll(full)")
-                            for (int e = 0; e < 4; e++) {
-                                qc[e] = qv0[e]; qc[4 + e] = qv1[e];
-                                ka[e] = x0[e]; ka[4 + e] = x1[e];
-                                kb[e] = y0[e]; kb[4 + e] = y1[e];
+                            if constexpr (PF_VECTOR) {
+                                qc = *reinterpret_cast<const device vec<T, 8>*>(q + pq_base + c * 32);
+                                ka = *reinterpret_cast<const device vec<T, 8>*>(knew + pkv + c * 32);
+                                kb = *reinterpret_cast<const device vec<T, 8>*>(knew + pkv + c * 32 + 16 * D);
+                            } else {
+        const int co = c * 16;
+        const vec<T, 4> qv0 = *reinterpret_cast<const device vec<T, 4>*>(qp0 + co);
+        const vec<T, 4> qv1 = *reinterpret_cast<const device vec<T, 4>*>(qp1 + co);
+        const vec<T, 4> x0 = *reinterpret_cast<const device vec<T, 4>*>(kp0 + co);
+        const vec<T, 4> y0 = *reinterpret_cast<const device vec<T, 4>*>(kp2 + co);
+        const vec<T, 4> x1 = *reinterpret_cast<const device vec<T, 4>*>(kp0 + s8 + co);
+        const vec<T, 4> y1 = *reinterpret_cast<const device vec<T, 4>*>(kp2 + s8 + co);
+        _Pragma("clang loop unroll(full)")
+        for (int e = 0; e < 4; e++) {
+            qc[e] = qv0[e]; qc[4 + e] = qv1[e];
+            ka[e] = x0[e]; ka[4 + e] = x1[e];
+            kb[e] = y0[e]; kb[4 + e] = y1[e];
+        }
                             }
                         };
                         vec<T, 8> qc0, ka0, kb0, qc1, ka1, kb1;
@@ -1692,12 +1720,18 @@ enum Inkling2PagedAttentionMetal {
                     if constexpr (PREFILL_REG8 && REG_NF == 8 && STAGE_NF == 0) {
                         auto load_v = [&](const device T* va0, const device T* va1, int c,
                                           thread vec<T, 8>& va, thread vec<T, 8>& vb) {
-                            const vec<T, 4> x0 = *reinterpret_cast<const device vec<T, 4>*>(va0 + c * 16);
-                            const vec<T, 4> y0 = *reinterpret_cast<const device vec<T, 4>*>(va0 + (c + 1) * 16);
-                            const vec<T, 4> x1 = *reinterpret_cast<const device vec<T, 4>*>(va1 + c * 16);
-                            const vec<T, 4> y1 = *reinterpret_cast<const device vec<T, 4>*>(va1 + (c + 1) * 16);
-                            _Pragma("clang loop unroll(full)")
-                            for (int e = 0; e < 4; e++) { va[e] = x0[e]; va[4 + e] = x1[e]; vb[e] = y0[e]; vb[4 + e] = y1[e]; }
+                            if constexpr (PF_VECTOR) {
+                                const size_t address = pkv + c * 32 + (va0 == v0_a ? 0 : 16 * D);
+                                va = *reinterpret_cast<const device vec<T, 8>*>(vnew + address);
+                                vb = *reinterpret_cast<const device vec<T, 8>*>(vnew + address + 32);
+                            } else {
+        const vec<T, 4> x0 = *reinterpret_cast<const device vec<T, 4>*>(va0 + c * 16);
+        const vec<T, 4> y0 = *reinterpret_cast<const device vec<T, 4>*>(va0 + (c + 1) * 16);
+        const vec<T, 4> x1 = *reinterpret_cast<const device vec<T, 4>*>(va1 + c * 16);
+        const vec<T, 4> y1 = *reinterpret_cast<const device vec<T, 4>*>(va1 + (c + 1) * 16);
+        _Pragma("clang loop unroll(full)")
+        for (int e = 0; e < 4; e++) { va[e] = x0[e]; va[4 + e] = x1[e]; vb[e] = y0[e]; vb[4 + e] = y1[e]; }
+                            }
                         };
                         vec<T, 8> va0, vb0, va1, vb1;
                         load_v(v0_a, v1_a, 0, va0, vb0);
@@ -3492,12 +3526,17 @@ extension Inkling2PagedAttentionMetal {
         {
             const device T* e_v0 = vn + (size_t)(k0 - qstart) * dense_stride + (size_t)fc.y * kstr + fc.x;
             auto e_load = [&](const device T* r0, thread vec<T, 8>& va, thread vec<T, 8>& vb) {
-                const vec<T, 4> x0 = *reinterpret_cast<const device vec<T, 4>*>(r0);
-                const vec<T, 4> y0 = *reinterpret_cast<const device vec<T, 4>*>(r0 + 16);
-                const vec<T, 4> x1 = *reinterpret_cast<const device vec<T, 4>*>(r0 + s8);
-                const vec<T, 4> y1 = *reinterpret_cast<const device vec<T, 4>*>(r0 + s8 + 16);
-                _Pragma("clang loop unroll(full)")
-                for (int e = 0; e < 4; e++) { va[e] = x0[e]; va[4 + e] = x1[e]; vb[e] = y0[e]; vb[4 + e] = y1[e]; }
+                if constexpr (PF_VECTOR) {
+                    va = *reinterpret_cast<const device vec<T, 8>*>(vnew + pkv);
+                    vb = *reinterpret_cast<const device vec<T, 8>*>(vnew + pkv + 32);
+                } else {
+        const vec<T, 4> x0 = *reinterpret_cast<const device vec<T, 4>*>(r0);
+        const vec<T, 4> y0 = *reinterpret_cast<const device vec<T, 4>*>(r0 + 16);
+        const vec<T, 4> x1 = *reinterpret_cast<const device vec<T, 4>*>(r0 + s8);
+        const vec<T, 4> y1 = *reinterpret_cast<const device vec<T, 4>*>(r0 + s8 + 16);
+        _Pragma("clang loop unroll(full)")
+        for (int e = 0; e < 4; e++) { va[e] = x0[e]; va[4 + e] = x1[e]; vb[e] = y0[e]; vb[4 + e] = y1[e]; }
+                }
             };
             e_load(e_v0, pva0, pvb0);
         """ + "\n    \n}\n"

@@ -90,7 +90,8 @@ enum Inkling2ProjectionFusion {
         valueConvolution vMod: Module, valueProducts vx: MLXArray, valueInput vIn: MLXArray,
         valueProjected vProj: MLXArray?, eps: Float,
         kvHeads: Int, logScale: LogScale, slot: Int, state: Inkling2StepState
-    ) -> (queries: MLXArray, relativeStates: MLXArray, sinks: MLXArray, keys: MLXArray, values: MLXArray)? {
+    ) -> (queries: MLXArray, relativeStates: MLXArray, sinks: MLXArray, keys: MLXArray, values: MLXArray,
+        paired: Inkling2PrefillRowPairs?)? {
         guard active, prepAllEnabled, Inkling2StageFusion.active else { return nil }
         let kStored = state.convState(slot: slot, .key), vStored = state.convState(slot: slot, .value)
         guard (kStored != nil) == (vStored != nil) else { return nil }
@@ -171,6 +172,11 @@ enum Inkling2ProjectionFusion {
                 nil
             }
         let packed = packedEngine != nil
+        let pairRows = packed && b == 1 && dtype == .bfloat16 && qHeads == 24 && kvHeads == 8
+            && l >= 32 && l % 32 == 0 && Inkling2PrefillOpt.prefillAttnReg8
+            && Inkling2PagedAttention.densePrefillEnabled
+            && Inkling2PagedAttention.neuralAcceleratorsAvailable
+            && (packedEngine?.canAttendTailOnly(slot: slot) ?? false)
         let bt = prepAllTile, nsg = 4, chunks = (l + bt - 1) / bt
         let tgs = (b * chunks * (qHeads + 2 * kvHeads) + nsg - 1) / nsg
         let divB = bits(sqrt(Float(isDyn ? 2 * kernel + 1 : kernel + 1)))
@@ -183,7 +189,7 @@ enum Inkling2ProjectionFusion {
             ("DIV", divB), ("FLR", floorB), ("ALP", alphaB),
         ]
         let key = Key(kind: packed ? 5 : 4, types: [dtype, qs.dtype, kTaps.dtype, kDyn.dtype],
-                      values: [qHeads, kvHeads, kernel, b, l, (isDyn ? 2 : 0) | (hasPrev ? 1 : 0), tauMode, qThrB, rThrB, kThrB, epsB, floorB, alphaB])
+                      values: [qHeads, kvHeads, kernel, b, l, (isDyn ? 2 : 0) | (hasPrev ? 1 : 0), tauMode, qThrB, rThrB, kThrB, epsB, floorB, alphaB, pairRows ? 1 : 0])
         let launch = launches.launch(key) {
             let kernelVariant = packed ? prepAllPackedKVKernel : prepAllKernel
             var shapes = [
@@ -193,7 +199,8 @@ enum Inkling2ProjectionFusion {
             ]
             if !packed { shapes.append([b, kernel - 1, kvC]) }
             return kernelVariant.prepare(
-                template: tpl, grid: (tgs * nsg * 32, 1, 1), threadGroup: (nsg * 32, 1, 1),
+                template: tpl + [("PAIR_ROWS", pairRows)],
+                grid: (tgs * nsg * 32, 1, 1), threadGroup: (nsg * 32, 1, 1),
                 outputShapes: shapes, outputDTypes: Array(repeating: dtype, count: shapes.count))
         }
         let out = launch([qx, qs, rx, rs, sx, tauValues, kx, kPrev, kTaps, kDyn, vx, vPrev, vTaps, vDyn])
@@ -203,7 +210,23 @@ enum Inkling2ProjectionFusion {
             state.setConvState(slot: slot, .key, out[4], input: kx)
             state.setConvState(slot: slot, .value, out[6], input: vx)
         }
-        return (out[0], out[1], out[2], out[3], out[5])
+        if pairRows {
+            // A 16-row fragment pairs rows r and r+8 at each four-channel column.
+            // These fallback arrays are lazy and are used for ordinary attention
+            // and any paged cache writes that are not fused with the dense pass.
+            func unpack(_ x: MLXArray, repeats: Int) -> MLXArray {
+                let t = x.reshaped([b, kvHeads, l * repeats / 16, 8, 32, 2, 4])
+                    .transposed(0, 2, 5, 3, 1, 4, 6)
+                if repeats == 1 { return t.reshaped(b, l, kvHeads, wideRow) }
+                return t.reshaped([b, l, repeats, kvHeads, wideRow])
+                    .transposed(0, 1, 3, 2, 4).reshaped(b, l, qHeads, wideRow)
+            }
+            return (
+                unpack(out[0], repeats: 3), out[1], out[2],
+                unpack(out[3], repeats: 1), unpack(out[5], repeats: 1),
+                Inkling2PrefillRowPairs(q: out[0], k: out[3], v: out[5]))
+        }
+        return (out[0], out[1], out[2], out[3], out[5], nil)
     }
 
     static func convolution(
@@ -393,7 +416,20 @@ int lane=int(thread_index_in_simdgroup), chunks=(L+BT-1)/BT;
 constexpr int STREAMS=HQ+2*HKV;
 int sg=int(threadgroup_position_in_grid.x)*NSG+int(simdgroup_index_in_threadgroup);
 if (sg>=B*chunks*STREAMS) return;
-int s=sg%STREAMS, bc=sg/STREAMS, b=bc/chunks, chunk=bc-b*chunks, t0=chunk*BT, tEnd=min(L,t0+BT), nTok=tEnd-t0;
+int s, b, chunk;
+if constexpr (PAIR_ROWS && BT == 8 && B == 1 && L % 16 == 0) {
+    // Neighbouring groups prepare the two halves of one 16-row tile.
+    const uint g = uint(sg);
+    s = int((g / 2u) % uint(STREAMS));
+    b = 0;
+    chunk = int(2u * (g / (2u * uint(STREAMS))) + (g & 1u));
+} else {
+    s=sg%STREAMS;
+    const int bc=sg/STREAMS;
+    b=bc/chunks;
+    chunk=bc-b*chunks;
+}
+int t0=chunk*BT, tEnd=min(L,t0+BT), nTok=tEnd-t0;
 if (s<HQ) {
     int head=s, first=lane*4; float myTau=1.0f;
     if (TAU!=0 && lane<nTok) {
@@ -408,7 +444,13 @@ if (s<HQ) {
         float4 v=pf_f4(pf_ld4(qx+qBase+int64_t(t)*qxs1, vecQX))*sv;
         float f=pf_clip(simd_sum(pf_ssq4(v)), as_type<float>(QTHR), as_type<float>(CEPS));
         float tv=(TAU!=0)?simd_shuffle(myTau, k):1.0f;
-        *(device vec<T,4>*)(qy+(int64_t(b)*L+t)*(HQ*128)+head*128+first)=pf_scale4<T>(v, f, TAU!=0, tv);
+        int64_t dst=(int64_t(b)*L+t)*(HQ*128)+head*128+first;
+        if constexpr (PAIR_ROWS) {
+            const uint r = uint(t) * 3u + uint(head) % 3u;
+            dst = (int64_t(b)*HKV+uint(head)/3u)*L*3*128 + int64_t(r & ~15u)*128
+                + (r & 7u)*256 + first*2 + ((r & 8u) >> 1u);
+        }
+        *(device vec<T,4>*)(qy+dst)=pf_scale4<T>(v, f, TAU!=0, tv);
     }
     if (lane<nTok) {
         int t=t0+lane;
@@ -467,7 +509,12 @@ if (s<HQ) {
         float4 cv=(acc+cur)/div, v=float4(float(static_cast<T>(cv.x)),float(static_cast<T>(cv.y)),float(static_cast<T>(cv.z)),float(static_cast<T>(cv.w)));
         float tot=simd_sum(pf_ssq4(v));
         float f=isV?metal::precise::rsqrt(tot*as_type<float>(INV)+as_type<float>(NEPS)):pf_clip(tot, as_type<float>(KTHR), as_type<float>(CEPS));
-        *(device vec<T,4>*)(y+(int64_t(b)*L+t)*(HKV*128)+c0)=vec<T,4>(static_cast<T>(v.x*f),static_cast<T>(v.y*f),static_cast<T>(v.z*f),static_cast<T>(v.w*f));
+        int64_t dst=(int64_t(b)*L+t)*(HKV*128)+c0;
+        if constexpr (PAIR_ROWS) {
+            dst = (int64_t(b)*HKV+head)*L*128 + int64_t(uint(t) & ~15u)*128
+                + (uint(t) & 7u)*256 + lane*8 + ((uint(t) & 8u) >> 1u);
+        }
+        *(device vec<T,4>*)(y+dst)=vec<T,4>(static_cast<T>(v.x*f),static_cast<T>(v.y*f),static_cast<T>(v.z*f),static_cast<T>(v.w*f));
         _Pragma("clang loop unroll(full)") for (int j=0;j<HM-1;++j) winT[j]=winT[j+1];
         winT[HM-1]=xcur;
     }

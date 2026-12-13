@@ -248,6 +248,8 @@ public enum Inkling2PagedAttention {
     /// Row metadata for every layer of one kind in one step. Build it once per
     /// step and reuse it across layers: the device copy is made here.
     public struct Plan {
+        // Set only on the current call's local copy. The shared plan holds no activations.
+        var prefillRowPairs: Inkling2PrefillRowPairs? = nil
         public let rows: [Row]
         public let queries: Int
         public let window: Int?
@@ -693,6 +695,13 @@ public enum Inkling2PagedAttention {
             && Inkling2PrefillOpt.prefillAttnOgateLut && Inkling2StageFusion.sigmoidLutEnabled
         let prefillReg8 = pass == .prefill && densePrefill && headDim == 128 && gqa <= 3
             && Inkling2PrefillOpt.prefillAttnReg8
+        let paired: Inkling2PrefillRowPairs? =
+            if prefillReg8, tokenMajor, gqa == 3, qpt == 16, dtype == .bfloat16,
+                queryHeads == 24, kvHeads == 8, b == 1, let p = plan.prefillRowPairs,
+                p.q.shape == queries.shape, p.k.shape == newKeys.shape, p.v.shape == newValues.shape,
+                p.q.dtype == dtype, p.k.dtype == dtype, p.v.dtype == dtype,
+                Self.isRowContiguous(p.q), Self.isRowContiguous(p.k), Self.isRowContiguous(p.v)
+            { p } else { nil }
         let variant = Variant(
             dtype: dtype, headDim: headDim, gqa: gqa, qpt: qpt, storageBindings: storageBindings,
             tokenMajor: tokenMajor, extent: extent, relativeWidth: relativeWidth,
@@ -700,7 +709,7 @@ public enum Inkling2PagedAttention {
             rowLimited: liveRows != nil && pass == .fused && useFused8 && b == 1 && l > 1,
             hasGate: fusedGate != nil,
             hasGateLut: hasGateLut,
-            prefillReg8: prefillReg8,
+            prefillReg8: prefillReg8, pairedRows: paired != nil,
             combinePrefillValueStages: densePrefill && tokenMajor && dtype == .bfloat16
                 && headDim == 128 && gqa == 3 && densePrefillValueStagesEnabled,
             prefillGrid: densePrefill && prefillReg8 ? Self.prefillAttnGrid : 0,
@@ -743,8 +752,8 @@ public enum Inkling2PagedAttention {
             }
             var args = [MLXArray]()
             args.reserveCapacity(12 + storageInputs.count)
-            args.append(queries); args.append(relativeStates); args.append(proj)
-            args.append(sinks); args.append(newKeys); args.append(newValues)
+            args.append(paired?.q ?? queries); args.append(relativeStates); args.append(proj)
+            args.append(sinks); args.append(paired?.k ?? newKeys); args.append(paired?.v ?? newValues)
             args.append(contentsOf: storageInputs)
             args.append(cache.tables); args.append(plan.rowInfo); args.append(cache.writeFence)
             if let fusedGate {
@@ -1240,6 +1249,7 @@ public enum Inkling2PagedAttention {
         var hasGateLut: Bool = false
         /// All-register `REG_NF=8, STAGE_NF=0` + pipelined `Q*K^T`/`P*V` prefill attention.
         var prefillReg8: Bool = false
+        var pairedRows: Bool = false
         var combinePrefillValueStages: Bool = false
         /// Dense r8 prefill: the `prefillAttnGrid` bits applied to its source.
         var prefillGrid: Int = 0
@@ -1271,6 +1281,7 @@ public enum Inkling2PagedAttention {
                     ("NS", prefillSimdgroups), ("REL", extent), ("DREL", relativeWidth),
                     ("BIAS", 1), ("HAS_WRITE", write), ("TM", tokenMajor),
                     ("DENSE_PREFILL", densePrefill), ("PREFILL_REG8", prefillReg8),
+                    ("PF_VECTOR", pairedRows),
                 ]
             }
             if pass == .fusedPrep, let p = prep {
@@ -1321,7 +1332,7 @@ public enum Inkling2PagedAttention {
                     + (psub > 1 ? "_p\(psub)" : "")
                     + (densePrefill ? "_dense" : "") + (rowLimited ? "_lr" : "")
                     + (hasGate ? (hasGateLut ? "_oglut" : "_og") : "")
-                    + (prefillReg8 ? "_r8" : "")
+                    + (prefillReg8 ? "_r8" : "") + (pairedRows ? "_rp" : "")
                     + (combinePrefillValueStages ? "_pv_stage" : "")
                     + (prefillGrid & 1 != 0 ? "_qb" : "") + (prefillGrid & 2 != 0 ? "_ve" : "")
                     + (u4Opt != 0 ? "_u\(u4Opt)" : "")

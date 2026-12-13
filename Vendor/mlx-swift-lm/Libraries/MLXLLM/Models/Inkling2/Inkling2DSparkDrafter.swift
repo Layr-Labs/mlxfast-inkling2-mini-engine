@@ -1,5 +1,6 @@
 import Foundation
 import MLX
+import MLXFast
 import MLXLMCommon
 import MLXNN
 
@@ -160,6 +161,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
     ) {
         self.model = model
         self.target = target
+        Self.warmForecastPrefix()
         let rowSkipParameters: MLXArray?
         if Inkling2RowSkip.enabled {
             let siblingActive = Inkling2SiblingVerify.enabled && Inkling2Kernels.fusedLayerActive
@@ -647,6 +649,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             let startWritten: Int
             let ids: MLXArray
             let rowCount: MLXArray?
+            let prefixMass: MLXArray?
             let siblingFlag: MLXArray?
             let sibAware: Bool
             let projectedKV: [(keys: MLXArray, values: MLXArray)]?
@@ -1433,6 +1436,7 @@ extension Inkling2DSparkDrafter: CBv2MTPEarlyProjecting {
         let depth = min(max(draftDepth, 1), draftLimit)
 
         var nextRowCount: MLXArray?
+        var nextPrefixMass: MLXArray?
         var nextSiblingFlag: MLXArray?
         func finishDraft(rows: MLXArray, markovFeat: MLXArray, seed: MLXArray) -> MLXArray {
             // Last proposal's state is discarded (latent-only): TERMINAL plan.
@@ -1465,6 +1469,7 @@ extension Inkling2DSparkDrafter: CBv2MTPEarlyProjecting {
                     previous = selected.ids
                     probability = selected.probability
                     nextRowCount = selected.rowCount
+                    if isFinalAppend { nextPrefixMass = selected.probability }
                     sibState = selected.siblingState
                     if depth == 2 && step == 1, let st = sibState {
                         nextSiblingFlag = st[0 ..< 1]
@@ -1499,7 +1504,7 @@ extension Inkling2DSparkDrafter: CBv2MTPEarlyProjecting {
                 return exactSpeculationAfterLookup(
                     s, contiguous: contiguous, targets: targets, drafts: drafts,
                     features: features, targetHidden: targetHidden, k: k, depth: depth,
-                    finishDraft: finishDraft, rowCount: { nextRowCount },
+                    finishDraft: finishDraft, rowCount: { nextRowCount }, prefixMass: { nextPrefixMass },
                     siblingFlag: { nextSiblingFlag })
             }
             if model.canUseFusedSpec3 && c.numHiddenLayers == 3 && features.dtype == .bfloat16 {
@@ -1521,7 +1526,7 @@ extension Inkling2DSparkDrafter: CBv2MTPEarlyProjecting {
                 let ids = finishDraft(rows: rows, markovFeat: fused.markovFeat, seed: fused.seedToken)
                 s.speculation = State.Speculation(
                     verifyDepth: k, blockDepth: depth, startWritten: start, ids: ids,
-                    rowCount: nextRowCount, siblingFlag: nextSiblingFlag, sibAware: curSib != nil,
+                    rowCount: nextRowCount, prefixMass: nextPrefixMass, siblingFlag: nextSiblingFlag, sibAware: curSib != nil,
                     projectedKV: nil, nextContiguousKeys: kBufs, nextContiguousValues: vBufs)
                 var roots: [MLXArray] = [ids]
                 roots.append(contentsOf: fused.metas)
@@ -1555,7 +1560,7 @@ extension Inkling2DSparkDrafter: CBv2MTPEarlyProjecting {
             let last = take(targetHidden.squeezed(axis: 0), accepted, axis: 0).reshaped(1, c.featureWidth)
             let ids = finishDraft(rows: rows, markovFeat: model.markovFeatures(last), seed: seedToken)
             s.speculation = State.Speculation(
-                verifyDepth: k, blockDepth: depth, startWritten: start, ids: ids, rowCount: nextRowCount,
+                verifyDepth: k, blockDepth: depth, startWritten: start, ids: ids, rowCount: nextRowCount, prefixMass: nextPrefixMass,
                 siblingFlag: nextSiblingFlag, sibAware: false,
                 projectedKV: nil, nextContiguousKeys: nextKeys, nextContiguousValues: nextValues)
             var roots: [MLXArray] = [ids]
@@ -1601,7 +1606,7 @@ extension Inkling2DSparkDrafter: CBv2MTPEarlyProjecting {
         let last = take(targetHidden[0], accepted, axis: 0).reshaped(1, c.featureWidth)
         let ids = finishDraft(rows: rows, markovFeat: model.markovFeatures(last), seed: seedToken)
         s.speculation = State.Speculation(
-            verifyDepth: k, blockDepth: depth, startWritten: start, ids: ids, rowCount: nextRowCount,
+            verifyDepth: k, blockDepth: depth, startWritten: start, ids: ids, rowCount: nextRowCount, prefixMass: nextPrefixMass,
             siblingFlag: nextSiblingFlag, sibAware: false,
             projectedKV: projectedKV, nextContiguousKeys: nil, nextContiguousValues: nil)
         var roots: [MLXArray] = [ids]
@@ -1620,7 +1625,7 @@ extension Inkling2DSparkDrafter: CBv2MTPEarlyProjecting {
         _ s: State, contiguous: ContiguousState, targets: MLXArray, drafts: MLXArray,
         features: MLXArray, targetHidden: MLXArray, k: Int, depth: Int,
         finishDraft: (MLXArray, MLXArray, MLXArray) -> MLXArray,
-        rowCount: () -> MLXArray?, siblingFlag: () -> MLXArray?
+        rowCount: () -> MLXArray?, prefixMass: () -> MLXArray?, siblingFlag: () -> MLXArray?
     ) -> [MLXArray] {
         let c = configuration
         let start = contiguous.written
@@ -1673,7 +1678,7 @@ extension Inkling2DSparkDrafter: CBv2MTPEarlyProjecting {
         let ids = finishDraft(rows, model.markovFeatures(last), seedToken)
         var spec = State.Speculation(
             verifyDepth: k, blockDepth: depth, startWritten: start, ids: ids,
-            rowCount: rowCount(), siblingFlag: siblingFlag(), sibAware: false,
+            rowCount: rowCount(), prefixMass: prefixMass(), siblingFlag: siblingFlag(), sibAware: false,
             projectedKV: nil, nextContiguousKeys: nextKeys, nextContiguousValues: nextValues)
         spec.afterLookup = true
         s.speculation = spec
@@ -1739,6 +1744,60 @@ extension Inkling2DSparkDrafter: CBv2MTPSiblingFlagProvider {
 
     public func speculationSupportsSibling(requestState: any CBv2MTPRequestState) -> Bool {
         state(requestState).speculation?.sibAware == true
+    }
+}
+
+extension Inkling2DSparkDrafter: CBv2MTPForecastPrefix {
+    // At depth two only an explicitly linear pair qualifies. A depth-three
+    // forecast has no sibling. Keep the lookup tail outside the active prefix.
+    private static let resolvePrefixKernel = MLXFast.metalKernel(
+        name: "ink2_resolve_forecast_prefix",
+        inputNames: ["copied", "forecast", "live", "forkFlag", "mass"],
+        outputNames: ["result"],
+        source: """
+            const uint i = thread_position_in_grid.x;
+            const uint d = uint(forecast_shape[1]);
+            const int rows = live[0];
+            const bool linear = d == 3u || forkFlag[0] == 0;
+            // An unanchored pair needs at least half the cumulative probability.
+            const bool strong = d == 3u || forecast[0] == copied[0] || mass[0] >= 0.5f;
+            const bool valid = strong && linear && rows >= 3 && rows <= int(d + 1u);
+            const uint slot = min(i, d - 1u);
+            result[i] = valid && int(i + 1u) < rows ? forecast[slot] : copied[i];
+            """)
+    private static let resolveTwo = resolvePrefixKernel.prepare(
+        grid: (2, 1, 1), threadGroup: (2, 1, 1), outputShapes: [[1, 2]], outputDTypes: [.int32])
+    private static let resolveThree = resolvePrefixKernel.prepare(
+        grid: (3, 1, 1), threadGroup: (3, 1, 1), outputShapes: [[1, 3]], outputDTypes: [.int32])
+
+    private static func warmForecastPrefix() {
+        let a = MLXArray([Int32(1), Int32(2)], [1, 2])
+        let b = MLXArray([Int32(1), Int32(2), Int32(3)], [1, 3])
+        let r = MLXArray([Int32(3)]), f = MLXArray([Int32(0)])
+        let mass = MLXArray([Float(0.75)])
+        eval(resolveTwo([a, b, r, f, mass]))
+        eval(resolveThree([b, a, r, f, mass]))
+    }
+
+    public func forecastPrefix(
+        _ proposal: [Int], requestState: any CBv2MTPRequestState
+    ) -> MLXArray? {
+        guard proposal.count == 2 || proposal.count == 3,
+            let s = requestState as? State, s.owner == ObjectIdentifier(self), !s.released,
+            let spec = s.speculation, spec.blockDepth == 2 || spec.blockDepth == 3,
+            !spec.afterLookup || spec.blockDepth == 2 || proposal.count == 3,
+            hasConfirmedSpeculation(requestState: s, depth: spec.blockDepth),
+            spec.ids.dtype == .int32, spec.ids.shape == [1, spec.blockDepth],
+            let mass = spec.prefixMass, mass.dtype == .float32, mass.shape == [1],
+            let active = spec.rowCount, active.dtype == .int32, active.shape == [1],
+            let flag = spec.blockDepth == 3 ? active : spec.siblingFlag,
+            flag.dtype == .int32, flag.shape == [1]
+        else { return nil }
+        // Only ids are read. In particular an exact post-lookup forecast
+        // does not change external staging's refusal to adopt its cache.
+        let copy = MLXArray(proposal.map(Int32.init), [1, proposal.count])
+        let resolve = proposal.count == 2 ? Self.resolveTwo : Self.resolveThree
+        return resolve([copy, spec.ids, active, flag, mass])[0]
     }
 }
 
