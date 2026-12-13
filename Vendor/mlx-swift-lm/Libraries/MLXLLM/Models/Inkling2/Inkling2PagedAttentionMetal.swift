@@ -3371,7 +3371,7 @@ extension Inkling2PagedAttentionMetal {
     /// partition per step, kept rolled (the record's step of two runs the same per-partition merges,
     /// `merge_partition_scalars` then `fma`, in the same order on the same values: same bits, 0.57 KB
     /// less kernel text on g17s).
-    static func fusedPrepBodyCS(bits: Int, directPrefix: Bool = false) -> String {
+    static func fusedPrepBodyCS(bits: Int, directPrefixLength: Int = 0) -> String {
         var b = fused8PrepBody
         if bits & 64 != 0 {
             // The final merge takes one partition per step (the record's step of two runs the same
@@ -3406,7 +3406,12 @@ extension Inkling2PagedAttentionMetal {
                 }
                 """)
         }
-        return directPrefix ? directPrefixBody(b) : b
+        guard (2...4).contains(directPrefixLength) else { return b }
+        // attendFusedPrep checks prod.shape[0] == batch * queries. Direct prefix
+        // requires batch == 1 and QPT == 2, so the grid's groups are known here.
+        let direct = directPrefixBody(b)
+        return csOnce(direct, "const int L = prod_shape[0] / nrows;",
+            "constexpr int L = \(directPrefixLength);")
     }
 
     private static func directPrefixBody(_ source: String) -> String {
