@@ -35,6 +35,22 @@ extension Inkling2Kernels {
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_GATE_TAIL_COALESCED"] != "0"
     /// Threadgroup size of the fused `gate_tail_flat` kernel (`NN = 3`: 256 -> 54 TGs vs 108 TGs at 128).
     static let gateTailFlatThreads = 256
+    /// `DARKBLOOM_INKLING2_GATE_TAIL_FUSE_SCALE=0` reverts to separate `gate_tail_flat` + `scale_reduce`.
+    static let gateTailFuseScaleEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_GATE_TAIL_FUSE_SCALE"] != "0"
+
+    final class GateTailScaleWorkspace: @unchecked Sendable {
+        private let lock = NSLock()
+        private var work: MLXArray?
+        func buffer(nn: Int, rows: Int, hidden: Int) -> MLXArray {
+            let need = 48 + nn * rows * hidden
+            return lock.withLock {
+                if let w = work, w.size >= need { return w }
+                let w = MLXArray([UInt32](repeating: 0, count: max(need, 48 + 3 * 4 * hidden))); work = w; return w
+            }
+        }
+    }
+    private static let defaultGateTailScaleWork = GateTailScaleWorkspace()
 
     fileprivate final class LayerConstants: @unchecked Sendable {
         private let lock = NSLock()
@@ -1974,11 +1990,7 @@ if (tid < OUTS * SK) {
             """,
         header: rowHeader)
 
-    private static let gateTailFlatKernel = MLXFast.metalKernel(
-        name: "inkling2_gate_tail_flat",
-        inputNames: ["d", "hg", "m", "f0", "g0", "f1", "g1", "f2", "g2", "liveRows"],
-        outputNames: ["vals"],
-        source: gateTailFlatSource("""
+    private static let gateTailFlatBody = """
 alignas(16) threadgroup float dv[ROWS * RANK];
 const int local = int(thread_index_in_threadgroup), gid = int(thread_position_in_grid.x);
 constexpr bool hwLayout = (H % 16 == 0) && (TA % 32 == 0);
@@ -2143,17 +2155,18 @@ for (int r = 0; r < ROWS; r++) {
     }
 }
 }
-"""),
-        header: rowHeader)
+"""
+
+    private static let gateTailFlatInputs = ["d", "hg", "m", "f0", "g0", "f1", "g1", "f2", "g2"]
+
+    private static let gateTailFlatKernel = MLXFast.metalKernel(
+        name: "inkling2_gate_tail_flat", inputNames: gateTailFlatInputs + ["liveRows"], outputNames: ["vals"],
+        source: gateTailFlatSource(gateTailFlatBody), header: rowHeader)
 
     /// `SK_HOIST & 1` Wave-2 `gate_tail_flat` (Vorlauf-Zug): hoists `wp[0..1]`, `ROWSPLIT` epilogue
     /// `hg`/`m`, and unconditional `dv` above `liveRows[0]` & `threadgroup_barrier` with rolled K-loop
     /// (`56 GPR / 0 B spill` on `g17s` + `g16s`, 0-ULP identical to `gateTailFlatKernel`).
-    private static let gateTailFlatHoistKernel = MLXFast.metalKernel(
-        name: "inkling2_gate_tail_flat_h",
-        inputNames: ["d", "hg", "m", "f0", "g0", "f1", "g1", "f2", "g2", "liveRows"],
-        outputNames: ["vals"],
-        source: """
+    private static let gateTailFlatHoistBody = """
 alignas(16) threadgroup float dv[ROWS * RANK];
 const int local = int(thread_index_in_threadgroup), gid = int(thread_position_in_grid.x);
 const int e = (((gid >> 5) << 4) | (gid & 15));
@@ -2288,8 +2301,102 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
         vals[base + e] = (1.0f - fv) * (j == 0 ? hgh0 : hgh1) + gv * (j == 0 ? mh0 : mh1);
     }
 }
+"""
+
+    private static let gateTailFlatHoistKernel = MLXFast.metalKernel(
+        name: "inkling2_gate_tail_flat_h", inputNames: gateTailFlatInputs + ["liveRows"], outputNames: ["vals"],
+        source: gateTailFlatHoistBody, header: rowHeader)
+
+    private static func gateTailFlatFusedStage1(_ body: String) -> String {
+        [("alignas(16) threadgroup float dv[ROWS * RANK];\n", ""),
+         ("const int local = int(thread_index_in_threadgroup), gid = int(thread_position_in_grid.x);\n", ""),
+         ("const int g = int(threadgroup_position_in_grid.y);\n", ""),
+         ("const int lr = min(ROWS, max(1, liveRows[0]));\n", "lr = min(ROWS, max(1, liveRows[0]));\n"),
+         ("if (e >= H) return;\n", "if (e < H) {\n")].reduce(body) { replacingOnce($0, $1.0, $1.1) } + "\n}\n"
+    }
+
+    /// Atomic-last-TG fusion of `gate_tail_flat(_h)` + `gate_tail_scale_reduce(_pairs)` (0-ULP, -24 barriers/round).
+    private static let gateTailFlatScalePairsKernel = MLXFast.metalKernel(
+        name: "inkling2_gate_tail_flat_scale_pairs",
+        inputNames: gateTailFlatInputs + ["nw0", "nw1", "nw2", "prm", "liveRows", "work"],
+        outputNames: ["out", "packedX"],
+        source: """
+constexpr int TG_FLOATS = (ROWS * RANK > ROWS * 32) ? (ROWS * RANK) : (ROWS * 32), GROUPS = (2 * H + TA - 1) / TA;
+alignas(16) threadgroup float dv[TG_FLOATS];
+const int local = int(thread_index_in_threadgroup), gid = int(thread_position_in_grid.x), g = int(threadgroup_position_in_grid.y);
+device coherent(device) float* vals = (device coherent(device) float*)(work + 48u);
+int lr = 1;
+if constexpr (HOIST && ROWS <= 4 && ROWSPLIT && RANK % 8 == 0 && sizeof(GWT) == 2 && (H % 16 == 0) && (TA % 32 == 0)) {
+\(gateTailFlatFusedStage1(gateTailFlatHoistBody))
+} else {
+\(gateTailFlatFusedStage1(gateTailFlatSource(gateTailFlatBody)))
+}
+threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+if (local == 0) {
+  device atomic_uint* ctr = (device atomic_uint*)(work + size_t(g) * 16u);
+  atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+  uint arr = atomic_fetch_add_explicit(ctr, 1u, memory_order_relaxed);
+  atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+  bool isLast = (arr == uint(GROUPS - 1));
+  ((threadgroup uint*)dv)[0] = isLast ? 1u : 0u;
+  if (isLast) atomic_store_explicit(ctr, 0u, memory_order_relaxed);
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (((threadgroup uint*)dv)[0] == 0u) return;
+threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+if constexpr (!PAIRS) (void)packedX;
+constexpr int CHUNKS = 1024 / TA, NSG_TA = TA / 32, EPT = (H + 1023) / 1024, EPT_S2 = (H + TA - 1) / TA;
+int lane = local & 31, sgi = local >> 5;
+const device NWT* nw = g == 0 ? nw0 : g == 1 ? nw1 : nw2;
+float eps = prm[0];
+NWT nwv[EPT_S2];
+#pragma unroll
+for (int k = 0; k < EPT_S2; k++) { int e = k * TA + local; nwv[k] = e < H ? nw[e] : NWT(0); }
+#pragma clang loop unroll(disable)
+for (int r = 0; r < lr; r++) {
+  size_t rowBase = (size_t(g) * ROWS + r) * H;
+  const device coherent(device) float* vr = vals + rowBase;
+  threadgroup float* redR = dv + r * 32;
+  float vs[EPT_S2];
+  #pragma unroll
+  for (int ch = 0; ch < CHUNKS; ch++) {
+    float ss = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < EPT; i++) {
+      int k = i * CHUNKS + ch, e = k * TA + local;
+      if (k < EPT_S2 && e < H) { float v = vr[e]; vs[k] = v; ss = fma(v, v, ss); }
+    }
+    float s = ink2_simd_total(ss); if (lane == 0) redR[ch * NSG_TA + sgi] = s;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float scale = 0.0f;
+  if (lane == 0) {
+    float t = 0.0f;
+    #pragma unroll
+    for (int s = 0; s < 32; s++) t += redR[s];
+    scale = metal::precise::rsqrt(t / float(H) + eps);
+  }
+  scale = simd_broadcast_first(scale);
+  device T* outRow = out + rowBase;
+  uint pOff = (uint(r) >> 1) * 2u * uint(H) + (uint(r) & 1u);
+  uint pos0 = (uint(local) & ~7u) + ((uint(local) & 1u) << 2) + ((uint(local) >> 1) & 3u);
+  device T* pBase = packedX + size_t(g) * 4u * uint(H) + 2u * pos0;
+  bool lastR = (r + 1 == lr);
+  #pragma unroll
+  for (int k = 0; k < EPT_S2; k++) {
+    int e = k * TA + local;
+    if (e < H) {
+      T value = static_cast<T>(float(nwv[k]) * (vs[k] * scale));
+      outRow[e] = value;
+      if constexpr (PAIRS) {
+        device T* b = pBase + uint(k * TA) * 2u; b[pOff] = value;
+        if (lastR) { if (r == 0) b[1] = value; if (r < 2) b[2u * uint(H)] = value; b[2u * uint(H) + 1u] = value; }
+      }
+    }
+  }
+}
 """,
-        header: rowHeader)
+        header: rowHeader, mutableInputs: ["work"])
 
     /// `DARKBLOOM_INKLING2_SK_HOIST` (bitmask, default 110 = 46 | 64; 46 = ec05ac97; 0 = 60eb31b;
     /// opt-in bits 1|16 available via =127). Each set bit swaps one small decode kernel for a copy
@@ -2516,6 +2623,9 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
         const int cnt = int(popcount(m0)) + ((!PACK_PLAN && PAIRS > 32) ? int(popcount(m1)) : 0);
         const int p_ex = PACK_PLAN ? 0 : simd_prefix_exclusive_sum(cnt);
         int p_off = p_ex, i_off = 0, nitems = 0;
+        // Effective number of pairs for a DT16 half. Adjacent active items
+        // share a loop count when the list is sorted by decreasing size.
+        uint pairWidth = uint(cnt);
         if constexpr (DESC_ITEMS) {
             const int bkt = (cnt >= 4) ? 0 : (cnt == 3 ? 1 : (cnt == 2 ? 2 : 3));
             const uint bmask = (tid < E && cnt > 0) ? (1u << uint(bkt * 8)) : 0u;
@@ -2538,6 +2648,10 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
             nitems = int(c0 + c1 + c2 + c3);
             const uint bbase = (bkt == 0) ? 0u : (bkt == 1 ? c0 : (bkt == 2 ? (c0 + c1) : (c0 + c1 + c2)));
             i_off = int(bbase + (((bprev + bex) >> uint(bkt * 8)) & 0xFFu));
+            if constexpr (PACK_PLAN && ROWS == 3 && TOPK == 8) {
+                const uint left = uint(i_off) & ~1u;
+                pairWidth = left < c1 ? 3u : (left < c1 + c2 ? 2u : 1u);
+            }
         } else {
             const int act = cnt > 0 ? 1 : 0;
             const int i_ex = simd_prefix_exclusive_sum(act);
@@ -2559,9 +2673,12 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
             if (tid < E && cnt > 0) {
                 uint mm = m0;
                 const uint p0 = ctz(mm); mm &= mm - 1u;
-                const uint p1 = (mm != 0u) ? ctz(mm) : 0u; mm &= mm - 1u;
-                const uint p2 = (mm != 0u) ? ctz(mm) : 0u;
-                items[i_off] = int(uint(tid) | (uint(cnt) << 7u) | (p0 << 9u) | (p1 << 14u) | (p2 << 19u));
+                constexpr bool sharedWidth = ROWS == 3 && TOPK == 8;
+                const uint pad = sharedWidth ? p0 : 0u;
+                const uint p1 = (mm != 0u) ? ctz(mm) : pad; mm &= mm - 1u;
+                const uint p2 = (mm != 0u) ? ctz(mm) : pad;
+                items[i_off] = int(uint(tid) | (uint(cnt) << 7u) | (p0 << 9u) | (p1 << 14u)
+                    | (p2 << 19u) | (sharedWidth ? (pairWidth << 24u) : 0u));
             }
             for (int row = nitems + tid; row < ITEMS; row += NT) {
                 items[row] = 0;
@@ -3870,7 +3987,8 @@ extension Inkling2Kernels {
         precomputedFG: (arrays: [MLXArray], dtype: DType, rank: Int)? = nil,
         epsParams: MLXArray? = nil, launchCache: LocalLaunchCache? = nil,
         onProjectionPairs: ((MLXArray) -> Void)? = nil,
-        onVals: ((MLXArray) -> Void)? = nil
+        onVals: ((MLXArray) -> Void)? = nil,
+        workspace: GateTailScaleWorkspace? = nil
     ) -> MLXArray? {
         guard gateTailCoalescedEnabled, rows >= 1, rows <= 8, (rows == 1 || gateTailSharedEnabled) else { return nil }
         let nn = gates.count, rank: Int, fg: [MLXArray], gateType: DType
@@ -3887,22 +4005,41 @@ extension Inkling2Kernels {
         }) else { return nil }
         let lc = launchCache ?? LocalLaunchCache.current
         let mf = messages.dtype == .float32 ? 0 : messages.dtype == .bfloat16 ? 1 : 2
-        let ta = nn == 1 ? 128 : gateTailFlatThreads
+        let lrScalar = liveRowsScalar(allowSkip: rows > 1), ln = nn - 1
+        let pairs = onProjectionPairs != nil && rows == 3 && dtype == .bfloat16 && hidden % 32 == 0
+        let dt: (DType) -> Int = { $0 == .float32 ? 1 : $0 == .float16 ? 2 : 0 }
+        let fuse = gateTailFuseScaleEnabled && rows <= 3 && hidden % 32 == 0 && hidden <= 10 * gateTailFlatThreads
+            && (1 ... 3).contains(nn) && gateTailFlatThreads % 32 == 0 && 1024 % gateTailFlatThreads == 0
+        let ta = (fuse || nn != 1) ? gateTailFlatThreads : 128
         let gtfHoist = (skHoist & 1) != 0 && (rows == 2 || rows == 3) && gateTailRowSplit && rank % 8 == 0 && gateType != .float32 && hidden % 16 == 0 && ta % 32 == 0
-        var key = LaunchKey(kernel: 61, dtype: dtype, weightType: down.dtype, a: hidden, b: rows)
+        var key = LaunchKey(kernel: fuse ? 70 : 61, dtype: dtype, weightType: down.dtype, a: hidden, b: rows)
         key.c = nn * 100 + msg0; key.d = rank
-        key.e = gateType == .float32 ? 1 : gateType == .float16 ? 2 : 0; key.f = mf + 4 * ta + (gateTailRowSplit ? 1024 : 0) + (gtfHoist ? (1 << 20) : 0)
-        let lrScalar = liveRowsScalar(allowSkip: rows > 1)
+        key.e = dt(gateType) + (fuse ? 4 * dt(norms[0].dtype) : 0)
+        key.f = mf + 4 * ta + (gateTailRowSplit ? 1024 : 0) + (gtfHoist ? (1 << 20) : 0) + (fuse && pairs ? (1 << 21) : 0)
+        let grid = (((2 * hidden + ta - 1) / ta) * ta, nn, 1)
+        if fuse {
+            let work = (workspace ?? defaultGateTailScaleWork).buffer(nn: nn, rows: rows, hidden: hidden)
+            onVals?(down)
+            let fused = lc.launch(key) {
+                gateTailFlatScalePairsKernel.prepare(
+                    template: [
+                        ("T", dtype), ("GWT", gateType), ("NWT", norms[0].dtype), ("H", hidden), ("RANK", rank), ("NDT", nn * rank),
+                        ("MSG0", msg0), ("MT", messages.dtype), ("TA", ta), ("ROWS", rows), ("ROWSPLIT", gateTailRowSplit), ("PAIRS", pairs), ("HOIST", gtfHoist),
+                    ],
+                    grid: grid, threadGroup: (ta, 1, 1),
+                    outputShapes: [[nn, rows, hidden], pairs ? [nn, 4, hidden] : [1]], outputDTypes: [dtype, dtype])
+            }([down, hg, messages] + fg + [norms[0], norms[min(1, ln)], norms[min(2, ln)], epsParams ?? layerConstants.param(eps), lrScalar, work])
+            if pairs { onProjectionPairs?(fused[1]) }
+            return fused[0]
+        }
         let vals = lc.launch(key) {
             (gtfHoist ? gateTailFlatHoistKernel : gateTailFlatKernel).prepare(
                 template: [("T", dtype), ("GWT", gateType), ("H", hidden), ("RANK", rank), ("NDT", nn * rank), ("MSG0", msg0), ("MT", messages.dtype), ("TA", ta), ("ROWS", rows), ("ROWSPLIT", gateTailRowSplit)],
-                grid: (((2 * hidden + ta - 1) / ta) * ta, nn, 1), threadGroup: (ta, 1, 1),
+                grid: grid, threadGroup: (ta, 1, 1),
                 outputShapes: [[nn, rows, hidden]], outputDTypes: [.float32])
         }([down, hg, messages] + fg + [lrScalar])[0]
         onVals?(vals)
-        let ln = nn - 1
         var skey = LaunchKey(kernel: 62, dtype: dtype, weightType: norms[0].dtype, a: hidden, b: rows); skey.c = nn
-        let pairs = onProjectionPairs != nil && rows == 3 && dtype == .bfloat16 && hidden % 32 == 0
         let scaleHoist = (skHoist & 16) != 0
         skey.d = (pairs ? 1 : 0) + (scaleHoist ? 2 : 0)
         let scaled = lc.launch(skey) {
@@ -4197,6 +4334,7 @@ extension Inkling2Kernels {
             kc: MLXArray, vc: MLXArray, qf: MLXArray?, mf: MLXArray?
         )
         let pairedShared, pairedDistinct: Inkling2BytesProjection.PairedProjectionPlan?
+        let gateTailScaleWork = GateTailScaleWorkspace()
         private let slcLock = NSLock()
         private struct ExpertIdRecord {
             let ids: MLXArray
@@ -4403,7 +4541,8 @@ extension Inkling2Kernels {
                 hg: fusedDown?[0] ?? prepOut[1], messages: msg, msg0: 0, norms: prep.tailNorms, eps: eps,
                 dtype: dtype, rows: rows, hidden: h, precomputedFG: prep.attnGateFG,
                 epsParams: prep.epsParams, launchCache: lc, onProjectionPairs: keepPairs,
-                onVals: qkvSlcBytes > 0 ? { qkvSlcOrderDep = $0 } : nil)
+                onVals: qkvSlcBytes > 0 ? { qkvSlcOrderDep = $0 } : nil,
+                workspace: prep.gateTailScaleWork)
             {
                 normed = flatNormed
             } else {
@@ -4647,7 +4786,7 @@ extension Inkling2Kernels {
                     [mlpGate], pre: postDown == nil ? post[0] : nil, down: postDown?[1],
                     hg: postDown?[0] ?? post[1], messages: msg, msg0: 3, norms: prep.mlpNorms, eps: mlpEps,
                     dtype: dtype, rows: rows, hidden: h, precomputedFG: prep.mlpGateFG,
-                    epsParams: prep.mlpEpsParams, launchCache: lc)
+                    epsParams: prep.mlpEpsParams, launchCache: lc, workspace: prep.gateTailScaleWork)
                 {
                     mlpInput = plane(flatMlp, 0)
                 } else {
@@ -4730,7 +4869,7 @@ extension Inkling2Kernels {
                     [mlpGate], pre: postDown == nil ? post[0] : nil, down: postDown?[1],
                     hg: postDown?[0] ?? post[1], messages: msg, msg0: 3, norms: prep.mlpNorms, eps: mlpEps,
                     dtype: dtype, rows: rows, hidden: h, precomputedFG: prep.mlpGateFG,
-                    epsParams: prep.mlpEpsParams, launchCache: lc)
+                    epsParams: prep.mlpEpsParams, launchCache: lc, workspace: prep.gateTailScaleWork)
                 {
                     mlpInput = plane(flatMlp, 0)
                 } else {
