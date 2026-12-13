@@ -462,14 +462,20 @@ return val;
 """#
     /// `PF_RES16`: `resOut` keeps the BF16 conv value `cvT`; the uint4 MoE combine rebuilds the FP32
     /// residual `float(hid) + float(cvT)` from it. `val` is unchanged.
-    private static let postAttnConvHeader16 = #"""
+    // Select the convolution row before indexing its channels. The three-state gate
+    // keeps the last tap scalar to avoid extending the lifetime of a third pointer.
+    private static func postAttnConvHeader16(selectLastRow: Bool) -> String {
+        let lastTap = selectLastRow
+            ? "const T w2=(!HAS_PREV && row<1)?T(0):(row>=1?att+size_t(row-1)*H:prev+size_t(row+2)*H)[h];"
+            : "const T w2=row>=1?att[size_t(row-1)*H+h]:(HAS_PREV?prev[size_t(row+2)*H+h]:T(0));"
+        return #"""
 template <typename T, typename TW, bool HAS_PREV, bool ADD_HID>
 static inline float rm_pac(const device T* att, const device T* prev, const device TW* taps, const device T* hid, device T* resOut, device T* convNext, int row, int L, int H, int h, float div) {
 #pragma clang fp contract(off)
 const size_t off=size_t(row)*H+h; const T xv=att[off];
-const T w0=row>=3?att[size_t(row-3)*H+h]:(HAS_PREV?prev[size_t(row)*H+h]:T(0));
-const T w1=row>=2?att[size_t(row-2)*H+h]:(HAS_PREV?prev[size_t(row+1)*H+h]:T(0));
-const T w2=row>=1?att[size_t(row-1)*H+h]:(HAS_PREV?prev[size_t(row+2)*H+h]:T(0));
+const T w0=(!HAS_PREV && row<3)?T(0):(row>=3?att+size_t(row-3)*H:prev+size_t(row)*H)[h];
+const T w1=(!HAS_PREV && row<2)?T(0):(row>=2?att+size_t(row-2)*H:prev+size_t(row+1)*H)[h];
+\#(lastTap)
 const device TW* tp=taps+size_t(h)*4; const float cur=float(xv);
 float acc=float(w0)*float(tp[0]); acc=acc+(float(w1)*float(tp[1])); acc=acc+(float(w2)*float(tp[2])); acc=acc+(cur*float(tp[3]));
 const T cvT=static_cast<T>((acc+cur)/div); float val=float(cvT);
@@ -479,6 +485,7 @@ if (row==L-1) { convNext[h]=w1; convNext[size_t(H)+h]=w2; convNext[size_t(2)*H+h
 return val;
 }
 """#
+    }
     private static let convLastExpr = "rm_pac<AT,TW,HAS_PREV,ADD_HID>(att,prev,taps,hid,resOut,convNext,int(row),L,H,h,as_type<float>(DIV))"
 
     private static func fmaSnippet(_ states: Int, _ qPref: String = "") -> (String, String) {
@@ -583,7 +590,8 @@ threadgroup_barrier(mem_flags::mem_threadgroup);
 device Y* op=mlpOut+base;
 \(rmsNormTail)
 """,
-            header: res16 ? postAttnConvHeader16 : postAttnConvHeader, ensureRowContiguous: true)
+            header: res16 ? postAttnConvHeader16(selectLastRow: true) : postAttnConvHeader,
+            ensureRowContiguous: true)
     }
 
     private static func makePostAttnMlpGate(states: Int, res16: Bool) -> MLXFast.MLXFastKernel {
@@ -598,7 +606,8 @@ device Y* op=mlpOut+base;
             outputNames: ["resOut", "convNext", "mlpInOut", "giOut"],
             source: "constexpr int NQ=1; const int L=int(threadgroups_per_grid.y);\n"
                 + singlePassAndSoftmax(states: states, lastStateExpr: convLastExpr) + "\n" + tail,
-            header: res16 ? postAttnConvHeader16 : postAttnConvHeader, ensureRowContiguous: true)
+            header: res16 ? postAttnConvHeader16(selectLastRow: states != 3) : postAttnConvHeader,
+            ensureRowContiguous: true)
     }
 
     private static func pacSetup(
