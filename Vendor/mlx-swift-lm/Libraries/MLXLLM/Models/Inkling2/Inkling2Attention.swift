@@ -624,6 +624,18 @@ final class Inkling2Attention: Module {
                 query: parts[0], relative: parts[1], sink: parts[2], gate: parts[3],
                 key: parts[4], value: parts[5])
         }
+        if !isFull, buffers.key == nil, buffers.value == nil,
+            type(of: keyProjection) == Linear.self, keyProjection.bias == nil,
+            type(of: valueProjection) == Linear.self, valueProjection.bias == nil,
+            let (qRes, kRes, vRes) = Inkling2PrefillGEMM.fastMatmul3(
+                x, key, value, wQ: queryWeight, pwQ: buffers.queryPadded,
+                wK: keyProjection.weight, wV: valueProjection.weight)
+        {
+            let q = split(qRes, querySizes)
+            return ConcatenatedProducts(
+                query: q[0], relative: q[1], sink: q[2], gate: q[3],
+                key: kRes, value: vRes)
+        }
         let q = split(
             matmulProj(x, transposedWeight: queryWeight, paddedWeight: buffers.queryPadded),
             querySizes)

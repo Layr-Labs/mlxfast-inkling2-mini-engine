@@ -1302,7 +1302,125 @@ enum Inkling2PagedAttentionMetal {
     /// relative bias by R x proj on the accelerators), so a query's bits depend
     /// only on its own inputs and position: chunk- and batch-invariant, not
     /// bit-equal to the decode/verify kernels.
-    static func prefillSource(combineValueStages: Bool) -> String {
+    static func prefillSource(combineValueStages: Bool, ringBias: Bool = false) -> String {
+        let rbLayout = ringBias ? #"""
+            static_assert(DENSE_PREFILL && PREFILL_REG8 && S_IN_REG && NS == 1 && BIAS == 1);
+            static_assert(QPT == 16 && GQA == 3 && BK == 32 && D == 128 && DREL == 16 && REL == 1024);
+            threadgroup float4 rb[16 * 10];
+            threadgroup float* scratch = reinterpret_cast<threadgroup float*>(rb);
+            const int rbBase = qfirst & ~3;
+            const int own0 = fc.y * 10 + 9 - fc.x / 4;
+            const int own1 = own0 + 80;
+        """# : #"""
+            threadgroup float scratch_all[NS * 16 * 32];
+            threadgroup float* scratch = scratch_all + sg * (16 * 32);
+        """#
+        let rbStep = ringBias ? #"""
+                {
+                    if (k0 == 0) {
+                        vec<float, 8> hi = 0.0f, unused = 0.0f;
+                        vec<T, 8> p0, p1 = vec<T, 8>(T(0));
+                        _Pragma("clang loop unroll(full)")
+                        for (int r = 0; r < 2; r++) {
+                            const int t = fc.y + r * 8;
+                            const vec<T, 4> v0 = na::load_proj4<T, REL, DREL, ALIGN4>(proj, t, rbBase + fc.x);
+                            _Pragma("clang loop unroll(full)")
+                            for (int e = 0; e < 4; e++) p0[r * 4 + e] = v0[e];
+                        }
+                        na::mma<float, T, T, false>(hi, unused, rf_hoisted, p0, p1);
+                        if (fc.x < 8) {
+                            rb[own0 - 8] = float4(hi[3], hi[2], hi[1], hi[0]);
+                            rb[own1 - 8] = float4(hi[7], hi[6], hi[5], hi[4]);
+                        }
+                    } else if (fc.x < 8) {
+                        // Each lane transfers its own old low words before replacing them.
+                        rb[own0 - 8] = rb[own0];
+                        rb[own1 - 8] = rb[own1];
+                    }
+                    vec<float, 8> a0 = 0.0f, a1 = 0.0f;
+                    if (dbase + 32 > 0) {
+                        vec<T, 8> p0, p1;
+                        _Pragma("clang loop unroll(full)")
+                        for (int r = 0; r < 2; r++) {
+                            const int t = fc.y + r * 8;
+                            const vec<T, 4> v0 = na::load_proj4<T, REL, DREL, ALIGN4>(proj, t, dbase + fc.x);
+                            const vec<T, 4> v1 = na::load_proj4<T, REL, DREL, ALIGN4>(proj, t, dbase + 16 + fc.x);
+                            _Pragma("clang loop unroll(full)")
+                            for (int e = 0; e < 4; e++) { p0[r * 4 + e] = v0[e]; p1[r * 4 + e] = v1[e]; }
+                        }
+                        na::mma<float, T, T, false>(a0, a1, rf_hoisted, p0, p1);
+                    }
+                    rb[own0] = float4(a0[3], a0[2], a0[1], a0[0]);
+                    rb[own1] = float4(a0[7], a0[6], a0[5], a0[4]);
+                    rb[own0 - 4] = float4(a1[3], a1[2], a1[1], a1[0]);
+                    rb[own1 - 4] = float4(a1[7], a1[6], a1[5], a1[4]);
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                }
+        """# : #"""
+                if (do_bias) {
+                    if constexpr (!S_IN_REG) {
+                        simdgroup_barrier(mem_flags::mem_threadgroup);
+                    }
+                    const vec<T, 8> rf = rf_hoisted;
+                    if (dbase + 32 > 0) {
+                        vec<float, 8> a0 = 0.0f, a1 = 0.0f;
+                        vec<T, 8> p0, p1;
+                        _Pragma("clang loop unroll(full)")
+                        for (int r = 0; r < 2; r++) {
+                            const int t = fc.y + r * 8;
+                            const vec<T, 4> v0 = na::load_proj4<T, REL, DREL, ALIGN4>(proj, t, dbase + fc.x);
+                            const vec<T, 4> v1 = na::load_proj4<T, REL, DREL, ALIGN4>(proj, t, dbase + 16 + fc.x);
+                            _Pragma("clang loop unroll(full)")
+                            for (int e = 0; e < 4; e++) { p0[r * 4 + e] = v0[e]; p1[r * 4 + e] = v1[e]; }
+                        }
+                        na::mma<float, T, T, false>(a0, a1, rf, p0, p1);
+                        const int d0 = dbase + fc.x;
+                        _Pragma("clang loop unroll(full)")
+                        for (int e = 0; e < 4; e++) {
+                            const int kr0_0 = qpos0 - (d0 + e) - k0;
+                            if (uint(kr0_0) < 32u) scratch[fc.y * 32 + kr0_0] = a0[e];
+                            if (uint(kr0_0 - 16) < 32u) scratch[fc.y * 32 + (kr0_0 - 16)] = a1[e];
+                            const int kr0_1 = qpos1 - (d0 + e) - k0;
+                            if (uint(kr0_1) < 32u) scratch[(fc.y + 8) * 32 + kr0_1] = a0[4 + e];
+                            if (uint(kr0_1 - 16) < 32u) scratch[(fc.y + 8) * 32 + (kr0_1 - 16)] = a1[4 + e];
+                        }
+                    }
+                    if (dspan >= 32 && dbase + 32 < REL) {
+                        vec<float, 8> a0 = 0.0f, a1 = 0.0f;
+                        vec<T, 8> p0, p1 = vec<T, 8>(T(0));
+                        _Pragma("clang loop unroll(full)")
+                        for (int r = 0; r < 2; r++) {
+                            const int t = fc.y + r * 8;
+                            const vec<T, 4> v0 = na::load_proj4<T, REL, DREL, ALIGN4>(proj, t, dbase + 32 + fc.x);
+                            _Pragma("clang loop unroll(full)")
+                            for (int e = 0; e < 4; e++) p0[r * 4 + e] = v0[e];
+                        }
+                        na::mma<float, T, T, false>(a0, a1, rf, p0, p1);
+                        const int d0 = dbase + 32 + fc.x;
+                        _Pragma("clang loop unroll(full)")
+                        for (int e = 0; e < 4; e++) {
+                            const int kr0_0 = qpos0 - (d0 + e) - k0;
+                            if (uint(kr0_0) < 32u) scratch[fc.y * 32 + kr0_0] = a0[e];
+                            const int kr0_1 = qpos1 - (d0 + e) - k0;
+                            if (uint(kr0_1) < 32u) scratch[(fc.y + 8) * 32 + kr0_1] = a0[4 + e];
+                        }
+                    }
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                }
+        """#
+        let rbRead = ringBias ? #"""
+                    const int off0 = fc.y * 40 + 7 - (qpos0 - rbBase) + fc.x;
+                    const int off1 = (fc.y + 8) * 40 + 7 - (qpos1 - rbBase) + fc.x;
+                    const float4 bA0 = float4(*reinterpret_cast<const threadgroup packed_float4*>(scratch + off0));
+                    const float4 bB0 = float4(*reinterpret_cast<const threadgroup packed_float4*>(scratch + off0 + 16));
+                    const float4 bA1 = float4(*reinterpret_cast<const threadgroup packed_float4*>(scratch + off1));
+                    const float4 bB1 = float4(*reinterpret_cast<const threadgroup packed_float4*>(scratch + off1 + 16));
+        """# : #"""
+                    const float4 bA0 = *reinterpret_cast<const threadgroup float4*>(scratch + fc.y * 32 + fc.x);
+                    const float4 bB0 = *reinterpret_cast<const threadgroup float4*>(scratch + fc.y * 32 + 16 + fc.x);
+                    const float4 bA1 = *reinterpret_cast<const threadgroup float4*>(scratch + (fc.y + 8) * 32 + fc.x);
+                    const float4 bB1 = *reinterpret_cast<const threadgroup float4*>(scratch + (fc.y + 8) * 32 + 16 + fc.x);
+        """#
         let valueStageGeometry = combineValueStages
             ? "    static_assert(S_IN_REG && (PREFILL_REG8 ? (REG_NF == 8 && STAGE_NF == 0) : (REG_NF == 4 && STAGE_NF == 4)) && NS == 1);\n" : ""
         return #"""
@@ -1437,13 +1555,7 @@ enum Inkling2PagedAttentionMetal {
             }
             float m[2] = {-FLT_MAX, -FLT_MAX};
             float l[2] = {0.0f, 0.0f};
-            // The first bias product also covers the leading distances of the next key tile.
-            // Keep the overlap in the same SIMD group's scratch, with no change to the MMA order.
-            constexpr bool CARRY_BIAS = DENSE_PREFILL && PREFILL_REG8 && NS == 1
-                && GQA == 3 && D == 128 && QPT == 16 && DREL == 16 && REL % 4 == 0;
-            constexpr int BIAS_STRIDE = CARRY_BIAS ? 40 : 32;
-            threadgroup float scratch_all[NS * 16 * BIAS_STRIDE];
-            threadgroup float* scratch = scratch_all + sg * (16 * BIAS_STRIDE);
+        \#(rbLayout)
             const device int32_t* table = tables + (size_t)b * maxp;
             const size_t head = (size_t)kvh * S * D;
             const int dense_stride = TM ? KVH * D : D;
@@ -1459,68 +1571,7 @@ enum Inkling2PagedAttentionMetal {
                 const int dbase = ALIGN4 ? (dbase_raw & ~3) : dbase_raw;
                 const int dspan = qlast - k0 - dbase;
                 const bool do_bias = (BIAS == 1 && dbase < REL);
-                auto bias_col = [&](int j) {
-                    if constexpr (!CARRY_BIAS) return j;
-                    return j < 8 ? j ^ (k0 & 32) : j >= 32 ? j ^ (k0 & 32) : j;
-                };
-                if (do_bias) {
-                    if constexpr (!S_IN_REG) {
-                        simdgroup_barrier(mem_flags::mem_threadgroup);
-                    }
-                    const vec<T, 8> rf = rf_hoisted;
-                    if (dbase + 32 > 0) {
-                        vec<float, 8> a0 = 0.0f, a1 = 0.0f;
-                        vec<T, 8> p0, p1;
-                        _Pragma("clang loop unroll(full)")
-                        for (int r = 0; r < 2; r++) {
-                            const int t = fc.y + r * 8;
-                            const vec<T, 4> v0 = na::load_proj4<T, REL, DREL, ALIGN4>(proj, t, dbase + fc.x);
-                            const vec<T, 4> v1 = na::load_proj4<T, REL, DREL, ALIGN4>(proj, t, dbase + 16 + fc.x);
-                            _Pragma("clang loop unroll(full)")
-                            for (int e = 0; e < 4; e++) { p0[r * 4 + e] = v0[e]; p1[r * 4 + e] = v1[e]; }
-                        }
-                        na::mma<float, T, T, false>(a0, a1, rf, p0, p1);
-                        const int d0 = dbase + fc.x;
-                        _Pragma("clang loop unroll(full)")
-                        for (int e = 0; e < 4; e++) {
-                            const int kr0_0 = qpos0 - (d0 + e) - k0;
-                            const int kr0_1 = qpos1 - (d0 + e) - k0;
-                            if constexpr (CARRY_BIAS) {
-                                // Each row writes 32 consecutive keys starting 1...8 places into the tile.
-                                scratch[fc.y * BIAS_STRIDE + bias_col(kr0_0)] = a0[e];
-                                scratch[fc.y * BIAS_STRIDE + bias_col(kr0_0 - 16)] = a1[e];
-                                scratch[(fc.y + 8) * BIAS_STRIDE + bias_col(kr0_1)] = a0[4 + e];
-                                scratch[(fc.y + 8) * BIAS_STRIDE + bias_col(kr0_1 - 16)] = a1[4 + e];
-                            } else {
-                                if (uint(kr0_0) < 32u) scratch[fc.y * 32 + kr0_0] = a0[e];
-                                if (uint(kr0_0 - 16) < 32u) scratch[fc.y * 32 + (kr0_0 - 16)] = a1[e];
-                                if (uint(kr0_1) < 32u) scratch[(fc.y + 8) * 32 + kr0_1] = a0[4 + e];
-                                if (uint(kr0_1 - 16) < 32u) scratch[(fc.y + 8) * 32 + (kr0_1 - 16)] = a1[4 + e];
-                            }
-                        }
-                    }
-                    if (dspan >= 32 && dbase + 32 < REL && (!CARRY_BIAS || k0 == k_beg)) {
-                        vec<float, 8> a0 = 0.0f, a1 = 0.0f;
-                        vec<T, 8> p0, p1 = vec<T, 8>(T(0));
-                        _Pragma("clang loop unroll(full)")
-                        for (int r = 0; r < 2; r++) {
-                            const int t = fc.y + r * 8;
-                            const vec<T, 4> v0 = na::load_proj4<T, REL, DREL, ALIGN4>(proj, t, dbase + 32 + fc.x);
-                            _Pragma("clang loop unroll(full)")
-                            for (int e = 0; e < 4; e++) p0[r * 4 + e] = v0[e];
-                        }
-                        na::mma<float, T, T, false>(a0, a1, rf, p0, p1);
-                        const int d0 = dbase + 32 + fc.x;
-                        _Pragma("clang loop unroll(full)")
-                        for (int e = 0; e < 4; e++) {
-                            const int kr0_0 = qpos0 - (d0 + e) - k0;
-                            if (uint(kr0_0) < 32u) scratch[fc.y * BIAS_STRIDE + kr0_0] = a0[e];
-                            const int kr0_1 = qpos1 - (d0 + e) - k0;
-                            if (uint(kr0_1) < 32u) scratch[(fc.y + 8) * BIAS_STRIDE + kr0_1] = a0[4 + e];
-                        }
-                    }
-                    simdgroup_barrier(mem_flags::mem_threadgroup);
-                }
+        \#(rbStep)
                 const bool fast_dense = DENSE_PREFILL || (k0 >= max(kmin, qstart) && k0 + BK - 1 < qstart + L);
                 const bool fast_cached = (!fast_dense && k0 >= kmin && k0 + BK - 1 < qstart);
                 int ea = 0, eb = 0;
@@ -1606,10 +1657,7 @@ enum Inkling2PagedAttentionMetal {
                 s0 *= scale_log2e;
                 s1 *= scale_log2e;
                 if (do_bias) {
-                    const float4 bA0 = *reinterpret_cast<const threadgroup float4*>(scratch + fc.y * BIAS_STRIDE + bias_col(fc.x));
-                    const float4 bB0 = *reinterpret_cast<const threadgroup float4*>(scratch + fc.y * BIAS_STRIDE + bias_col(16 + fc.x));
-                    const float4 bA1 = *reinterpret_cast<const threadgroup float4*>(scratch + (fc.y + 8) * BIAS_STRIDE + bias_col(fc.x));
-                    const float4 bB1 = *reinterpret_cast<const threadgroup float4*>(scratch + (fc.y + 8) * BIAS_STRIDE + bias_col(16 + fc.x));
+        \#(rbRead)
                     if (DENSE_PREFILL && interior && (qlast - k0 < REL)) {
                         _Pragma("clang loop unroll(full)")
                         for (int e = 0; e < 4; e++) {
@@ -3371,7 +3419,7 @@ extension Inkling2PagedAttentionMetal {
     /// partition per step, kept rolled (the record's step of two runs the same per-partition merges,
     /// `merge_partition_scalars` then `fma`, in the same order on the same values: same bits, 0.57 KB
     /// less kernel text on g17s).
-    static func fusedPrepBodyCS(bits: Int, directPrefix: Bool = false) -> String {
+    static func fusedPrepBodyCS(bits: Int, directPrefixLength: Int = 0) -> String {
         var b = fused8PrepBody
         if bits & 64 != 0 {
             // The final merge takes one partition per step (the record's step of two runs the same
@@ -3406,7 +3454,12 @@ extension Inkling2PagedAttentionMetal {
                 }
                 """)
         }
-        return directPrefix ? directPrefixBody(b) : b
+        guard (2...4).contains(directPrefixLength) else { return b }
+        // attendFusedPrep checks prod.shape[0] == batch * queries. Direct prefix
+        // requires batch == 1 and QPT == 2, so the grid's groups are known here.
+        let direct = directPrefixBody(b)
+        return csOnce(direct, "const int L = prod_shape[0] / nrows;",
+            "constexpr int L = \(directPrefixLength);")
     }
 
     private static func directPrefixBody(_ source: String) -> String {
