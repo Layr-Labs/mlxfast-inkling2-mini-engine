@@ -22,6 +22,9 @@ public final class Inkling2BytesRows: @unchecked Sendable {
     let preTileCount: Int
     let escapes: MLXArray
     let rowOffsets: MLXArray
+    /// FIXTAB layout: `escapes` carries the tagged steps' fix words after its own entries and `preEscMask` is
+    /// `[numTiles, SK, 2]` (tag word, first record slot of the chain); false = the record's arrays.
+    let fixtab: Bool
 
     public var byteCount: Int {
         packed.nbytes + (packedTile?.nbytes ?? 0) + (packedPreTile?.nbytes ?? 0)
@@ -33,7 +36,7 @@ public final class Inkling2BytesRows: @unchecked Sendable {
         packed: MLXArray, packedTile: MLXArray? = nil,
         packedPreTile: MLXArray? = nil, preEscMask: MLXArray? = nil,
         preTileSizes: [Int] = [], preTileSK: Int = 0, preTileCount: Int = 0,
-        escapes: MLXArray, rowOffsets: MLXArray
+        escapes: MLXArray, rowOffsets: MLXArray, fixtab: Bool = false
     ) {
         self.rows = rows
         self.columns = columns
@@ -47,6 +50,7 @@ public final class Inkling2BytesRows: @unchecked Sendable {
         self.preTileCount = preTileCount
         self.escapes = escapes
         self.rowOffsets = rowOffsets
+        self.fixtab = fixtab
     }
 
     public convenience init(_ weight: MLXArray) throws {
@@ -69,7 +73,7 @@ public final class Inkling2BytesRows: @unchecked Sendable {
             packedPreTile: built.packedPreTile, preEscMask: built.preEscMask,
             preTileSizes: built.preTileSizes, preTileSK: built.preTileSK,
             preTileCount: built.preTileCount,
-            escapes: built.escapes, rowOffsets: built.rowOffsets)
+            escapes: built.escapes, rowOffsets: built.rowOffsets, fixtab: built.fixtab)
     }
 
     private static func bestExponentBase(_ histHost: [UInt32]) -> Int {
@@ -265,16 +269,23 @@ public final class Inkling2BytesRows: @unchecked Sendable {
                 if f.ok.item(Bool.self) {
                     let verifiedTile = (f.tileMM?.item(UInt32.self) == 0) ? f.packedTile : nil
                     let preOK = (f.preTileMM?.item(UInt32.self) == 0)
+                    var fix: (escapes: MLXArray, mask: MLXArray)? = nil
+                    if preOK, Inkling2BytesProjection.fixtabEnabled, let mask = f.preEscMask, let tiled = f.packedPreTile {
+                        fix = buildFixTable(
+                            tiled: tiled, escMask: mask, escapes: f.escapes, rowOffsets: f.rowOffsets,
+                            original: f.packedItem.item.w16, base: f.packedItem.base, k: f.packedItem.item.k,
+                            sk: f.preSK, sizes: f.preSizes, numTiles: f.preTiles)
+                    }
                     results[f.packedItem.item.index] = Inkling2BytesRows(
                         rows: f.packedItem.item.n, columns: f.packedItem.item.k,
                         base: f.packedItem.base, packed: f.packedItem.packed,
                         packedTile: verifiedTile,
                         packedPreTile: preOK ? f.packedPreTile : nil,
-                        preEscMask: preOK ? f.preEscMask : nil,
+                        preEscMask: preOK ? (fix?.mask ?? f.preEscMask) : nil,
                         preTileSizes: preOK ? f.preSizes : [],
                         preTileSK: preOK ? f.preSK : 0,
                         preTileCount: preOK ? f.preTiles : 0,
-                        escapes: f.escapes, rowOffsets: f.rowOffsets)
+                        escapes: fix?.escapes ?? f.escapes, rowOffsets: f.rowOffsets, fixtab: fix != nil)
                 }
             }
             start = end
@@ -597,6 +608,32 @@ public final class Inkling2BytesRows: @unchecked Sendable {
                     bytes_pre_mma_esc_row(a0, wA.x, wA.y, wA.z, b2, correction, esc, offs, row0, k0, ub, vb);
                     bytes_pre_mma_esc_row(a1, wA.w, wB.x, wB.y, b2, correction, esc, offs, row0 + d1, k0, ub, vb);
                 }
+            }
+            // FIXTAB fix words (fast ^ true) differ from zero only in the exponent fields (bits 7..14 and 23..30), so one
+            // uint carries the fields of two words: bytes 0 and 2 for the even word, bytes 1 and 3 for the odd word.
+            inline uint ink2_fx_even(uint v) { return (v & 0x00FF00FFu) << 7; }
+            inline uint ink2_fx_odd(uint v) { return (v & 0xFF00FF00u) >> 1; }
+            inline uint ink2_fx_pack(uint x0, uint x1) { return ((x0 >> 7) & 0x00FF00FFu) | ((x1 << 1) & 0xFF00FF00u); }
+            // FIXTAB: one step of the coded pre-product. The fast words are formed once (the tag-0 math); a tagged
+            // step (uniform or search tag) XORs its load-time fix words (one uint4 per lane, unpacked with
+            // `ink2_fx_even` / `ink2_fx_odd`); then the 8 MMAs in the record's per-accumulator order. `fallback` is not
+            // read: every tagged step takes the XOR.
+            inline void bytes_pre_mma_2x_fx(
+                thread simdgroup_float8x8& a0, thread simdgroup_float8x8& a1,
+                uint4 wA, uint2 wB, uint tag, uint fallback, const device uint4* fxp, uint b2, bfloat4 ub, bfloat4 vb) {
+                const uint q0a = wA.x & 0x87FF87FFu, q1a = wA.y & 0x87FF87FFu, q2a = wA.z & 0x87FF87FFu, q3a = bytes_pre_q67(wA.x, wA.y, wA.z);
+                const uint q0b = wA.w & 0x87FF87FFu, q1b = wB.x & 0x87FF87FFu, q2b = wB.y & 0x87FF87FFu, q3b = bytes_pre_q67(wA.w, wB.x, wB.y);
+                uint p0a = q0a + b2, p1a = q1a + b2, p2a = q2a + b2, p3a = q3a + b2;
+                uint p0b = q0b + b2, p1b = q1b + b2, p2b = q2b + b2, p3b = q3b + b2;
+                if (__builtin_expect(tag != 0u, 0)) {
+                    const uint4 xv = fxp[0];
+                    p0a ^= ink2_fx_even(xv.x); p1a ^= ink2_fx_odd(xv.x); p2a ^= ink2_fx_even(xv.y); p3a ^= ink2_fx_odd(xv.y);
+                    p0b ^= ink2_fx_even(xv.z); p1b ^= ink2_fx_odd(xv.z); p2b ^= ink2_fx_even(xv.w); p3b ^= ink2_fx_odd(xv.w);
+                }
+                bytes_mma_1pair(a0, p0a, ub.x, vb.x); bytes_mma_1pair(a1, p0b, ub.x, vb.x);
+                bytes_mma_1pair(a0, p1a, ub.y, vb.y); bytes_mma_1pair(a1, p1b, ub.y, vb.y);
+                bytes_mma_1pair(a0, p2a, ub.z, vb.z); bytes_mma_1pair(a1, p2b, ub.z, vb.z);
+                bytes_mma_1pair(a0, p3a, ub.w, vb.w); bytes_mma_1pair(a1, p3b, ub.w, vb.w);
             }
             inline void bytes_mma_4x_bf16(
                 thread simdgroup_float8x8& acc, uint4 wp, bfloat4 ub, bfloat4 vb) {
@@ -960,6 +997,175 @@ public final class Inkling2BytesRows: @unchecked Sendable {
             outputShapes: [[1]], outputDTypes: [.uint32], initValue: 0)[0]
         return (out[0], out[1], mm, numTiles)
     }
+
+
+    /// FIXTAB: builds the tagged steps' fix words and the `[numTiles, SK, 2]` record words (see `fixtab`). Returns nil when
+    /// the bank has no tagged step or when any decoded weight of a tagged step differs from the source BF16 value.
+    fileprivate static func buildFixTable(
+        tiled: MLXArray, escMask: MLXArray, escapes: MLXArray, rowOffsets: MLXArray, original: MLXArray,
+        base: Int, k: Int, sk: Int, sizes: [Int], numTiles: Int
+    ) -> (escapes: MLXArray, mask: MLXArray)? {
+        let nsb = k / 32
+        guard sk > 0, numTiles > 0, nsb > 0, escapes.ndim == 1 else { return nil }
+        let bits = nsb <= 10 * sk ? 3 : (nsb <= 16 * sk ? 2 : 1)
+        let search = UInt32((1 << bits) - 1)
+        let maskHost = escMask.asArray(UInt32.self)
+        guard maskHost.count == numTiles * sk else { return nil }
+        // Records are chain-first: chain (tile, ks) owns records fbBase ..< fbBase + (its tagged steps), in step order j.
+        var fbBaseHost = [UInt32](repeating: 0, count: max(8, numTiles * sk))
+        var total = 0
+        for i in 0 ..< numTiles * sk {
+            fbBaseHost[i] = UInt32(total)
+            let ks = i % sk
+            guard ks < nsb else { continue }
+            let steps = (nsb - ks + sk - 1) / sk
+            let w = maskHost[i]
+            for j in 0 ..< steps where ((w >> UInt32(j * bits)) & search) != 0 { total += 1 }
+        }
+        guard total > 0 else { return nil }
+        var tileRowsHost: [UInt32] = []
+        var col = 0
+        for nseg in sizes {
+            let tiles = (nseg + 15) / 16
+            for t in 0 ..< tiles {
+                let first0 = t * 16
+                let nb0 = min(first0, nseg - 8)
+                let nb1 = first0 + 8 < nseg ? min(first0 + 8, nseg - 8) : nb0
+                tileRowsHost.append(UInt32(col + nb0))
+                tileRowsHost.append(UInt32(col + nb1))
+            }
+            col += nseg
+        }
+        guard tileRowsHost.count == numTiles * 2 else { return nil }
+        let tileRows = MLXArray(tileRowsHost, [numTiles, 2])
+        let prm = MLXArray([UInt32(numTiles), UInt32(nsb), UInt32(sk), UInt32(base), UInt32(k), 0, 0, 0], [8])
+        let fbBase = MLXArray(fbBaseHost, [fbBaseHost.count])
+        let grid = ((numTiles * nsb * 32 + 255) / 256) * 256
+        let table = buildFixTableKernel(
+            [tiled, escMask, escapes, rowOffsets, tileRows, prm, fbBase],
+            grid: (grid, 1, 1), threadGroup: (256, 1, 1),
+            outputShapes: [[total * 128]], outputDTypes: [.uint32], initValue: 0)[0]
+        let mm = verifyFixTableKernel(
+            [table, tiled, escMask, tileRows, prm, fbBase, original],
+            grid: (grid, 1, 1), threadGroup: (256, 1, 1),
+            outputShapes: [[1]], outputDTypes: [.uint32], initValue: 0)[0]
+        eval(table, mm)
+        guard mm.item(UInt32.self) == 0 else { return nil }
+        // The table follows the bank's own escape entries, 4-uint aligned; a chain's record word holds its first slot
+        // in uint4 units, so slot (record r, lane) is uint4 index slot0 + r * 32 + lane.
+        let own = escapes.dim(0)
+        let pad = (4 - own % 4) % 4
+        let slot0 = (own + pad) / 4
+        var parts: [MLXArray] = [escapes]
+        if pad > 0 { parts.append(MLXArray([UInt32](repeating: 0, count: pad), [pad])) }
+        parts.append(table)
+        let extended = concatenated(parts, axis: 0)
+        var recHost = [UInt32](repeating: 0, count: numTiles * sk * 2)
+        for i in 0 ..< numTiles * sk {
+            recHost[2 * i] = maskHost[i]
+            recHost[2 * i + 1] = UInt32(slot0) + fbBaseHost[i] * 32
+        }
+        let rec = MLXArray(recHost, [numTiles, sk, 2])
+        eval(extended, rec)
+        return (extended, rec)
+    }
+
+    private static let fixStepHeader = """
+inline uint ink2_fix_mask(uint u0, uint u1, uint u2) {
+    const uint q0 = u0 & 0x87FF87FFu, q1 = u1 & 0x87FF87FFu, q2 = u2 & 0x87FF87FFu, q3 = bytes_pre_q67(u0, u1, u2);
+    return ((q0 & 0x0780u) == 0x0780u ? 1u : 0u) | ((q0 & 0x07800000u) == 0x07800000u ? 2u : 0u)
+        | ((q1 & 0x0780u) == 0x0780u ? 4u : 0u) | ((q1 & 0x07800000u) == 0x07800000u ? 8u : 0u)
+        | ((q2 & 0x0780u) == 0x0780u ? 16u : 0u) | ((q2 & 0x07800000u) == 0x07800000u ? 32u : 0u)
+        | ((q3 & 0x0780u) == 0x0780u ? 64u : 0u) | ((q3 & 0x07800000u) == 0x07800000u ? 128u : 0u);
+}
+inline bool ink2_fix_index(const device uint* escMask, const device uint* fbBase, uint tile, uint s, uint nsb, uint sk,
+                           thread uint& f) {
+    const uint bits = nsb <= 10u * sk ? 3u : (nsb <= 16u * sk ? 2u : 1u);
+    const uint search = (1u << bits) - 1u, ks = s % sk, j = s / sk;
+    const uint w = escMask[tile * sk + ks];
+    if (((w >> (j * bits)) & search) == 0u) return false;
+    f = fbBase[tile * sk + ks];
+    for (uint jj = 0; jj < j; ++jj) f += ((w >> (jj * bits)) & search) != 0u ? 1u : 0u;
+    return true;
+}
+"""
+
+    private static let buildFixTableKernel = MLXFast.metalKernel(
+        name: "inkling2_bytes_rows_fixtab_build",
+        inputNames: ["tiled", "escMask", "esc", "offs", "tileRows", "prm", "fbBase"],
+        outputNames: ["table"],
+        source: """
+const uint numTiles = prm[0], nsb = prm[1], sk = prm[2], step = thread_position_in_grid.x >> 5;
+if (step >= numTiles * nsb) return;
+const uint lane = thread_position_in_grid.x & 31u, tile = step / nsb, s = step % nsb;
+uint f = 0u;
+if (!ink2_fix_index(escMask, fbBase, tile, s, nsb, sk, f)) return;
+const uint qid = lane >> 2, fm = (qid & 4u) + ((lane >> 1) & 3u), sub = (qid & 2u) | (lane & 1u);
+const device uint* tp = tiled + size_t(step) * 192u;
+const uint4 a = ((const device uint4*)tp)[lane];
+const uint2 b = ((const device uint2*)(tp + 128u))[lane];
+const uint k0 = s * 32u + sub * 8u, b2 = (prm[3] * 0x10001u) << 7;
+device uint* dst = table + (size_t(f) * 32u + lane) * 4u;
+for (uint h = 0; h < 2u; ++h) {
+    const uint u0 = h == 0u ? a.x : a.w, u1 = h == 0u ? a.y : b.x, u2 = h == 0u ? a.z : b.y;
+    const uint row = tileRows[tile * 2u + h] + fm;
+    // fast words: the tag-0 math; true words: the record's escape search (search tag) or carry correction (uniform tag)
+    uint fw[4] = {(u0 & 0x87FF87FFu) + b2, (u1 & 0x87FF87FFu) + b2, (u2 & 0x87FF87FFu) + b2, bytes_pre_q67(u0, u1, u2) + b2};
+    uint tw[4] = {fw[0], fw[1], fw[2], fw[3]};
+    const uint bitsU = nsb <= 10u * sk ? 3u : (nsb <= 16u * sk ? 2u : 1u), searchU = (1u << bitsU) - 1u;
+    const uint tagU = (escMask[tile * sk + (s % sk)] >> ((s / sk) * bitsU)) & searchU;
+    if (tagU == searchU) {
+        uint m = ink2_fix_mask(u0, u1, u2);
+        while (m != 0u) {
+            const uint t = ctz(m); m &= m - 1u;
+            const uint e = bytes_escape(esc, offs, row, k0 + t), p = t >> 1, sh = (t & 1u) << 4;
+            const uint lm = ~(0x7F80u << sh), lv = (e << 7) << sh;
+            tw[p] = (tw[p] & lm) | lv;
+        }
+    } else {
+        // uniform tag: the record's carry correction, exactly as `bytes_pre_mma_esc_row` applies it
+        const uint c = 15u + tagU;
+        const uint q[4] = {u0 & 0x87FF87FFu, u1 & 0x87FF87FFu, u2 & 0x87FF87FFu, bytes_pre_q67(u0, u1, u2)};
+        for (uint i = 0; i < 4u; ++i) tw[i] = fw[i] - (((q[i] + 0x00800080u) & 0x08000800u) >> 4u) * c;
+    }
+    dst[h * 2u] = ink2_fx_pack(fw[0] ^ tw[0], fw[1] ^ tw[1]);
+    dst[h * 2u + 1u] = ink2_fx_pack(fw[2] ^ tw[2], fw[3] ^ tw[3]);
+}
+""",
+        header: header + fixStepHeader)
+
+    private static let verifyFixTableKernel = MLXFast.metalKernel(
+        name: "inkling2_bytes_rows_fixtab_verify",
+        inputNames: ["table", "tiled", "escMask", "tileRows", "prm", "fbBase", "original"],
+        outputNames: ["mismatches"],
+        source: """
+const uint numTiles = prm[0], nsb = prm[1], sk = prm[2], k = prm[4], step = thread_position_in_grid.x >> 5;
+if (step >= numTiles * nsb) return;
+const uint lane = thread_position_in_grid.x & 31u, tile = step / nsb, s = step % nsb;
+uint f = 0u;
+if (!ink2_fix_index(escMask, fbBase, tile, s, nsb, sk, f)) return;
+const uint qid = lane >> 2, fm = (qid & 4u) + ((lane >> 1) & 3u), sub = (qid & 2u) | (lane & 1u);
+const device uint* tp = tiled + size_t(step) * 192u;
+const uint4 a = ((const device uint4*)tp)[lane];
+const uint2 b = ((const device uint2*)(tp + 128u))[lane];
+const uint k0 = s * 32u + sub * 8u, b2 = (prm[3] * 0x10001u) << 7;
+const device uint* src = table + (size_t(f) * 32u + lane) * 4u;
+bool bad = false;
+for (uint h = 0; h < 2u; ++h) {
+    const uint u0 = h == 0u ? a.x : a.w, u1 = h == 0u ? a.y : b.x, u2 = h == 0u ? a.z : b.y;
+    const uint row = tileRows[tile * 2u + h] + fm;
+    const uint fw[4] = {(u0 & 0x87FF87FFu) + b2, (u1 & 0x87FF87FFu) + b2, (u2 & 0x87FF87FFu) + b2, bytes_pre_q67(u0, u1, u2) + b2};
+    // every decoded weight (both halves of all four words) must equal the source BF16 at column k0 + 2i + j
+    for (uint i = 0; i < 4u; ++i) {
+        const uint v = src[h * 2u + (i >> 1)];
+        const uint w = fw[i] ^ ((i & 1u) != 0u ? ink2_fx_odd(v) : ink2_fx_even(v));
+        if ((w & 0xFFFFu) != uint(original[size_t(row) * k + k0 + 2u * i])
+            || (w >> 16u) != uint(original[size_t(row) * k + k0 + 2u * i + 1u])) bad = true;
+    }
+}
+if (bad) atomic_fetch_add_explicit((device atomic_uint*)mismatches, 1u, memory_order_relaxed);
+""",
+        header: header + fixStepHeader)
 
     private static let preTilePackHelpers = """
 inline void bytes_pack_pre8(uint2 s, uint cd, thread uint& u0, thread uint& u1, thread uint& u2) {
@@ -1471,7 +1677,15 @@ const device uint4* pairInput = (const device uint4*)(xsel + (PAIRED_X && fn != 
     + uint(ks) * 8u + fm;
 constexpr uint STEP_BITS = NSB <= 10 * SK ? 3u : (NSB <= 16 * SK ? 2u : 1u);
 constexpr uint SEARCH_TAG = (1u << STEP_BITS) - 1u;
-uint em = escMask[gtile * SK + ks];
+uint em;
+const device uint4* fx = (const device uint4*)esc;
+if constexpr (FIXTAB) {
+    const uint2 rec = ((const device uint2*)escMask)[gtile * SK + ks];
+    em = rec.x;
+    fx = (const device uint4*)esc + size_t(rec.y) + lane;
+} else {
+    em = escMask[gtile * SK + ks];
+}
 // Preserve all MMA operations. Only the first three output columns of
 // each 8x8 fragment are consumed on the paired three-row kernel.
 constexpr int STRIDE = SEG_COMPACT == 1 ? 48 : (SEG_COMPACT == 2 ? 64 : 128);
@@ -1505,7 +1719,13 @@ if (ks < NSB) {
             vb = xDelta == 0u ? ub : as_type<bfloat4>(ushort4((*((const device uint4*)(xp0 + xDelta))) >> sh));
             xp0 += SK * 32u;
         }
-        bytes_pre_mma_2x(a0, a1, wA, wB, em & SEARCH_TAG, SEARCH_TAG, esc, offs, wrow0, d1, uint(s) * 32u + sub * 8u, B2, ub, vb);
+        if constexpr (FIXTAB) {
+            const uint tg = em & SEARCH_TAG;
+            bytes_pre_mma_2x_fx(a0, a1, wA, wB, tg, SEARCH_TAG, fx, B2, ub, vb);
+            if (tg != 0u) fx += 32;
+        } else {
+            bytes_pre_mma_2x(a0, a1, wA, wB, em & SEARCH_TAG, SEARCH_TAG, esc, offs, wrow0, d1, uint(s) * 32u + sub * 8u, B2, ub, vb);
+        }
         wA = nA; wB = nB; em >>= STEP_BITS;
     }
 }
@@ -2001,7 +2221,15 @@ const uint sub = fn >> 1;
 const uint wrow0 = uint(first0) + fm;
 constexpr uint STEP_BITS = NSB <= 10 * SK ? 3u : (NSB <= 16 * SK ? 2u : 1u);
 constexpr uint SEARCH_TAG = (1u << STEP_BITS) - 1u;
-uint em = escMask[gtile * SK + ks];
+uint em;
+const device uint4* fx = (const device uint4*)esc;
+if constexpr (FIXTAB) {
+    const uint2 rec = ((const device uint2*)escMask)[gtile * SK + ks];
+    em = rec.x;
+    fx = (const device uint4*)esc + size_t(rec.y) + lane;
+} else {
+    em = escMask[gtile * SK + ks];
+}
 constexpr int O_STRIDE = O_COMPACT ? 48 : 128;
 constexpr int O_ROW_STEP = O_COMPACT ? 16 : 1;
 threadgroup float buf[SK * O_STRIDE];
@@ -2047,7 +2275,13 @@ if (ks < NSB) {
             const uint4 xy = *pairAtt; pairAtt += SK * 8u;
             const bfloat4 ub = as_type<bfloat4>(ushort4(xy));
             const bfloat4 vb = as_type<bfloat4>(ushort4(xy >> 16u));
-            bytes_pre_mma_2x(a0, a1, wA, wB, em & SEARCH_TAG, SEARCH_TAG, esc, offs, wrow0, 8u, uint(s) * 32u + sub * 8u, B2, ub, vb);
+            if constexpr (FIXTAB) {
+                const uint tg = em & SEARCH_TAG;
+                bytes_pre_mma_2x_fx(a0, a1, wA, wB, tg, SEARCH_TAG, fx, B2, ub, vb);
+                if (tg != 0u) fx += 32;
+            } else {
+                bytes_pre_mma_2x(a0, a1, wA, wB, em & SEARCH_TAG, SEARCH_TAG, esc, offs, wrow0, 8u, uint(s) * 32u + sub * 8u, B2, ub, vb);
+            }
             wA = nA; wB = nB; em >>= STEP_BITS;
         }
     } else {
@@ -2072,7 +2306,13 @@ if (ks < NSB) {
             }
             bfloat4 ub, vb;
             bytes_load_og_bf16<SHUF, PREGATED>(att, prod, aBase, pBase, a0Base, a1Base, p0Base, p1Base, sameR, sh, src01, s, ub, vb);
-            bytes_pre_mma_2x(a0, a1, wA, wB, em & SEARCH_TAG, SEARCH_TAG, esc, offs, wrow0, 8u, uint(s) * 32u + sub * 8u, B2, ub, vb);
+            if constexpr (FIXTAB) {
+                const uint tg = em & SEARCH_TAG;
+                bytes_pre_mma_2x_fx(a0, a1, wA, wB, tg, SEARCH_TAG, fx, B2, ub, vb);
+                if (tg != 0u) fx += 32;
+            } else {
+                bytes_pre_mma_2x(a0, a1, wA, wB, em & SEARCH_TAG, SEARCH_TAG, esc, offs, wrow0, 8u, uint(s) * 32u + sub * 8u, B2, ub, vb);
+            }
             wA = nA; wB = nB; em >>= STEP_BITS;
         }
     }
@@ -2385,6 +2625,16 @@ public enum Inkling2BytesProjection {
     }()
     /// `DARKBLOOM_INKLING2_QKV_Q67_ROT=0` disables Q67 sign+mantissa rotation in pre8 pack/unpack
     /// (`rotate(u2 & 0x78007800u, 4u)`, 11->8 ops, 0-ULP, default ON).
+    /// `DARKBLOOM_INKLING2_FIXTAB=0` keeps the record's escape handling (carry correction and escape search) on tagged
+    /// pre-tile steps. Default on: a load-time table holds, per tagged step and lane, the XOR of the fast decode words with
+    /// the true words (checked on the GPU against every source weight; a mismatch keeps the record's arrays and kernel for
+    /// that bank). The QKV-pre / o_proj pre kernels then form the fast words, XOR one uint4 of exponent-field bytes
+    /// into them on a tagged step and run the same MMAs: 0-ULP.
+    static let fixtabEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FIXTAB"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
     static let qkvQ67RotEnabled: Bool = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_QKV_Q67_ROT"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -2875,6 +3125,7 @@ public enum Inkling2BytesProjection {
             ("T", DType.bfloat16), ("OT", outType), ("K", k), ("SK", sk),
             ("NSEG", segments.count), ("NTOT", total), ("BASE", bank.base),
             ("SHUF", shuf), ("PAIRED_X", paired), ("FLAT_PAIRS", flatPairs), ("SEG_COMPACT", compact),
+            ("FIXTAB", bank.fixtab),
         ]
         for i in 0 ..< 8 {
             template.append(("N\(i)", i < sizes.count ? sizes[i] : 8))
@@ -3032,7 +3283,7 @@ public enum Inkling2BytesProjection {
             let key = LaunchKey(
                 kind: hasTouch ? 17 : 7, k: k, rows: rows, total: total, base: bank.base, sk: sk,
                 sizesHash: sizesHash, sourcesHash: sourcesHash,
-                flags: (outType == .float32 ? 1 : 0) + (shuf ? 16 : 0) + (paired ? 32 : 0) + (segments.count << 12))
+                flags: (outType == .float32 ? 1 : 0) + (shuf ? 16 : 0) + (paired ? 32 : 0) + (segments.count << 12) + (bank.fixtab ? 1 << 30 : 0))
             let launch = launches.launch(key) {
                 preparePreProduct(
                     segments: segments, sizes: sizes, k: k, sk: sk, rows: rows, total: total,
@@ -3225,6 +3476,7 @@ public enum Inkling2BytesProjection {
                 | (parRows ? 1 << 23 : 0)
                 | (prepacked ? 1 << 24 : 0)
                 | (oProjEpilogueHoist ? 1 << 25 : 0)
+                | (bank.fixtab ? 1 << 30 : 0)
             let key = LaunchKey(
                 kind: hasTouch ? 18 : 11, k: k, rows: rows, total: n, base: bank.base, sk: sk,
                 sizesHash: pntot, sourcesHash: offset, flags: flags)
@@ -3242,7 +3494,7 @@ public enum Inkling2BytesProjection {
                         ("LC", lc), ("RR", referenceRounding), ("PAREPI", parRows),
                         ("BOUNDARY", boundary), ("CAP", capture), ("PREGATED", pregated),
                         ("PREPACKED", prepacked), ("OHOIST", oProjEpilogueHoist),
-                        ("O_COMPACT", compact),
+                        ("O_COMPACT", compact), ("FIXTAB", bank.fixtab),
                     ],
                     grid: (tiles * 32 * sk, 1, 1), threadGroup: (32 * sk, 1, 1),
                     outputShapes: [[rows, n], [outStateRows, 3, n]],
