@@ -376,7 +376,7 @@ public enum Inkling2PagedAttention {
     }()
 
     /// Most partitions a row's queries may span for the fused kernel.
-    public static let fusedMaximumPartitions = 16
+    public static let fusedMaximumPartitions = 32
     /// Largest batch `.automatic` runs fused: one dispatch saves a launch and
     /// its encoding, which pays at small batches (measured on M5 Max: sliding
     /// B=1 27 vs 36 us GPU per call); larger batches keep the two passes.
