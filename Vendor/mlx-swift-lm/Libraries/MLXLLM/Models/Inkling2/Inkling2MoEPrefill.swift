@@ -85,17 +85,10 @@ enum Inkling2PrefillOpt {
     /// - `1`: mid-`r` deferred weight prefetch + split `s01`/`s23` shuffle (`-6..-8` live GPRs in `GATHER_BK > 0`).
     /// - `2`: `TIGHT=1` + dual-`16x32x16` (`aCT16` shared across `cT0`/`cT1` for `M0=32`, `-10..-12` live GPRs in `BK=16` `aCT`).
     static let moeBK16Tight: Int = envInt("DARKBLOOM_INKLING2_MOE_BK16_TIGHT", default: d74Enabled ? 1 : 0)
-    /// `DARKBLOOM_INKLING2_MOE_BK16_TIGHT_UP` (default `2` when `D7_4 != 0` and `MOE_BK16_TIGHT` is unset, else `moeBK16Tight`):
-    /// uses `DUAL16` (`TIGHT=2`) on `UP` (`K=2304, N=2304`) while keeping `TIGHT=1` on `DOWN`.
-    static let moeBK16TightUp: Int = {
-        if ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MOE_BK16_TIGHT_UP"] != nil {
-            return envInt("DARKBLOOM_INKLING2_MOE_BK16_TIGHT_UP", default: moeBK16Tight)
-        }
-        if ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MOE_BK16_TIGHT"] != nil {
-            return moeBK16Tight
-        }
-        return d74Enabled ? 2 : 0
-    }()
+    /// Share the BK16 setting by default. The explicit UP override can select the
+    /// two 16-row operations instead of a single 32-row operation for a full tile.
+    static let moeBK16TightUp: Int = envInt(
+        "DARKBLOOM_INKLING2_MOE_BK16_TIGHT_UP", default: moeBK16Tight)
     static let moeUpGridXY: Bool = envInt("DARKBLOOM_INKLING2_MOE_UP_GRIDXY", default: d74Enabled ? 1 : 0) != 0
     static let moeDownGridXY: Bool = envInt("DARKBLOOM_INKLING2_MOE_DOWN_GRIDXY", default: 1) != 0
     /// `DARKBLOOM_INKLING2_MOE_PLAN_PAR` (default `0` = baseline 1-TG 1024t `planKernel`):
@@ -2798,9 +2791,10 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
 
     private static let gateUpGridLock = NSLock()
     /// Boot-time prefill gate/up grid traversal tune (ported from submission `e426eca7`):
-    /// `columnsFirst` / `tilesFirst` / `bands16` / `colBand2` visit the same (tile, column-block) items in a
-    /// different dispatch order. An alternative is kept only if it is bit-identical (`uint16`) to the
-    /// baseline on two synthetic 24x/40x-occupancy plans and >= 4% faster (median of 8 ABBA pairs).
+    /// These traversals visit the same (tile, column-block) pairs in different orders.
+    /// Require bitwise agreement with the baseline at both 24 and 40 pairs per expert.
+    /// Try nine-column bands first. The remaining alternatives still need six wins
+    /// in eight comparisons and a median time at most 96% of the baseline on each plan.
     /// `DARKBLOOM_INKLING2_PF_UP_TRAVERSAL_TUNE=0` (or legacy `INK2_PREFILL_TUNE_GRID=0`) disables.
     private static let tuneGateUpGrid = ProcessInfo.processInfo.environment["INK2_PREFILL_TUNE_GRID"] != "0"
         && ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PF_UP_TRAVERSAL_TUNE"] != "0"
@@ -2860,9 +2854,9 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                 let caps = constants.activationFactors(mlp.gateSoftcap, mlp.upSoftcap)
                 let baseline: GateUpTraversal = regNaxConfig(up: true).gridXY ? .columnsFirst : .tilesFirst
                 let opposite: GateUpTraversal = baseline == .columnsFirst ? .tilesFirst : .columnsFirst
-                // Keep a two-column weight band hot across adjacent expert tiles.
-                // Only try this ordering if neither existing alternative qualified.
-                let selected = [opposite, .bands16, .colBand2].first { other in
+                // Try 2 equal bands across the 18 blocks of the NVFP4 gate/up grid.
+                // Keep the existing search if this order fails either sample.
+                let selected = [GateUpTraversal.colBand9, opposite, .bands16, .colBand2].first { other in
                     samples.allSatisfy { sample in
                         prefersAlternateGrid(sample: sample, bank: bank, pack: pack, caps: caps,
                             baseline: baseline, other: other)
@@ -2909,7 +2903,11 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
             ratios.append(first == baseline ? b / a : a / b)
         }
         ratios.sort()
-        return ratios[5] < 1 && (ratios[3] + ratios[4]) * 0.5 <= 0.96
+        let median = (ratios[3] + ratios[4]) * 0.5
+        // Fall back when the original order wins at least six of eight
+        // comparisons and clears the median margin on either plan.
+        if other == .colBand9 { return ratios[2] <= 1.0 || median <= 1.015 }
+        return ratios[5] < 1 && median <= 0.96
     }
 
     private struct DownGridSample {

@@ -2686,9 +2686,10 @@ public enum Inkling2BytesProjection {
 
     /// Issues `slcTouchKernel` to stream the first `byteCount` bytes of static `buffer` into SLC
     /// concurrently with the partner kernel after `orderDep`.
+    /// Sample one 16-byte vector every 64 bytes by default. DSpark can still request a wider stride.
     static func slcTouch(
         _ buffer: MLXArray, byteCount: Int, orderDep: MLXArray,
-        tgsOverride: Int? = nil, strideOverride: Int = 1
+        tgsOverride: Int? = nil, strideOverride: Int = 4
     ) -> MLXArray? {
         guard byteCount > 0 else { return nil }
         let effStride = max(1, strideOverride)

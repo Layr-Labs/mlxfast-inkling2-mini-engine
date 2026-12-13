@@ -3,7 +3,7 @@ import Foundation
 import MLX
 
 /// Prefill `x @ w.T` (BF16/F16, FP32 acc) on M5 NAX: chunk-invariant `matmul` and
-/// deterministic 0-ULP `fastMatmul` (`pp_32x128_1x4` default: 4 SGs, 0 B spill, 0 TG barriers).
+/// deterministic 0-ULP `fastMatmul` (`pp_64x32_2x1` by default, with a separate O-proj layout).
 enum Inkling2PrefillGEMM {
     private static func envFlag(_ name: String, default fallback: Bool = true) -> Bool {
         let raw = ProcessInfo.processInfo.environment[name]?.lowercased()
@@ -19,7 +19,7 @@ enum Inkling2PrefillGEMM {
     /// `DARKBLOOM_INKLING2_PRE_CTRL3_SHARED=0|1`: split shared `rh` plane + `qFast` 3-gate down GEMM
     /// on sliding controlled visits (`-94.4 MB` BF16 stores + L2-shared `rh` reads, `0-ULP` exact, default `1`).
     static let gate3SharedEnabled: Bool = envFlag("DARKBLOOM_INKLING2_PRE_CTRL3_SHARED", default: true)
-    /// `DARKBLOOM_INKLING2_PF_GEMM_ALL64=0|1`: use `pp_64x64_2x2` across all dense prefill GEMMs
+    /// `DARKBLOOM_INKLING2_PF_GEMM_ALL64=0|1`: use `pp_64x32_2x1` by default, with the O-proj override below
     /// (`oProj` + QKV, 0-ULP verified on warmup, default `1`).
     static let all64Enabled: Bool = envFlag("DARKBLOOM_INKLING2_PF_GEMM_ALL64", default: true)
     /// `DARKBLOOM_INKLING2_PF_DENSE_TILE=0|1`: `pp_32x64_1x2` for the O-proj (`N 2304, K 3072`); same kernel, same K order.
@@ -29,7 +29,7 @@ enum Inkling2PrefillGEMM {
     static let gate1DownEnabled: Bool = envFlag("DARKBLOOM_INKLING2_PF_MLP_GATE1", default: true)
     /// `DARKBLOOM_INKLING2_PF_SPLIT2_REG=0|1`: zero-TG-SRAM, zero-barrier `32x64` `64t` in-register split-K (`PSZ+REM`, 0-ULP, default `1`).
     static let split2RegEnabled: Bool = envFlag("DARKBLOOM_INKLING2_PF_SPLIT2_REG", default: true)
-    /// N-padding alignment step for `Inkling2Attention.concatPadded`: `64` when `pp_64x64_2x2` is active
+    /// N-padding alignment step for `Inkling2Attention.concatPadded`: `64` with the default dense layouts
     /// (`DARKBLOOM_INKLING2_PF_ALIGN64=0` keeps `128`), saving 64 wasted zero-padded rows on QKV projections.
     static let alignNPadStep: Int =
         (all64Enabled && !envFastConfig.forced && envFlag("DARKBLOOM_INKLING2_PF_ALIGN64", default: true)) ? 64 : 128
@@ -68,6 +68,10 @@ enum Inkling2PrefillGEMM {
 
     private static let pp64x128 = FastConfig(
         name: "pp_64x128_2x4", bm: 64, bn: 128, bk: 32, wm: 2, wn: 4, swizMax: 2)
+    // Two SIMD groups share a 32-column weight tile. Compared with pp64x64, this doubles
+    // the block count for aligned N without changing any SIMD group's K traversal.
+    private static let pp64x32 = FastConfig(
+        name: "pp_64x32_2x1", bm: 64, bn: 32, bk: 32, wm: 2, wn: 1, swizMax: 2)
     private static let pp64x64 = FastConfig(
         name: "pp_64x64_2x2", bm: 64, bn: 64, bk: 32, wm: 2, wn: 2, swizMax: 3)
     private static let pp32x128 = FastConfig(
@@ -75,7 +79,7 @@ enum Inkling2PrefillGEMM {
     private static let pp32x64 = FastConfig(
         name: "pp_32x64_1x2", bm: 32, bn: 64, bk: 32, wm: 1, wn: 2, swizMax: 3)
 
-    /// Proven zero-spill barrier-free ping-pong NAX configs (`pp_32x128_1x4` 4-SG default).
+    /// Keep the existing explicit overrides. The new default goes through verifyAndWarm.
     static let fastCandidates: [FastConfig] = [pp32x128, pp64x64, pp64x128]
 
     private static let envFastConfig: (forced: Bool, config: FastConfig?) = {
@@ -158,7 +162,7 @@ enum Inkling2PrefillGEMM {
                 : (Inkling2PrefillGEMM.denseTileEnabled && Inkling2PrefillGEMM.all64Enabled && n == 2304 && k == 3072
                     ? Inkling2PrefillGEMM.pp32x64
                     : (Inkling2PrefillGEMM.all64Enabled
-                        ? Inkling2PrefillGEMM.pp64x64
+                        ? Inkling2PrefillGEMM.pp64x32
                         : Inkling2PrefillGEMM.pp32x128))
             guard let cfg = candidate, k % cfg.bk == 0 else { return nil }
             let xSynth = sin((MLXArray(0 ..< (benchM * k)).asType(.float32) * Float(0.0017)) - Float(0.4))
