@@ -3756,8 +3756,9 @@ inline void ink2e_mxp6_dot_r1(
         skipZeroParam: true)
 
     /// NVFP4 sc5 grouped down fused with the 1D capture post-MLP (`inkling2_post_mlp_cap1d`).
-    /// One threadgroup per output tile of `PT` elements holds one `DT`-thread simdgroup per work item:
-    /// each simdgroup runs `inkling2_experts_down_group_blocks_sc5`'s body for its item unchanged
+    /// The default mapping assigns `DT` threads per expert. On packed W=3 capture visits the
+    /// router may instead fill the same 48 SK8 slots with three or four channels per expert.
+    /// Each SK group runs `inkling2_experts_down_group_blocks_sc5`'s body for its item unchanged
     /// (same lanes, same chains, same `simd_shuffle` totals, same `T` rounding), writing its pair
     /// outputs to threadgroup memory instead of `y`. After one barrier, `PT` threads run the capture
     /// post-MLP for their element exactly as `inkling2_post_mlp_cap1d` (same sorted combine order,
@@ -3769,12 +3770,18 @@ inline void ink2e_mxp6_dot_r1(
         outputNames: ["out", "rt", "sn"],
         source: """
             const uint gtid = thread_index_in_threadgroup;
-            const uint tid = gtid % uint(DT);
-            const uint nt = uint(DT);
-            const int item = int(gtid / uint(DT));
+            // The dispatch covers the width-two worst case. All lanes read the same
+            // plan word, so an unused TG exits as a whole before any shared writes.
+            const uint tag = DENSITY_PT ? ((uint(items[0]) >> 24u) & 3u) : 0u;
+            const int tilePT = tag == 2u ? 4 : (tag == 1u ? 3 : PT);
+            const int tileStart = int(threadgroup_position_in_grid.x) * tilePT;
+            if (DENSITY_PT && tileStart >= H) return;
+            const uint job = gtid / uint(SK);
+            const int item = tag == 2u ? int(job >> 2) :
+                (tag == 1u ? int(job / 3u) : int(gtid / uint(DT)));
             const int live = min(ROWS, max(1, liveRows[0]));
             const bool sib = (ROWS == 3) && (sibFlag[0] != 0);
-            threadgroup T ysh[ROWS * TOPK][PT];
+            threadgroup T ysh[ROWS * TOPK][DENSITY_PT ? 4 : PT];
             threadgroup int rk_order[PACK_PLAN ? 1 : ROWS][PACK_PLAN ? 1 : TOPK];
             threadgroup float wl_ord[ROWS][TOPK];
             if constexpr (PACK_PLAN) {
@@ -3797,7 +3804,7 @@ inline void ink2e_mxp6_dot_r1(
                     wl_ord[rr][rank] = wts[gtid];
                 }
             }
-            // The down work item of this simdgroup (the sc5 down kernel's body, y index -> item).
+            // Each aligned SK group reads one descriptor and computes one output channel.
             uint ink2_pw = 0u;
             int expert = -1, pairs = 0, ink2_off = 0;
             if constexpr (PACK_PLAN) {
@@ -3812,7 +3819,9 @@ inline void ink2e_mxp6_dot_r1(
                 }
             }
             const int sgPairs = (DT < 32 && PACK_PLAN && SINGLE) ? simd_max(pairs) : pairs;
-            const int effExpert = (DT < 32 && PACK_PLAN && SINGLE && expert < 0) ? simd_max(expert) : expert;
+            // Keep the reduction converged even if only part of the last SIMD group is live.
+            const int padExpert = (DT < 32 && PACK_PLAN && SINGLE) ? simd_max(expert) : expert;
+            const int effExpert = expert < 0 ? padExpert : expert;
             if (effExpert >= 0) {
                 uint effPw = ink2_pw;
                 if constexpr (DT < 32 && PACK_PLAN && SINGLE) {
@@ -3822,9 +3831,10 @@ inline void ink2e_mxp6_dot_r1(
                     else if (pairs == 2) effPw = (ink2_pw & 0x0007FFFFu) | (s0 << 19u);
                 }
                 const auto ink2_list = ink2e_make_pair_list<PACK_PLAN>(order, effPw, ink2_off);
-                const int sub = int(tid) % SK;
-                const int nl = int(tid) / SK;
-                const int n = int(threadgroup_position_in_grid.x) * (int(nt) / SK) + nl;
+                const int tid = int(gtid % uint(DT));
+                const int sub = tid % SK;
+                const int nl = DENSITY_PT ? int(job) - item * tilePT : tid / SK;
+                const int n = tileStart + nl;
                 const bool valid = n < N;
                 const uint row = valid ? uint(n) : 0u;
                 const size_t r0 = size_t(effExpert) * uint(N) + row;
@@ -3863,10 +3873,15 @@ inline void ink2e_mxp6_dot_r1(
                 // third row: the state after row 0), as the chain's shift and sibling copies do.
                 if constexpr (PARTAIL_SHUF && PT * ROWS <= 32 && sizeof(T) == 2) {
                     if (gtid >= 32u) return;
-                    const bool active = int(gtid) < PT * live;
-                    const int t = active ? (int(gtid) / PT) : 0;
-                    const int j = active ? (int(gtid) - t * PT) : 0;
-                    const int e = int(threadgroup_position_in_grid.x) * PT + j;
+                    const bool active = int(gtid) < tilePT * live;
+                    // The adaptive path has exactly three rows. Two comparisons avoid
+                    // a variable integer divide in the capture epilogue.
+                    const int rowIndex = DENSITY_PT
+                        ? int(int(gtid) >= tilePT) + int(int(gtid) >= 2 * tilePT)
+                        : int(gtid) / PT;
+                    const int t = active ? rowIndex : 0;
+                    const int j = active ? (int(gtid) - t * tilePT) : 0;
+                    const int e = tileStart + j;
                     const bool valid_lane = active && (e < H);
                     T h3 = T(0);
                     if (valid_lane) {
@@ -3883,7 +3898,7 @@ inline void ink2e_mxp6_dot_r1(
                     T hh[3];
                     if constexpr (ROWS <= 3) {
                         const T h3_r0 = as_type<T>(simd_shuffle(h3_bits, ushort(j)));
-                        const T h3_r1 = as_type<T>(simd_shuffle(h3_bits, ushort(PT + j)));
+                        const T h3_r1 = as_type<T>(simd_shuffle(h3_bits, ushort(tilePT + j)));
                         if (!valid_lane) return;
                         const int mps1 = int(mp_strides[1]), mpe = e * int(mp_strides[2]);
                         hh[0] = mp[q0 * mps1 + mpe];
@@ -4042,6 +4057,9 @@ inline void ink2e_mxp6_dot_r1(
     /// across SIMD group 0 via `simd_shuffle` inside `PARTAIL` when `PT * ROWS <= 32` (default ON; 0-ULP).
     static let fusedDownPostParTailShuf =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PARTAIL_SHUF"] != "0"
+    /// Width code in bits 24..25 of the first packed item only. Zero preserves PT=2.
+    static let fusedDownDensityEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FUSED_DOWN_DENSITY"] != "0"
     /// `DARKBLOOM_INKLING2_PACK_PLAN`: packs each `W<=3` expert plan item into one 32-bit word
     /// (`7-bit expert | 2-bit count | 3 x 5-bit pair`, with `pair = 8*row + ascendingExpertRank`),
     /// scatters exact score-normalized FP32 weights into `pair` order, and removes `order` loads
@@ -4983,6 +5001,10 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                     let fOpt = fusedDownSc5Opt
                     let parTailShuf = fusedDownPostParallelRows && fusedDownPostParTailShuf
                         && fusedPT * rows <= 32
+                    let densityPT = useDT16 && parTailShuf && fusedDownDensityEnabled
+                        && hidden == 2304 && intermediate == 1152 && slots == 24 && topK == 8
+                        && (expertMoeR3Opt & 4) != 0 && (x.dtype == .bfloat16 || x.dtype == .float16)
+                    let tileFlags = (useDT16 ? 160_000 : 0) + (densityPT ? 320_000 : 0)
                     let fusedKey = LaunchKey(
                         kernel: 179 + flags, dtype: x.dtype, weightType: down.weight.dtype,
                         a: downKey.a + 16_000_000_000 * fPf + 64_000_000_000 * fOpt,
@@ -4990,7 +5012,7 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                         f: rows + 100 * slots + 10_000 * (req.writeRT ? 1 : 0) + 20_000 * (req.referenceRounding ? 1 : 0)
                             + 40_000 * (fusedDownPostParallelRows ? 1 : 0)
                             + 80_000 * (parTailShuf ? 1 : 0)
-                            + 160_000 * (useDT16 ? 1 : 0))
+                            + tileFlags)
                     let fusedLaunch = launches.launch(fusedKey) {
                         let extra: [(String, any KernelTemplateArg)] =
                             [("MAXP", maxPairs), ("SINGLE", singleBlock), ("MODE", ps.mode), ("PF1", fPf),
@@ -4998,7 +5020,7 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                              ("NP4_OPT", moeBit4), ("WTILE", useWTile), ("PACK_PLAN", packedPlan),
                              ("DEC_UNPACK", expertDecUnpack), ("DEC_BITREV", useBitrev), ("SW_SHIFT", useSwShift),
                              ("NARROW_MUL", useNarrow),
-                             ("DT", fusedDT), ("PT", fusedPT), ("H", hidden),
+                             ("DT", fusedDT), ("PT", fusedPT), ("H", hidden), ("DENSITY_PT", densityPT),
                              ("RR", req.referenceRounding), ("WRITE_RT", req.writeRT),
                              ("PARTAIL", fusedDownPostParallelRows), ("PARTAIL_SHUF", parTailShuf)]
                         return fusedDownPostSc5Kernel.prepare(
