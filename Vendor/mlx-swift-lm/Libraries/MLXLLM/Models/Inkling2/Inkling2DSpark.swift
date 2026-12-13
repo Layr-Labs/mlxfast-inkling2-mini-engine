@@ -565,9 +565,17 @@ public final class Inkling2DSparkModel: Module {
     /// (`DARKBLOOM_INKLING2_FUSE_ANQ4_TOUCH=0` disables fused gateUp SLC touch).
     private static let fuseAddNormQ4 =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_FUSE_ADDNORM_Q4"] != "0"
-    private static let fuseAddNormQ4Touch = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_FUSE_ANQ4_TOUCH")
-    private static let fuseAddNormTouch = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_FUSE_AN_TOUCH")
-    private static let fuseAddNormShortlistTouch = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_FUSE_AN_SHORTLIST_TOUCH")
+    /// `DARKBLOOM_INKLING2_DSPARK_TOUCH_FUSE=1` re-enables DSpark SLC touch fusion (`sdpaMergeTouch`
+    /// and the three add-norm touches); default off so separate `slcTouch` launches run (faster on
+    /// both 40-core M5 Max and M5 Ultra).
+    private static let touchFuse: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_TOUCH_FUSE"]?.lowercased()
+        return raw.map { ["1", "true", "on", "yes"].contains($0) } == true
+    }()
+    private static let fuseAddNormQ4Touch = touchFuse && boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_FUSE_ANQ4_TOUCH")
+    private static let fuseAddNormTouch = touchFuse && boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_FUSE_AN_TOUCH")
+    private static let fuseAddNormShortlistTouch =
+        touchFuse && boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_FUSE_AN_SHORTLIST_TOUCH")
 
     private static let q2Hoist = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_Q2_HOIST")
     private static let slcTouch = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_SLC_TOUCH")
@@ -5129,7 +5137,7 @@ public final class Inkling2DSparkModel: Module {
             let touchVectors = min(dsparkSlcBytes, o?.weight.nbytes ?? 0) / 128
             let attendedFlat: MLXArray
             var dsparkODep: MLXArray?
-            if touchVectors > 0, let o, o.fastKind == 7, c.headDim == 128 {
+            if Self.touchFuse, touchVectors > 0, let o, o.fastKind == 7, c.headDim == 128 {
                 attendedFlat = Self.runCached(209, qRows, c.numAttentionHeads, touchVectors, sk,
                     [part[0], part[1], part[2], o.weight]) {
                     Self.sdpaMergeTouchKernel.prepare(

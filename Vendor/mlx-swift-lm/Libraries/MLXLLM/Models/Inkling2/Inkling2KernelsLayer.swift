@@ -2544,6 +2544,9 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
             if constexpr (PACK_PLAN && ROWS == 3 && TOPK == 8) {
                 const uint left = uint(i_off) & ~1u;
                 pairWidth = left < c1 ? 3u : (left < c1 + c2 ? 2u : 1u);
+            } else if constexpr (PACK_PLAN && ROWS == 4) {
+                const uint left = uint(i_off) & ~1u;
+                pairWidth = left < c0 ? 4u : (left < c0 + c1 ? 3u : (left < c0 + c1 + c2 ? 2u : 1u));
             }
         } else {
             const int act = cnt > 0 ? 1 : 0;
@@ -2566,12 +2569,21 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
             if (tid < E && cnt > 0) {
                 uint mm = m0;
                 const uint p0 = ctz(mm); mm &= mm - 1u;
-                constexpr bool sharedWidth = ROWS == 3 && TOPK == 8;
-                const uint pad = sharedWidth ? p0 : 0u;
-                const uint p1 = (mm != 0u) ? ctz(mm) : pad; mm &= mm - 1u;
-                const uint p2 = (mm != 0u) ? ctz(mm) : pad;
-                items[i_off] = int(uint(tid) | (uint(cnt) << 7u) | (p0 << 9u) | (p1 << 14u)
-                    | (p2 << 19u) | (sharedWidth ? (pairWidth << 24u) : 0u));
+                if constexpr (ROWS == 4) {
+                    // W4: 7-bit expert | 3-bit count | 4 x 5-bit pair (p0 pads) | 2-bit DT16 width - 1.
+                    const uint p1 = (mm != 0u) ? ctz(mm) : p0; mm &= mm - 1u;
+                    const uint p2 = (mm != 0u) ? ctz(mm) : p0; mm &= mm - 1u;
+                    const uint p3 = (mm != 0u) ? ctz(mm) : p0;
+                    items[i_off] = int(uint(tid) | (uint(cnt) << 7u) | (p0 << 10u) | (p1 << 15u)
+                        | (p2 << 20u) | (p3 << 25u) | ((pairWidth - 1u) << 30u));
+                } else {
+                    constexpr bool sharedWidth = ROWS == 3 && TOPK == 8;
+                    const uint pad = sharedWidth ? p0 : 0u;
+                    const uint p1 = (mm != 0u) ? ctz(mm) : pad; mm &= mm - 1u;
+                    const uint p2 = (mm != 0u) ? ctz(mm) : pad;
+                    items[i_off] = int(uint(tid) | (uint(cnt) << 7u) | (p0 << 9u) | (p1 << 14u)
+                        | (p2 << 19u) | (sharedWidth ? (pairWidth << 24u) : 0u));
+                }
             }
             for (int row = nitems + tid; row < ITEMS; row += NT) {
                 items[row] = 0;
@@ -3949,7 +3961,7 @@ extension Inkling2Kernels {
         let slots = expertSlots(experts: experts, pairs: pairs)
         let descItems = (expertMoeR3Opt & 4) != 0
         let opg = fusedMlpRouterOPG
-        let packed = packPlan && rows <= 3 && topK == 8
+        let packed = packPlan && (rows <= 3 || (rows == 4 && w12Rows4FastEnabled)) && topK == 8
         var key = LaunchKey(kernel: 68, dtype: dtype, weightType: norm.dtype, a: hidden, b: rows, c: s * 1000 + nq * 100 + topK)
         key.d = slot + (descItems ? 4 : 0) + (packed ? 8 : 0)
         key.e = experts + 1000 * opg
@@ -4008,7 +4020,7 @@ extension Inkling2Kernels {
         let slots = expertSlots(experts: experts, pairs: pairs)
         let descItems = (expertMoeR3Opt & 4) != 0
         let opg = fusedMlpRouterOPG
-        let packed = packPlan && rows <= 3 && topK == 8
+        let packed = packPlan && (rows <= 3 || (rows == 4 && w12Rows4FastEnabled)) && topK == 8
         var key = LaunchKey(kernel: 65, dtype: dtype, weightType: norm.dtype, a: hidden, b: rows, c: s * 1000 + nq * 100 + topK)
         key.d = (convolved.boundary ? 1 : 0) + (capture ? 2 : 0) + (referenceRounding ? 4 : 0)
             + (convolved.tokens == 1 ? 8 : 0) + 16 * slot + (descItems ? 64 : 0) + (packed ? 128 : 0)
@@ -4092,7 +4104,7 @@ extension Inkling2Kernels {
         let slots = expertSlots(experts: experts, pairs: pairs)
         let descItems = (expertMoeR3Opt & 4) != 0
         let opg = fusedMlpRouterOPG
-        let packed = packPlan && rows <= 3 && topK == 8
+        let packed = packPlan && (rows <= 3 || (rows == 4 && w12Rows4FastEnabled)) && topK == 8
         var rkey = LaunchKey(kernel: 66, dtype: dtype, weightType: norm.dtype, a: hidden, b: rows, c: experts * 100 + topK)
         rkey.d = slot + (descItems ? 4 : 0) + (packed ? 8 : 0)
         rkey.e = opg
