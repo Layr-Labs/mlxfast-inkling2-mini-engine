@@ -3655,6 +3655,73 @@ inline void ink2e_mxp6_dot_r1(
         source: plannedGroupPreamble + downGroupBlocksBody,
         header: expertsGemvHeader)
 
+    private static let sc5RegisterMMA =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SC5_REGISTER_MMA"] != "0"
+
+    private static let sc5RegisterMMAHeader = """
+
+        // Exchange word and split indices among four lanes of the same matrix row.
+        inline uint4 ink2e_transpose_wtile(uint4 v, uint sub) {
+            if (sub & 1u) v = v.yxwz;
+            if (sub & 2u) v = v.zwxy;
+            v.y = simd_shuffle_xor(v.y, 1u);
+            v.z = simd_shuffle_xor(v.z, 8u);
+            v.w = simd_shuffle_xor(v.w, 9u);
+            if (sub & 2u) v = v.zwxy;
+            if (sub & 1u) v = v.yxwz;
+            return v;
+        }
+
+        template <int MODE, bool SW_SHIFT, typename PL>
+        __attribute__((always_inline))
+        inline float2 ink2e_sc5_register_dot(
+            const device bfloat* x, const device uint4* weights, const device uchar* scales,
+            ink2e_sc5_regs lo, ink2e_sc5_regs hi, PL list, int count, uint lane, uint fm, uint sub) {
+            const int fn = int(sub * 2u);
+            const int r0 = fn < count ? list[fn] / 8 : -1;
+            const int r1 = fn + 1 < count ? list[fn + 1] / 8 : -1;
+            const ink2_mma_xl_plain<bfloat, bfloat, 2304> input = {x};
+            const uint owner = lane & ~9u;
+            uint sw[2] = {lo.sw0, hi.sw0};
+            simdgroup_float8x8 acc[8];
+            #pragma unroll
+            for (int k = 0; k < 8; ++k)
+                acc[k] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+            // Chain k consumes superblocks k, k+8, ..., k+64 in order.
+            #pragma clang loop unroll(disable)
+            for (uint it = 0; it < 9u; ++it) {
+                #pragma unroll
+                for (int g = 0; g < 2; ++g) {
+                    const uint s = it * 8u + uint(g) * 4u;
+                    const uint4 words = ink2e_transpose_wtile(weights[it * 64u + g * 4u], sub);
+                    const half2 own = ink2e_sc5_h2<MODE, true, SW_SHIFT>(
+                        g == 0 ? lo : hi, sw[g], scales, s + sub, it);
+                    #pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        const uint bits = simd_shuffle(as_type<uint>(own), ink2e_r_shuf_lane(owner, k));
+                        const half2 ab = as_type<half2>(bits);
+                        const auto h = ink2e_unpack_h8_hscale<true>(words[k], half2(sub < 2u ? ab.x : ab.y));
+                        const int off = int((s + uint(k)) * 32u + (fm >> 1) * 8u);
+                        bfloat4 u = bfloat4(0.0f), v = bfloat4(0.0f);
+                        if (r0 >= 0) u = input.load4(r0, off, int(fm & 1u));
+                        if (r1 >= 0) v = input.load4(r1, off, int(fm & 1u));
+                        // Keep all lanes active through MMA, even those with empty input columns.
+                        ink2e_r_mma_1pair<bfloat>(acc[4*g+k], as_type<uint>(bfloat2(ink2e_h8_pair<0>(h))), u.x, v.x);
+                        ink2e_r_mma_1pair<bfloat>(acc[4*g+k], as_type<uint>(bfloat2(ink2e_h8_pair<1>(h))), u.y, v.y);
+                        ink2e_r_mma_1pair<bfloat>(acc[4*g+k], as_type<uint>(bfloat2(ink2e_h8_pair<2>(h))), u.z, v.z);
+                        ink2e_r_mma_1pair<bfloat>(acc[4*g+k], as_type<uint>(bfloat2(ink2e_h8_pair<3>(h))), u.w, v.w);
+                    }
+                }
+            }
+            float2 sum = float2(acc[0].thread_elements()[0], acc[0].thread_elements()[1]);
+            #pragma unroll
+            for (int k = 1; k < 8; ++k)
+                sum += float2(acc[k].thread_elements()[0], acc[k].thread_elements()[1]);
+            return sum;
+        }
+        """
+
     /// NVFP4 planned grouped gate/up using preloaded 5-bit warp-coalesced scales (0 K-loop scale loads).
     private static let plannedGateUpGroupBlocksSc5Kernel = makePlannedGateUpSc5Kernel(withTouch: false)
     private static let plannedGateUpGroupBlocksSc5TouchKernel = makePlannedGateUpSc5Kernel(withTouch: true)
@@ -3669,49 +3736,89 @@ inline void ink2e_mxp6_dot_r1(
             const int local = int(tid) / SK;
             const int hsel = local % 2;
             const int perTile = int(nt) / SK / 2;
-            const int i = int(threadgroup_position_in_grid.x) * perTile + local / 2;
-            const bool valid = i < N / 2;
-            const uint row = uint(2 * (valid ? i : 0) + hsel);
-            const size_t r0 = size_t(expert) * uint(N) + row;
-            const float inv = (gs[expert] / 2688.0f) * (NARROW_MUL ? 128.0f : 1.0f);
-            constexpr uint TILE_STRIDE = (MODE == 2 || MODE == 6) ? 80u : ((MODE == 1) ? 96u : 48u);
-            const device uint* tileBase = sc5
-                + (size_t(expert) * uint(N / 4) + (row >> 2)) * TILE_STRIDE;
-            const auto wBase = ink2e_sc5_weight_base<K, WTILE>(w, r0, uint(sub));
-            const uint4 firstWeight = WTILE && sub < K / 32
-                ? *((const device uint4*)wBase) : uint4(0);
-            const ink2e_sc5_regs scRegs = ink2e_sc5_preload<MODE>(tileBase, row & 3u, uint(sub));
-            for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
-                const int nb = SINGLE ? pairs : min(MAXP, pairs - first);
-                float acc[MAXP];
-                ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, TOPK, (MODE == 6 ? 1 : MODE), PF1, MPOPT, ALL_FIT, SPLIT, NP4_OPT, WTILE, DEC_UNPACK, DEC_BITREV, SW_SHIFT, NARROW_MUL, UP_PLANE3>(
-                    x, ink2_list + first, nb, wBase,
-                    sc + r0 * ink2_scale_stride<1, K>(), scRegs, sub, acc, 1, row % (K == 2304 ? 8u : 4u), firstWeight);
-                #pragma unroll
-                for (int p = 0; p < MAXP; p++) {
-                    if (p >= nb) {
-                        break;
+            const int tx = int(threadgroup_position_in_grid.x);
+            int firstChannel = tx * perTile + local / 2;
+            int scalarTiles = 1;
+            if constexpr (REGISTER_MMA) {
+                if (pairs >= 2 && threads_per_simdgroup == 32u) {
+                    if (tx >= N / 16) return;
+                    const uint lane = thread_index_in_simdgroup;
+                    const uint fm = ((lane >> 2) & 4u) + ((lane >> 1) & 3u);
+                    const uint part = ((lane >> 2) & 2u) | (lane & 1u);
+                    const uint tile = uint(tx) * 2u + simdgroup_index_in_threadgroup;
+                    const uint row = tile * 8u + fm;
+                    const size_t r = size_t(expert) * uint(N) + row;
+                    const device uint* sb = sc5 + (r >> 2) * (MODE == 1 ? 96u : 80u);
+                    const auto lo = ink2e_sc5_preload<MODE>(sb, row & 3u, part);
+                    const auto hi = ink2e_sc5_preload<MODE>(sb, row & 3u, part + 4u);
+                    if (ALL_FIT || !simd_any(lo.baseP1072 == 0u || hi.baseP1072 == 0u)) {
+                        const auto wp = ink2e_sc5_weight_base<K, true>(w, r, part);
+                        const float2 gate = ink2e_sc5_register_dot<(MODE == 6 ? 1 : MODE), SW_SHIFT>(
+                            x, (const device uint4*)wp, sc + r * ink2_scale_stride<1, K>(),
+                            lo, hi, ink2_list, pairs, lane, fm, part);
+                        const float2 up = float2(simd_shuffle_xor(gate.x, 2u), simd_shuffle_xor(gate.y, 2u));
+                        const float inv = (gs[expert] / 2688.0f) * 128.0f;
+                        #pragma unroll
+                        for (int j = 0; j < 2; ++j) {
+                            const int p = int(2u * part) + j;
+                            if ((fm & 1u) == 0u && p < pairs) {
+                                const T gT = static_cast<T>(gate[j] * inv), uT = static_cast<T>(up[j] * inv);
+                                out[size_t(ink2_list[p]) * (N / 2) + (row >> 1)] = static_cast<T>(
+                                    caps[as_type<ushort>(gT)] * caps[65536u + as_type<ushort>(uT)]);
+                            }
+                        }
+                        return;
                     }
-                    float g = ink2e_chain_total<SK>(acc[p]);
-                    float u = simd_shuffle_down(g, ushort(SK));
-                    if (valid && sub == 0 && hsel == 0) {
-                        const T gT = static_cast<T>(g * inv), uT = static_cast<T>(u * inv);
-                        if constexpr (ACT_TABLE) {
-                            out[size_t(ink2_list[first + p]) * (N / 2) + i] = static_cast<T>(
-                                caps[as_type<ushort>(gT)] * caps[65536u + as_type<ushort>(uT)]);
-                        } else {
-                            g = float(gT);
-                            u = float(uT);
-                            const float gated = (metal::precise::tanh(g / caps[0]) * caps[0])
-                                * (1.0f / (1.0f + metal::precise::exp(-g)));
-                            const float a = gated * (metal::precise::tanh(u / caps[1]) * caps[1]);
-                            out[size_t(ink2_list[first + p]) * (N / 2) + i] = static_cast<T>(a);
+                    // An escaped scale takes the original scalar path for both halves of this tile.
+                    firstChannel = int(tile) * 4 + int(lane) / 16;
+                    scalarTiles = 2;
+                }
+            }
+            for (int halfTile = 0; halfTile < scalarTiles; ++halfTile) {
+                const int i = firstChannel + 2 * halfTile;
+                const bool valid = i < N / 2;
+                const uint row = uint(2 * (valid ? i : 0) + hsel);
+                const size_t r0 = size_t(expert) * uint(N) + row;
+                const float inv = (gs[expert] / 2688.0f) * (NARROW_MUL ? 128.0f : 1.0f);
+                constexpr uint TILE_STRIDE = (MODE == 2 || MODE == 6) ? 80u : ((MODE == 1) ? 96u : 48u);
+                const device uint* tileBase = sc5
+                    + (size_t(expert) * uint(N / 4) + (row >> 2)) * TILE_STRIDE;
+                const auto wBase = ink2e_sc5_weight_base<K, WTILE>(w, r0, uint(sub));
+                const uint4 firstWeight = WTILE && sub < K / 32
+                    ? *((const device uint4*)wBase) : uint4(0);
+                const ink2e_sc5_regs scRegs = ink2e_sc5_preload<MODE>(tileBase, row & 3u, uint(sub));
+                for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
+                    const int nb = SINGLE ? pairs : min(MAXP, pairs - first);
+                    float acc[MAXP];
+                    ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, TOPK, (MODE == 6 ? 1 : MODE), PF1, MPOPT, ALL_FIT, SPLIT, NP4_OPT, WTILE, DEC_UNPACK, DEC_BITREV, SW_SHIFT, NARROW_MUL, UP_PLANE3>(
+                        x, ink2_list + first, nb, wBase,
+                        sc + r0 * ink2_scale_stride<1, K>(), scRegs, sub, acc, 1, row % (K == 2304 ? 8u : 4u), firstWeight);
+                    #pragma unroll
+                    for (int p = 0; p < MAXP; p++) {
+                        if (p >= nb) {
+                            break;
+                        }
+                        float g = ink2e_chain_total<SK>(acc[p]);
+                        float u = simd_shuffle_down(g, ushort(SK));
+                        if (valid && sub == 0 && hsel == 0) {
+                            const T gT = static_cast<T>(g * inv), uT = static_cast<T>(u * inv);
+                            if constexpr (ACT_TABLE) {
+                                out[size_t(ink2_list[first + p]) * (N / 2) + i] = static_cast<T>(
+                                    caps[as_type<ushort>(gT)] * caps[65536u + as_type<ushort>(uT)]);
+                            } else {
+                                g = float(gT);
+                                u = float(uT);
+                                const float gated = (metal::precise::tanh(g / caps[0]) * caps[0])
+                                    * (1.0f / (1.0f + metal::precise::exp(-g)));
+                                const float a = gated * (metal::precise::tanh(u / caps[1]) * caps[1]);
+                                out[size_t(ink2_list[first + p]) * (N / 2) + i] = static_cast<T>(a);
+                            }
                         }
                     }
                 }
             }
             """,
-        header: expertsGemvHeader)
+        header: expertsGemvHeader + "\n" + sc5RegisterMMAHeader)
     }
 
     /// NVFP4 planned grouped down using preloaded 5-bit warp-coalesced scales (0 K-loop scale loads).
@@ -4583,6 +4690,9 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
         let enabled: Bool
         let items: MLXArray
         let order: MLXArray
+        // Existing plane trials keep the scalar path on both sides. A parity probe
+        // can toggle just the register kernel on an identical packed plan.
+        var registerMMA = false
     }
 
     /// Gate/up with the activation and the down projection of every (row,
@@ -4864,8 +4974,13 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                 let usePlane3 = !isMx && rows == 3 && topK == 8 && hidden == 2304
                     && x.dtype == .bfloat16 && packedPlan
                     && (planeProbe?.enabled ?? (ps.plane3Enabled && ps.plane3Weight === gateUp.weight))
+                let registerMMA = (planeProbe?.registerMMA ?? sc5RegisterMMA)
+                    && !isMx && packedPlan && singleBlock && rows == 3 && mpOpt >= 1
+                    && topK == 8 && hidden == 2304 && gateUp.outputs == 2304 && upThreads == 64
+                    && useWTile && useBitrev && useNarrow && actTable
                 let upKey = LaunchKey(
-                    kernel: (p6 != nil ? (hasTouch ? 588 : 88) : (isMx ? (hasTouch ? 580 : 80) : (hasTouch ? 578 : 78))) + flags, dtype: x.dtype, weightType: gateUp.weight.dtype,
+                    kernel: (p6 != nil ? (hasTouch ? 588 : 88) : (isMx ? (hasTouch ? 580 : 80) : (hasTouch ? 578 : 78))) + flags
+                        + (registerMMA ? 10_000_000 : 0), dtype: x.dtype, weightType: gateUp.weight.dtype,
                     a: ps.mode + 10 * maxPairs + (singleBlock ? 100 : 0) + 1000 * pf + 10_000 * mpOpt
                         + (ps.allFit ? 100_000 : 0) + (!isMx && expertSc5Split ? 200_000 : 0)
                         + (actTable ? 400_000 : 0) + 1_000_000 * upThreads + 1_000_000_000 * p6B + (moeBit4 ? 4_000_000_000 : 0)
@@ -4881,7 +4996,7 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                             ? [("MXOPT", mpOpt), ("MX_U4", moeBit4)]
                             : [("MPOPT", mpOpt), ("SPLIT", expertSc5Split), ("NP4_OPT", moeBit4), ("WTILE", useWTile),
                                ("DEC_UNPACK", expertDecUnpack), ("DEC_BITREV", useBitrev), ("SW_SHIFT", useSwShift),
-                               ("NARROW_MUL", useNarrow), ("UP_PLANE3", usePlane3)])
+                               ("NARROW_MUL", useNarrow), ("UP_PLANE3", usePlane3), ("REGISTER_MMA", registerMMA)])
                     if p6 != nil { extra.append(("P6_MAXB", p6B)) }
                     let kern = p6 != nil
                         ? (hasTouch ? plannedGateUpGroupBlocksMxP6TouchKernel : plannedGateUpGroupBlocksMxP6Kernel)
