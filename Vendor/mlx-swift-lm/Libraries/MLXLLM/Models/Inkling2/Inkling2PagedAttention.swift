@@ -1272,6 +1272,7 @@ public enum Inkling2PagedAttention {
                     ("KDO", p.kdo), ("VDO", p.vdo), ("FULL", p.isFull), ("RR", p.referenceRounding),
                     ("CAP", p.capture), ("OGATE", p.gateOffset >= 0), ("OGO", max(0, p.gateOffset)),
                     ("PPACK", p.prepackOProj), ("U4_OPT", u4Opt),
+                    ("SEGMENTED", storageBindings > 0),
                 ]
             }
             var template: [(String, any KernelTemplateArg)] = [

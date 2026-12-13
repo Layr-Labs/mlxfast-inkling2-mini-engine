@@ -2621,7 +2621,8 @@ enum Inkling2PagedAttentionMetal {
                     for (int c0 = 0; c0 < NF; c0 += 4) {
                         const uint4 k0_raw = *reinterpret_cast<const device uint4*>(kp0_row + c0 * 8);
                         const uint4 k1_raw = *reinterpret_cast<const device uint4*>(kp1_row + c0 * 8);
-                        const uint4 qt = transpose_q4(*reinterpret_cast<const threadgroup uint4*>(q_row + (c0 + sub) * 8), lane);
+                        const uint4 q4 = *reinterpret_cast<const threadgroup uint4*>(q_row + (c0 + sub) * 8);
+                        const uint4 qt = (U4_KQ && U4_SLOW) ? q4 : transpose_q4(q4, lane);
                         const uint4 k0t = transpose_k4(k0_raw, lane);
                         _Pragma("clang loop unroll(full)")
                         for (int ci = 0; ci < 4; ci++) {
@@ -2691,7 +2692,8 @@ enum Inkling2PagedAttentionMetal {
                             k1_raw = *reinterpret_cast<const device uint4*>(kpage + (size_t)(ra + 8) * D + col);
                         }
                     }
-                    const uint4 qt = transpose_q4(*reinterpret_cast<const threadgroup uint4*>(q_row + (c0 + sub) * 8), lane);
+                    const uint4 q4 = *reinterpret_cast<const threadgroup uint4*>(q_row + (c0 + sub) * 8);
+                    const uint4 qt = (U4_KQ && U4_SLOW) ? q4 : transpose_q4(q4, lane);
                     const uint4 k0t = transpose_k4(k0_raw, lane);
                     _Pragma("clang loop unroll(full)")
                     for (int ci = 0; ci < 4; ci++) {
@@ -2855,7 +2857,7 @@ enum Inkling2PagedAttentionMetal {
             constexpr int NF = D / 8;
             constexpr int C_PER_SG = NF / 4;
             constexpr int E = D / 32;
-            constexpr int HALF = PTOK / 2;
+            constexpr int halfPages = PTOK / (2 * S);
             constexpr int PAIRS_CAP = QPT * GQA;
             constexpr int DPL = D / 32;
             constexpr int QH = KVH * GQA;
@@ -3083,11 +3085,17 @@ enum Inkling2PagedAttentionMetal {
                         }
                         ss = simd_shuffle(ink2::prep_simd_total(ss), 0);
                         const float fq = min(prm[0] / (metal::precise::sqrt(ss) + 1e-6f), 1.0f);
+                        // When both page paths load uint4, transpose the 4x4 pairs
+                        // once on store. Within each 32 columns, [ci, sub, elem]
+                        // becomes [sub, ci, elem] for every page's Q fragment.
+                        constexpr bool pack_q = (U4_OPT & 3) == 3 && sizeof(T) == 2 && (NF % 4 == 0);
+                        const int q_lane = pack_q
+                            ? int(((lane & 6u) << 2) | ((lane & 24u) >> 2) | (lane & 1u))
+                            : int(lane);
                         _Pragma("clang loop unroll(full)")
                         for (int i = 0; i < DPL; i++) {
-                            const int d = (int)lane + 32 * i;
                             const float c = RR ? float(static_cast<T>(qv[i] * fq)) : qv[i] * fq;
-                            q_tg[d] = static_cast<T>(c * tau);
+                            q_tg[q_lane + 32 * i] = static_cast<T>(c * tau);
                         }
                         const float rv = ((int)lane < DREL) ? float(pr[RO + h * DREL + lane]) * float(rsc[h * DREL + lane]) : 0.0f;
                         float rss = rv * rv;
@@ -3115,14 +3123,13 @@ enum Inkling2PagedAttentionMetal {
             const bool part_active = klo <= khi;
 
             threadgroup float tg_pf[8 * 128];
-            threadgroup float tg_o[2 * PAIRS_CAP * D];
+            alignas(16) threadgroup float tg_o[2 * PAIRS_CAP * D];
             threadgroup float tg_tmax[8 * 8];
             threadgroup float tg_corr[8 * 8];
             threadgroup float tg_ps[8 * 8];
             threadgroup float tg_hm[16];
             threadgroup float tg_hl[16];
             threadgroup int tg_page_id[8];
-            threadgroup uchar tg_page_act[8];
 
             const short2 fc = ink2::frag_coord(lane);
             const bool present = fc.y < pairs;
@@ -3136,42 +3143,36 @@ enum Inkling2PagedAttentionMetal {
             const int pk = (int)(sg & 3u);
             const size_t head = (size_t)kvh * S * D;
 
+            // Active slots form one interval even for a partial first/last page.
+            // Intersect with this half for both the prefix max and the ordered PV walk.
+            const int first = (klo - p * PTOK) / S;
+            const int end = part_active ? (khi - p * PTOK) / S + 1 : 0;
+            const int h_begin = max(first, h_idx * halfPages);
+            const int h_end = min(end, (h_idx + 1) * halfPages);
+            const int fast_begin = (base + S - 1) / S - p * (PTOK / S);
+            const int fast_end = qstart / S - p * (PTOK / S);
+            const bool my_page_active = (int)sg >= h_begin && (int)sg < h_end;
             ink2::frag s0, s1;
-            bool my_page_active = false;
-            const int my_kp0 = p * PTOK + (int)sg * S;
-            if (part_active) {
-                const int hlo = max(klo, p * PTOK + h_idx * HALF);
-                const int hhi = min(khi, p * PTOK + (h_idx + 1) * HALF - 1);
-                const int kp_beg = (hlo / S) * S, kp_end = (hhi / S) * S;
-                my_page_active = (hlo <= hhi) && (my_kp0 >= kp_beg) && (my_kp0 <= kp_end);
-                const int fast_beg = max(kp_beg, ((base + S - 1) / S) * S);
-                const int fast_end = min(kp_end, (qstart / S - 1) * S);
-                const bool is_fast = my_page_active && (my_kp0 >= fast_beg) && (my_kp0 <= fast_end);
-                int pg_entry = my_page_active
-                    ? (is_fast ? table[(my_kp0 / S) % tlen] : ink2::page_of(table, my_kp0, S, tlen, qstart, base))
-                    : 0;
-                if (lane == 0) {
-                    tg_page_act[sg] = my_page_active ? (is_fast ? 1 : 2) : 0;
-                    tg_page_id[sg] = pg_entry;
-                }
-                if (my_page_active) {
-                    const threadgroup T* qptr = present ? (tg_q + fc.y * D + fc.x) : (tg_q + fc.x);
-                    const threadgroup T* rel_ptr = present ? (tg_rel + fc.y * DREL) : tg_rel;
-                    const float tmax = ink2::page_qk_bias_tmax_tg<NF, REL, DREL, BIAS, D, GQA, 8, ((U4_OPT & 1) != 0), ((U4_OPT & 2) != 0)>(
-                        s0, s1, my_kp0, is_fast, pages.key_page(pg_entry) + head, tg_kn,
-                        qptr, sc_l2e, q0, has_second, qpos_row, lo_row, qstart, base, i1 + 1, rel_ptr, present, proj, lane,
-                        sib_skip_k, sib_self_k);
-                    if (fc.x == 0) tg_tmax[sg * 8 + fc.y] = tmax;
-                } else if (fc.x == 0) {
-                    tg_tmax[sg * 8 + fc.y] = -FLT_MAX;
-                }
+            if (my_page_active) {
+                const int my_kp0 = p * PTOK + (int)sg * S;
+                const bool is_fast = (int)sg >= fast_begin && (int)sg < fast_end;
+                const int pg_entry = is_fast ? table[(my_kp0 / S) % tlen]
+                    : ink2::page_of(table, my_kp0, S, tlen, qstart, base);
+                if (lane == 0) tg_page_id[sg] = pg_entry;
+                const threadgroup T* qptr = present ? (tg_q + fc.y * D + fc.x) : (tg_q + fc.x);
+                const threadgroup T* rel_ptr = present ? (tg_rel + fc.y * DREL) : tg_rel;
+                const float tmax = ink2::page_qk_bias_tmax_tg<NF, REL, DREL, BIAS, D, GQA, 8, ((U4_OPT & 1) != 0), ((U4_OPT & 2) != 0)>(
+                    s0, s1, my_kp0, is_fast, pages.key_page(pg_entry) + head, tg_kn,
+                    qptr, sc_l2e, q0, has_second, qpos_row, lo_row, qstart, base, i1 + 1, rel_ptr, present, proj, lane,
+                    sib_skip_k, sib_self_k);
+                if (fc.x == 0) tg_tmax[sg * 8 + fc.y] = tmax;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            if (part_active && my_page_active) {
+            if (my_page_active) {
                 float m_prev = -FLT_MAX;
-                for (int j = 0; j < pk; j++) {
-                    if (tg_page_act[h_idx * 4 + j] != 0) m_prev = max(m_prev, tg_tmax[(h_idx * 4 + j) * 8 + fc.y]);
+                for (int j = h_begin; j < (int)sg; j++) {
+                    m_prev = max(m_prev, tg_tmax[j * 8 + fc.y]);
                 }
                 const float mn = max(m_prev, tg_tmax[sg * 8 + fc.y]);
                 const float corr = exp2(m_prev - mn);
@@ -3185,24 +3186,30 @@ enum Inkling2PagedAttentionMetal {
                 if (fc.x == 0) {
                     tg_corr[sg * 8 + fc.y] = corr;
                     tg_ps[sg * 8 + fc.y] = ps;
+                    // The last prefix already did the half's exact left-to-right max.
+                    if ((int)sg + 1 == h_end) tg_hm[h_idx * 8 + fc.y] = mn;
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
+            // For 32 columns per SIMD group, let each lane own eight adjacent
+            // value columns. Only the independent output columns move. Each
+            // column sees the same corrections and both MMAs in page order.
+            // A segment's V plane shares the uint4 alignment of its K plane.
+            constexpr bool wide_v = SEGMENTED && (U4_OPT & 1) != 0 && sizeof(T) == 2 && D == 128;
             const int d_blk = pk, c_base = d_blk * C_PER_SG;
+            const int v_col = c_base * 8 + (wide_v ? fc.x * 4 : fc.x);
+            constexpr int v_stride = wide_v ? 2 : 8;
             ink2::frag o[C_PER_SG];
             _Pragma("clang loop unroll(full)")
             for (int ci = 0; ci < C_PER_SG; ci++) o[ci] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-            float half_m = -FLT_MAX, half_l = 0.0f;
-            if (part_active) {
-                for (int j = 0; j < 4; j++) {
-                    const int pg_slot = h_idx * 4 + j;
-                    const uchar act = tg_page_act[pg_slot];
-                    if (act == 0) continue;
+            float half_l = 0.0f;
+            if (h_begin < h_end) {
+                for (int pg_slot = h_begin; pg_slot < h_end; pg_slot++) {
                     const float corr = tg_corr[pg_slot * 8 + fc.y];
-                    const float ps = tg_ps[pg_slot * 8 + fc.y];
-                    half_m = max(half_m, tg_tmax[pg_slot * 8 + fc.y]);
-                    half_l = fma(half_l, corr, ps);
+                    if (d_blk == 0 && fc.x == 0) {
+                        half_l = fma(half_l, corr, tg_ps[pg_slot * 8 + fc.y]);
+                    }
                     const float4 pfv = *reinterpret_cast<threadgroup const float4*>(tg_pf + pg_slot * 128 + lane * 4);
                     ink2::frag pf0, pf1;
                     ink2::set_frag(pf0, pfv.x, pfv.y);
@@ -3213,14 +3220,24 @@ enum Inkling2PagedAttentionMetal {
                         o[ci].thread_elements()[0] *= corr;
                         o[ci].thread_elements()[1] *= corr;
                     }
-                    if (act == 1) {
-                        const device T* vp0 = vpage + (size_t)fc.y * D + c_base * 8 + fc.x;
+                    if (pg_slot >= fast_begin && pg_slot < fast_end) {
+                        const device T* vp0 = vpage + (size_t)fc.y * D + v_col;
                         const device T* vp1 = vp0 + 8 * D;
                         float2 va[C_PER_SG], vb[C_PER_SG];
-                        _Pragma("clang loop unroll(full)")
-                        for (int ci = 0; ci < C_PER_SG; ci++) {
-                            va[ci] = float2(*reinterpret_cast<const device vec<T, 2>*>(vp0 + ci * 8));
-                            vb[ci] = float2(*reinterpret_cast<const device vec<T, 2>*>(vp1 + ci * 8));
+                        if constexpr (wide_v) {
+                            const uint4 avals = *reinterpret_cast<const device uint4*>(vp0);
+                            const uint4 bvals = *reinterpret_cast<const device uint4*>(vp1);
+                            _Pragma("clang loop unroll(full)")
+                            for (int ci = 0; ci < C_PER_SG; ci++) {
+                                va[ci] = float2(as_type<vec<T, 2>>(avals[ci]));
+                                vb[ci] = float2(as_type<vec<T, 2>>(bvals[ci]));
+                            }
+                        } else {
+                            _Pragma("clang loop unroll(full)")
+                            for (int ci = 0; ci < C_PER_SG; ci++) {
+                                va[ci] = float2(*reinterpret_cast<const device vec<T, 2>*>(vp0 + ci * 8));
+                                vb[ci] = float2(*reinterpret_cast<const device vec<T, 2>*>(vp1 + ci * 8));
+                            }
                         }
                         _Pragma("clang loop unroll(full)")
                         for (int ci = 0; ci < C_PER_SG; ci++) {
@@ -3236,7 +3253,7 @@ enum Inkling2PagedAttentionMetal {
                         const bool vok0 = pv0 >= base && pv0 <= q_max, vok1 = pv1 >= base && pv1 <= q_max;
                         _Pragma("clang loop unroll(full)")
                         for (int ci = 0; ci < C_PER_SG; ci++) {
-                            const int col = (c_base + ci) * 8 + fc.x;
+                            const int col = v_col + ci * v_stride;
                             const float2 v0 = vok0 ? float2(pv0 >= qstart
                                 ? *reinterpret_cast<const threadgroup vec<T, 2>*>(tg_vn + (pv0 - qstart) * D + col)
                                 : *reinterpret_cast<const device vec<T, 2>*>(vpage + (size_t)fc.y * D + col)) : float2(0.0f);
@@ -3252,15 +3269,24 @@ enum Inkling2PagedAttentionMetal {
                 }
             }
 
-            if (part_active && present) {
-                threadgroup float* dst = tg_o + (h_idx * PAIRS_CAP + fc.y) * D;
-                _Pragma("clang loop unroll(full)")
-                for (int ci = 0; ci < C_PER_SG; ci++) {
-                    *reinterpret_cast<threadgroup float2*>(dst + (c_base + ci) * 8 + fc.x) =
-                        float2(o[ci].thread_elements()[0], o[ci].thread_elements()[1]);
+            if (h_begin < h_end && present) {
+                // Restore the original dense dimension order before the half merge.
+                threadgroup float* dst = tg_o + (h_idx * PAIRS_CAP + fc.y) * D + v_col;
+                if constexpr (wide_v) {
+                    _Pragma("clang loop unroll(full)")
+                    for (int ci = 0; ci < C_PER_SG; ci += 2) {
+                        *reinterpret_cast<threadgroup float4*>(dst + ci * 2) = float4(
+                            o[ci].thread_elements()[0], o[ci].thread_elements()[1],
+                            o[ci + 1].thread_elements()[0], o[ci + 1].thread_elements()[1]);
+                    }
+                } else {
+                    _Pragma("clang loop unroll(full)")
+                    for (int ci = 0; ci < C_PER_SG; ci++) {
+                        *reinterpret_cast<threadgroup float2*>(dst + ci * 8) =
+                            float2(o[ci].thread_elements()[0], o[ci].thread_elements()[1]);
+                    }
                 }
                 if (d_blk == 0 && fc.x == 0) {
-                    tg_hm[h_idx * 8 + fc.y] = half_m;
                     tg_hl[h_idx * 8 + fc.y] = half_l;
                 }
             }
@@ -3277,12 +3303,16 @@ enum Inkling2PagedAttentionMetal {
             const int sg_lo = ink2::lowest_key(sg_qpos, base, window);
             const bool sg_valid = ((int)sg < pairs) && part_active && (sg_lo <= (p + 1) * PTOK - 1) && (sg_qpos_hi >= p * PTOK);
             if (sg_valid) {
-                my_m = tg_hm[sg];
-                my_l = tg_hl[sg];
+                // Only a wholly empty half omitted its handoff. Still execute the
+                // same scalar merge and vector FMA with its original initial state.
+                const bool has0 = first < halfPages, has1 = end > halfPages;
+                my_m = has0 ? tg_hm[sg] : -FLT_MAX;
+                my_l = has0 ? tg_hl[sg] : 0.0f;
                 float ma, mw;
-                ink2::merge_partition_scalars(my_m, my_l, tg_hm[8 + sg], tg_hl[8 + sg], ma, mw);
-                const VecF h0v = reinterpret_cast<threadgroup const VecF*>(tg_o + (int)sg * D)[lane];
-                const VecF h1v = reinterpret_cast<threadgroup const VecF*>(tg_o + (PAIRS_CAP + (int)sg) * D)[lane];
+                ink2::merge_partition_scalars(my_m, my_l,
+                    has1 ? tg_hm[8 + sg] : -FLT_MAX, has1 ? tg_hl[8 + sg] : 0.0f, ma, mw);
+                const VecF h0v = has0 ? reinterpret_cast<threadgroup const VecF*>(tg_o + (int)sg * D)[lane] : VecF(0.0f);
+                const VecF h1v = has1 ? reinterpret_cast<threadgroup const VecF*>(tg_o + (PAIRS_CAP + (int)sg) * D)[lane] : VecF(0.0f);
                 my_merged = fma(h1v, mw, h0v * ma);
             }
         """# + "\n" + fused8Epilogue.replacingOccurrences(
