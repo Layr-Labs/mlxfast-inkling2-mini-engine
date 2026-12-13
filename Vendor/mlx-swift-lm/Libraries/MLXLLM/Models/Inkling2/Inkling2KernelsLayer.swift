@@ -2146,6 +2146,176 @@ for (int r = 0; r < ROWS; r++) {
 """),
         header: rowHeader)
 
+    private static let gateTailPackedFGEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PACKED_FG"] != "0"
+
+    private static func packGateFG(_ pairs: [(MLXArray, MLXArray)], hidden h: Int, rank: Int) -> MLXArray? {
+        guard gateTailPackedFGEnabled, h % 16 == 0, rank % 8 == 0, !pairs.isEmpty else { return nil }
+        let dt = pairs[0].0.dtype
+        guard dt == .bfloat16 || dt == .float16 else { return nil }
+        var slices: [MLXArray] = []
+        slices.reserveCapacity(pairs.count)
+        for (f, g) in pairs {
+            guard f.dtype == dt, g.dtype == dt, f.shape == [h, rank], g.shape == [h, rank] else { return nil }
+            let f4 = f.reshaped(h / 16, 16, rank / 8, 8)
+            let g4 = g.reshaped(h / 16, 16, rank / 8, 8)
+            slices.append(concatenated([f4, g4], axis: 1).transposed(0, 2, 1, 3))
+        }
+        let out = slices.count == 1 ? slices[0].expandedDimensions(axis: 0) : stacked(slices, axis: 0)
+        return contiguous(out)
+    }
+
+    /// Coalesced `[nn, H/16, RANK/8, 32, 8]` pre-packed `forget`/`gain` variant of `gateTailFlatKernel`:
+    /// all 32 lanes of each warp issue one contiguous 512 B `uint4` burst per `c` instead of 16-way
+    /// 128 B-strided loads (8x fewer L1/L2 cache-line fetches, exact same FMA order, 0-ULP).
+    private static let gateTailFlatPackedKernel = MLXFast.metalKernel(
+        name: "inkling2_gate_tail_flat_pfg",
+        inputNames: ["d", "hg", "m", "pfg", "liveRows"],
+        outputNames: ["vals"],
+        source: gateTailFlatSource("""
+alignas(16) threadgroup float dv[ROWS * RANK];
+const int local = int(thread_index_in_threadgroup), gid = int(thread_position_in_grid.x);
+const int widx = gid >> 5, lane = gid & 31;
+const int e = (widx << 4) | (lane & 15);
+const int isG = (lane >> 4) & 1;
+constexpr ushort xorMask = 16;
+const int g = int(threadgroup_position_in_grid.y);
+const int lr = min(ROWS, max(1, liveRows[0]));
+for (int idx = local; idx < lr * RANK; idx += TA)
+    dv[idx] = float(d[size_t(idx / RANK) * NDT + g * RANK + (idx % RANK)]);
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (e >= H) return;
+float acc[ROWS];
+#pragma unroll
+for (int r = 0; r < ROWS; r++) acc[r] = 0.0f;
+const threadgroup float4* dv4 = (const threadgroup float4*)dv;
+const device uint4* wp = ((const device uint4*)pfg) + (size_t(g) * (H / 16) + size_t(widx)) * (RANK / 8) * 32 + lane;
+if (lr == ROWS) {
+    if constexpr (ROWS >= 5) {
+        #pragma clang loop unroll(disable)
+        for (int c = 0; c < RANK / 8; c++) {
+            const uint4 wu = wp[c * 32];
+            const float2 p0 = ink2_unpack_pair16<GWT>(wu.x), p1 = ink2_unpack_pair16<GWT>(wu.y);
+            const float2 p2 = ink2_unpack_pair16<GWT>(wu.z), p3 = ink2_unpack_pair16<GWT>(wu.w);
+            #pragma unroll
+            for (int r = 0; r < ROWS; r++) {
+                const float4 d0 = dv4[r * (RANK / 4) + c * 2 + 0], d1 = dv4[r * (RANK / 4) + c * 2 + 1];
+                float a = acc[r];
+                a = fma(d0.x, p0.x, a); a = fma(d0.y, p0.y, a);
+                a = fma(d0.z, p1.x, a); a = fma(d0.w, p1.y, a);
+                a = fma(d1.x, p2.x, a); a = fma(d1.y, p2.y, a);
+                a = fma(d1.z, p3.x, a); a = fma(d1.w, p3.y, a);
+                acc[r] = a;
+            }
+        }
+    } else {
+        uint4 wcur = wp[0];
+        #pragma unroll
+        for (int c = 0; c < RANK / 8; c++) {
+            const uint4 wu = wcur;
+            if (c + 1 < RANK / 8) wcur = wp[(c + 1) * 32];
+            const float2 p0 = ink2_unpack_pair16<GWT>(wu.x), p1 = ink2_unpack_pair16<GWT>(wu.y);
+            const float2 p2 = ink2_unpack_pair16<GWT>(wu.z), p3 = ink2_unpack_pair16<GWT>(wu.w);
+            #pragma unroll
+            for (int r = 0; r < ROWS; r++) {
+                const float4 d0 = dv4[r * (RANK / 4) + c * 2 + 0], d1 = dv4[r * (RANK / 4) + c * 2 + 1];
+                float a = acc[r];
+                a = fma(d0.x, p0.x, a); a = fma(d0.y, p0.y, a);
+                a = fma(d0.z, p1.x, a); a = fma(d0.w, p1.y, a);
+                a = fma(d1.x, p2.x, a); a = fma(d1.y, p2.y, a);
+                a = fma(d1.z, p3.x, a); a = fma(d1.w, p3.y, a);
+                acc[r] = a;
+            }
+        }
+    }
+} else if (lr == 1) {
+    float a0 = 0.0f;
+    #pragma unroll
+    for (int c = 0; c < RANK / 8; c++) {
+        const uint4 wu = wp[c * 32];
+        const float2 p0 = ink2_unpack_pair16<GWT>(wu.x), p1 = ink2_unpack_pair16<GWT>(wu.y);
+        const float2 p2 = ink2_unpack_pair16<GWT>(wu.z), p3 = ink2_unpack_pair16<GWT>(wu.w);
+        const float4 d0 = dv4[c * 2 + 0], d1 = dv4[c * 2 + 1];
+        a0 = fma(d0.x, p0.x, a0); a0 = fma(d0.y, p0.y, a0);
+        a0 = fma(d0.z, p1.x, a0); a0 = fma(d0.w, p1.y, a0);
+        a0 = fma(d1.x, p2.x, a0); a0 = fma(d1.y, p2.y, a0);
+        a0 = fma(d1.z, p3.x, a0); a0 = fma(d1.w, p3.y, a0);
+    }
+    acc[0] = a0;
+} else if (lr == 2 && ROWS > 2) {
+    float a0 = 0.0f, a1 = 0.0f;
+    #pragma unroll
+    for (int c = 0; c < RANK / 8; c++) {
+        const uint4 wu = wp[c * 32];
+        const float2 p0 = ink2_unpack_pair16<GWT>(wu.x), p1 = ink2_unpack_pair16<GWT>(wu.y);
+        const float2 p2 = ink2_unpack_pair16<GWT>(wu.z), p3 = ink2_unpack_pair16<GWT>(wu.w);
+        const float4 d00 = dv4[c * 2 + 0], d01 = dv4[c * 2 + 1];
+        a0 = fma(d00.x, p0.x, a0); a0 = fma(d00.y, p0.y, a0);
+        a0 = fma(d00.z, p1.x, a0); a0 = fma(d00.w, p1.y, a0);
+        a0 = fma(d01.x, p2.x, a0); a0 = fma(d01.y, p2.y, a0);
+        a0 = fma(d01.z, p3.x, a0); a0 = fma(d01.w, p3.y, a0);
+        const float4 d10 = dv4[(RANK / 4) + c * 2 + 0], d11 = dv4[(RANK / 4) + c * 2 + 1];
+        a1 = fma(d10.x, p0.x, a1); a1 = fma(d10.y, p0.y, a1);
+        a1 = fma(d10.z, p1.x, a1); a1 = fma(d10.w, p1.y, a1);
+        a1 = fma(d11.x, p2.x, a1); a1 = fma(d11.y, p2.y, a1);
+        a1 = fma(d11.z, p3.x, a1); a1 = fma(d11.w, p3.y, a1);
+    }
+    acc[0] = a0; acc[1] = a1;
+} else {
+    #pragma unroll
+    for (int c = 0; c < RANK / 8; c++) {
+        const uint4 wu = wp[c * 32];
+        const float2 p0 = ink2_unpack_pair16<GWT>(wu.x), p1 = ink2_unpack_pair16<GWT>(wu.y);
+        const float2 p2 = ink2_unpack_pair16<GWT>(wu.z), p3 = ink2_unpack_pair16<GWT>(wu.w);
+        #pragma unroll
+        for (int r = 0; r < ROWS; r++) {
+            if (r < lr) {
+                const float4 d0 = dv4[r * (RANK / 4) + c * 2 + 0], d1 = dv4[r * (RANK / 4) + c * 2 + 1];
+                float a = acc[r];
+                a = fma(d0.x, p0.x, a); a = fma(d0.y, p0.y, a);
+                a = fma(d0.z, p1.x, a); a = fma(d0.w, p1.y, a);
+                a = fma(d1.x, p2.x, a); a = fma(d1.y, p2.y, a);
+                a = fma(d1.z, p3.x, a); a = fma(d1.w, p3.y, a);
+                acc[r] = a;
+            }
+        }
+    }
+}
+if constexpr (ROWSPLIT) {
+    float tf[ROWS], tgn[ROWS];
+    #pragma unroll
+    for (int r = 0; r < ROWS; r++) { tf[r] = 0.0f; tgn[r] = 0.0f; }
+    #pragma unroll
+    for (int r = 0; r < ROWS; r++) {
+        if (r >= lr) break;
+        const float tv = metal::precise::tanh(acc[r]), other = simd_shuffle_xor(tv, xorMask);
+        tf[r] = isG ? other : tv;
+        tgn[r] = isG ? tv : other;
+    }
+    #pragma unroll
+    for (int j = 0; j < (ROWS + 1) / 2; j++) {
+        const int r = 2 * j + isG;
+        if (r < lr) {
+            const float fv = isG ? tf[min(2 * j + 1, ROWS - 1)] : tf[2 * j];
+            const float gv = isG ? tgn[min(2 * j + 1, ROWS - 1)] : tgn[2 * j];
+            const size_t base = (size_t(g) * ROWS + r) * H;
+            vals[base + e] = (1.0f - fv) * hg[base + e] + gv * float(m[(size_t(r) * 4 + MSG0 + g) * H + e]);
+        }
+    }
+} else {
+#pragma unroll
+for (int r = 0; r < ROWS; r++) {
+    if (r >= lr) break;
+    const float tv = metal::precise::tanh(acc[r]), other = simd_shuffle_xor(tv, xorMask);
+    if (!isG) {
+        const size_t base = (size_t(g) * ROWS + r) * H;
+        vals[base + e] = (1.0f - tv) * hg[base + e] + other * float(m[(size_t(r) * 4 + MSG0 + g) * H + e]);
+    }
+}
+}
+"""),
+        header: rowHeader)
+
     /// `SK_HOIST & 1` Wave-2 `gate_tail_flat` (Vorlauf-Zug): hoists `wp[0..1]`, `ROWSPLIT` epilogue
     /// `hg`/`m`, and unconditional `dv` above `liveRows[0]` & `threadgroup_barrier` with rolled K-loop
     /// (`56 GPR / 0 B spill` on `g17s` + `g16s`, 0-ULP identical to `gateTailFlatKernel`).
@@ -3828,7 +3998,7 @@ extension Inkling2Kernels {
     private static func messageGatesPartial(
         _ gates: [Inkling2MessageGate], pre: MLXArray?, down precomputed: MLXArray? = nil,
         hg: MLXArray, messages: MLXArray, msg0: Int, norms: [MLXArray], dtype: DType, rows: Int, hidden: Int,
-        precomputedFG: (arrays: [MLXArray], dtype: DType, rank: Int)? = nil, launchCache: LocalLaunchCache? = nil
+        precomputedFG: (arrays: [MLXArray], packed: MLXArray?, dtype: DType, rank: Int)? = nil, launchCache: LocalLaunchCache? = nil
     ) -> [MLXArray]? {
         let nn = gates.count, rank: Int, fg: [MLXArray], gateType: DType
         if let c = precomputedFG { rank = c.rank; fg = c.arrays; gateType = c.dtype }
@@ -3867,7 +4037,7 @@ extension Inkling2Kernels {
         _ gates: [Inkling2MessageGate], pre: MLXArray?, down precomputed: MLXArray? = nil,
         hg: MLXArray, messages: MLXArray, msg0: Int, norms: [MLXArray], eps: Float,
         dtype: DType, rows: Int, hidden: Int,
-        precomputedFG: (arrays: [MLXArray], dtype: DType, rank: Int)? = nil,
+        precomputedFG: (arrays: [MLXArray], packed: MLXArray?, dtype: DType, rank: Int)? = nil,
         epsParams: MLXArray? = nil, launchCache: LocalLaunchCache? = nil,
         onProjectionPairs: ((MLXArray) -> Void)? = nil,
         onVals: ((MLXArray) -> Void)? = nil
@@ -3888,17 +4058,33 @@ extension Inkling2Kernels {
         let lc = launchCache ?? LocalLaunchCache.current
         let mf = messages.dtype == .float32 ? 0 : messages.dtype == .bfloat16 ? 1 : 2
         let ta = nn == 1 ? 128 : gateTailFlatThreads
-        let gtfHoist = (skHoist & 1) != 0 && (rows == 2 || rows == 3) && gateTailRowSplit && rank % 8 == 0 && gateType != .float32 && hidden % 16 == 0 && ta % 32 == 0
-        var key = LaunchKey(kernel: 61, dtype: dtype, weightType: down.dtype, a: hidden, b: rows)
-        key.c = nn * 100 + msg0; key.d = rank
-        key.e = gateType == .float32 ? 1 : gateType == .float16 ? 2 : 0; key.f = mf + 4 * ta + (gateTailRowSplit ? 1024 : 0) + (gtfHoist ? (1 << 20) : 0)
         let lrScalar = liveRowsScalar(allowSkip: rows > 1)
-        let vals = lc.launch(key) {
-            (gtfHoist ? gateTailFlatHoistKernel : gateTailFlatKernel).prepare(
-                template: [("T", dtype), ("GWT", gateType), ("H", hidden), ("RANK", rank), ("NDT", nn * rank), ("MSG0", msg0), ("MT", messages.dtype), ("TA", ta), ("ROWS", rows), ("ROWSPLIT", gateTailRowSplit)],
-                grid: (((2 * hidden + ta - 1) / ta) * ta, nn, 1), threadGroup: (ta, 1, 1),
-                outputShapes: [[nn, rows, hidden]], outputDTypes: [.float32])
-        }([down, hg, messages] + fg + [lrScalar])[0]
+        let vals: MLXArray
+        if gateTailPackedFGEnabled, let pfg = precomputedFG?.packed,
+            hidden % 16 == 0, rank % 8 == 0, ta % 32 == 0,
+            gateType == .bfloat16 || gateType == .float16, pfg.dim(0) == nn
+        {
+            var pkey = LaunchKey(kernel: 75, dtype: dtype, weightType: down.dtype, a: hidden, b: rows)
+            pkey.c = nn * 100 + msg0; pkey.d = rank
+            pkey.e = gateType == .float16 ? 2 : 0; pkey.f = mf + 4 * ta + (gateTailRowSplit ? 1024 : 0)
+            vals = lc.launch(pkey) {
+                gateTailFlatPackedKernel.prepare(
+                    template: [("T", dtype), ("GWT", gateType), ("H", hidden), ("RANK", rank), ("NDT", nn * rank), ("MSG0", msg0), ("MT", messages.dtype), ("TA", ta), ("ROWS", rows), ("ROWSPLIT", gateTailRowSplit)],
+                    grid: (((2 * hidden + ta - 1) / ta) * ta, nn, 1), threadGroup: (ta, 1, 1),
+                    outputShapes: [[nn, rows, hidden]], outputDTypes: [.float32])
+            }([down, hg, messages, pfg, lrScalar])[0]
+        } else {
+            let gtfHoist = (skHoist & 1) != 0 && (rows == 2 || rows == 3) && gateTailRowSplit && rank % 8 == 0 && gateType != .float32 && hidden % 16 == 0 && ta % 32 == 0
+            var key = LaunchKey(kernel: 61, dtype: dtype, weightType: down.dtype, a: hidden, b: rows)
+            key.c = nn * 100 + msg0; key.d = rank
+            key.e = gateType == .float32 ? 1 : gateType == .float16 ? 2 : 0; key.f = mf + 4 * ta + (gateTailRowSplit ? 1024 : 0) + (gtfHoist ? (1 << 20) : 0)
+            vals = lc.launch(key) {
+                (gtfHoist ? gateTailFlatHoistKernel : gateTailFlatKernel).prepare(
+                    template: [("T", dtype), ("GWT", gateType), ("H", hidden), ("RANK", rank), ("NDT", nn * rank), ("MSG0", msg0), ("MT", messages.dtype), ("TA", ta), ("ROWS", rows), ("ROWSPLIT", gateTailRowSplit)],
+                    grid: (((2 * hidden + ta - 1) / ta) * ta, nn, 1), threadGroup: (ta, 1, 1),
+                    outputShapes: [[nn, rows, hidden]], outputDTypes: [.float32])
+            }([down, hg, messages] + fg + [lrScalar])[0]
+        }
         onVals?(vals)
         let ln = nn - 1
         var skey = LaunchKey(kernel: 62, dtype: dtype, weightType: norms[0].dtype, a: hidden, b: rows); skey.c = nn
@@ -4039,7 +4225,7 @@ extension Inkling2Kernels {
         hg: MLXArray, messages: MLXArray, msg0: Int, norm: MLXArray,
         router: Inkling2Router, routerWeight w: MLXArray, eps: Float,
         dtype: DType, rows: Int, hidden: Int,
-        precomputedFG: (arrays: [MLXArray], dtype: DType, rank: Int)?,
+        precomputedFG: (arrays: [MLXArray], packed: MLXArray?, dtype: DType, rank: Int)?,
         epsParams: MLXArray, packPlan: Bool = false, launchCache: LocalLaunchCache
     ) -> (mlpInput: MLXArray, indices: MLXArray, weights: MLXArray, selection: MLXArray)?
     {
@@ -4067,17 +4253,33 @@ extension Inkling2Kernels {
         }) else { return nil }
         let mf = messages.dtype == .float32 ? 0 : messages.dtype == .bfloat16 ? 1 : 2
         let ta = 128
-        let gtfHoist = (skHoist & 1) != 0 && (rows == 2 || rows == 3) && gateTailRowSplit && rank % 8 == 0 && gateType != .float32 && hidden % 16 == 0 && ta % 32 == 0
-        var key = LaunchKey(kernel: 61, dtype: dtype, weightType: down.dtype, a: hidden, b: rows)
-        key.c = 100 + msg0; key.d = rank
-        key.e = gateType == .float32 ? 1 : gateType == .float16 ? 2 : 0; key.f = mf + 4 * ta + (gateTailRowSplit ? 1024 : 0) + (gtfHoist ? (1 << 20) : 0)
         let lrScalar = liveRowsScalar(allowSkip: true)
-        let vals = launchCache.launch(key) {
-            (gtfHoist ? gateTailFlatHoistKernel : gateTailFlatKernel).prepare(
-                template: [("T", dtype), ("GWT", gateType), ("H", hidden), ("RANK", rank), ("NDT", rank), ("MSG0", msg0), ("MT", messages.dtype), ("TA", ta), ("ROWS", rows), ("ROWSPLIT", gateTailRowSplit)],
-                grid: (((2 * hidden + ta - 1) / ta) * ta, 1, 1), threadGroup: (ta, 1, 1),
-                outputShapes: [[1, rows, hidden]], outputDTypes: [.float32])
-        }([down, hg, messages] + fg + [lrScalar])[0]
+        let vals: MLXArray
+        if gateTailPackedFGEnabled, let pfg = precomputedFG?.packed,
+            hidden % 16 == 0, rank % 8 == 0,
+            gateType == .bfloat16 || gateType == .float16, pfg.dim(0) == 1
+        {
+            var pkey = LaunchKey(kernel: 75, dtype: dtype, weightType: down.dtype, a: hidden, b: rows)
+            pkey.c = 100 + msg0; pkey.d = rank
+            pkey.e = gateType == .float16 ? 2 : 0; pkey.f = mf + 4 * ta + (gateTailRowSplit ? 1024 : 0)
+            vals = launchCache.launch(pkey) {
+                gateTailFlatPackedKernel.prepare(
+                    template: [("T", dtype), ("GWT", gateType), ("H", hidden), ("RANK", rank), ("NDT", rank), ("MSG0", msg0), ("MT", messages.dtype), ("TA", ta), ("ROWS", rows), ("ROWSPLIT", gateTailRowSplit)],
+                    grid: (((2 * hidden + ta - 1) / ta) * ta, 1, 1), threadGroup: (ta, 1, 1),
+                    outputShapes: [[1, rows, hidden]], outputDTypes: [.float32])
+            }([down, hg, messages, pfg, lrScalar])[0]
+        } else {
+            let gtfHoist = (skHoist & 1) != 0 && (rows == 2 || rows == 3) && gateTailRowSplit && rank % 8 == 0 && gateType != .float32 && hidden % 16 == 0 && ta % 32 == 0
+            var key = LaunchKey(kernel: 61, dtype: dtype, weightType: down.dtype, a: hidden, b: rows)
+            key.c = 100 + msg0; key.d = rank
+            key.e = gateType == .float32 ? 1 : gateType == .float16 ? 2 : 0; key.f = mf + 4 * ta + (gateTailRowSplit ? 1024 : 0) + (gtfHoist ? (1 << 20) : 0)
+            vals = launchCache.launch(key) {
+                (gtfHoist ? gateTailFlatHoistKernel : gateTailFlatKernel).prepare(
+                    template: [("T", dtype), ("GWT", gateType), ("H", hidden), ("RANK", rank), ("NDT", rank), ("MSG0", msg0), ("MT", messages.dtype), ("TA", ta), ("ROWS", rows), ("ROWSPLIT", gateTailRowSplit)],
+                    grid: (((2 * hidden + ta - 1) / ta) * ta, 1, 1), threadGroup: (ta, 1, 1),
+                    outputShapes: [[1, rows, hidden]], outputDTypes: [.float32])
+            }([down, hg, messages] + fg + [lrScalar])[0]
+        }
         let (counters, slot) = nextRouterWorkspace(router)
         let slots = expertSlots(experts: experts, pairs: pairs)
         let descItems = (expertMoeR3Opt & 4) != 0
@@ -4188,7 +4390,7 @@ extension Inkling2Kernels {
         let inputNorms, tailNorms, mixNorms, mlpNorms, preparedViewsToEval: [MLXArray]
         let attnGateModules: [Inkling2MessageGate]?
         let attnGateDown, mlpGateDown: (downs3: [MLXArray], rank: Int, dtype: DType)?
-        let attnGateFG, mlpGateFG: (arrays: [MLXArray], dtype: DType, rank: Int)?
+        let attnGateFG, mlpGateFG: (arrays: [MLXArray], packed: MLXArray?, dtype: DType, rank: Int)?
         let projShared, projDistinct, woSpec: PreparedSegments?
         let epsParams, mlpEpsParams, zeroParams, attnPrepParams: MLXArray
         private let anchors: (
@@ -4277,11 +4479,16 @@ extension Inkling2Kernels {
                 self.attnGateDown = d0.ndim == 2 && d0.dim(1) == 2 * h && c.key.down.shape == d0.shape && c.key.down.dtype == d0.dtype
                     && c.value.down.shape == d0.shape && c.value.down.dtype == d0.dtype ? ([d0, c.key.down, c.value.down], d0.dim(0), d0.dtype) : nil
                 let afg = [hc.copy(c.query.forget), hc.copy(c.query.gain), hc.copy(c.key.forget), hc.copy(c.key.gain), hc.copy(c.value.forget), hc.copy(c.value.gain)]
-                self.attnGateFG = afg.allSatisfy({ $0.dtype == afg[0].dtype }) ? (afg, afg[0].dtype, d0.dim(0)) : nil
+                let aRank = d0.dim(0)
+                let aPacked = Inkling2Kernels.packGateFG([(afg[0], afg[1]), (afg[2], afg[3]), (afg[4], afg[5])], hidden: h, rank: aRank)
+                if let p = aPacked { views.append(p) }
+                self.attnGateFG = afg.allSatisfy({ $0.dtype == afg[0].dtype }) ? (afg, aPacked, afg[0].dtype, aRank) : nil
                 let mg = c.mlp
                 self.mlpGateDown = mg.down.ndim == 2 && mg.down.dim(1) == 2 * h ? ([mg.down, mg.down, mg.down], mg.down.dim(0), mg.down.dtype) : nil
-                let mf = hc.copy(mg.forget), mgn = hc.copy(mg.gain)
-                self.mlpGateFG = mf.dtype == mgn.dtype ? ([mf, mgn, mf, mgn, mf, mgn], mf.dtype, mg.down.dim(0)) : nil
+                let mf = hc.copy(mg.forget), mgn = hc.copy(mg.gain), mRank = mg.down.dim(0)
+                let mPacked = Inkling2Kernels.packGateFG([(mf, mgn)], hidden: h, rank: mRank)
+                if let p = mPacked { views.append(p) }
+                self.mlpGateFG = mf.dtype == mgn.dtype ? ([mf, mgn, mf, mgn, mf, mgn], mPacked, mf.dtype, mRank) : nil
             } else {
                 self.attnGateModules = nil; self.attnGateDown = nil; self.attnGateFG = nil; self.mlpGateDown = nil; self.mlpGateFG = nil
             }

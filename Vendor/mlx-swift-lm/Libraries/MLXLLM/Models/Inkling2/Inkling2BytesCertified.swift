@@ -3390,21 +3390,22 @@ if constexpr (USE_SIMT) {
     const bool rnOk=!any(isnan(rn))&&!any(isinf(rn));
     const float4 rnf=float4(rn);
     for (int r=0;r<RC;++r) {
+      if (HAS_LIVE_ROWS && r>=lr) break;
       uint bl=0u; ulong bp=0ull;
       const float d0=simd_shuffle(acc[0][r],srcLane), d1=simd_shuffle(acc[1][r],srcLane);
       const float d2=simd_shuffle(acc[2][r],srcLane), d3=simd_shuffle(acc[3][r],srcLane);
-      if (validRow && (!HAS_LIVE_ROWS||r<lr)) {
+      if (validRow) {
         const float dotVal=(myT==0u)?d0:((myT==1u)?d1:((myT==2u)?d2:d3));
         float4 xq(xMeta[r*8],xMeta[r*8+1],xMeta[r*8+2],xMeta[r*8+3]);
         float xN=xMeta[r*8+4], xS=xMeta[r*8+5], wb=xMeta[r*8+6], xf=xMeta[r*8+7];
-        bool hs=(meta[16u+uint(r)]!=0u)&&(atomic_load_explicit(A32(meta+40u+uint(r)),MOR)==0u);
+        const bool hasSeed=(meta[16u+uint(r)]!=0u);
         uint st=meta[24u+uint(r)], mh=meta[8u+uint(r)];
         float ai=fma(dotVal*xS,rsc,wb);
         float err=(isfinite(xN)&&rnOk)?fma(xf,rsc,dot(rnf,xq)):INFINITY;
         uint lb,hb; ink2_bound_bits(ai,err,isfinite(err)?1.0f:INFINITY,lb,hb);
         uint lo=ink2_bf16_to_ord(lb), ho=ink2_bf16_to_ord(hb); bl=lo;
         uint oa=ink2_float_to_ord(ai); if (oa!=0u) bp=(ulong(oa)<<32)|ulong(ri);
-        if (hs&&ri!=st&&ho>=mh&&atomic_load_explicit(A32(meta+40u+uint(r)),MOR)==0u) {
+        if (hasSeed&&ri!=st&&ho>=mh&&atomic_load_explicit(A32(meta+40u+uint(r)),MOR)==0u) {
           uint sl=atomic_fetch_add_explicit(A32(meta+32u+uint(r)),1u,MOR);
           if (sl<uint(RC1_CAP)) rowCand1[uint(r)*512u+sl]=ri; else atomic_store_explicit(A32(meta+40u+uint(r)),1u,MOR);
         }

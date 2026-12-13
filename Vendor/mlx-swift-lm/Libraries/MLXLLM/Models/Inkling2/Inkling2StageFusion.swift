@@ -755,9 +755,8 @@ total=simd_sum(total); if (lane==0) sh[g]=total;
 }
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
-if (simd==0) { const float red=simd_sum(lane<NG?sh[lane]:0.0f); if (lane==0) sh[0]=red; }
-threadgroup_barrier(mem_flags::mem_threadgroup);
-const float inv=metal::precise::rsqrt(sh[0]*as_type<float>(INV_C)+as_type<float>(EPS));
+const float red=simd_sum(lane<NG?sh[lane]:0.0f);
+const float inv=metal::precise::rsqrt(red*as_type<float>(INV_C)+as_type<float>(EPS));
 const size_t yBase=size_t(row)*C;
 _Pragma("clang loop unroll(full)") for (int it=0; it<ITERS; ++it) {
 const int g=simd+it*SIMDS; if (g<NG) {
@@ -1109,9 +1108,8 @@ total=simd_sum(total); if (lane==0) sh[g]=total;
 }
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
-if (simd==0) { const float red=simd_sum(lane<NG?sh[lane]:0.0f); if (lane==0) sh[0]=red; }
-threadgroup_barrier(mem_flags::mem_threadgroup);
-const float inv=metal::precise::rsqrt(sh[0]*as_type<float>(INV_C)+as_type<float>(EPS));
+const float red=simd_sum(lane<NG?sh[lane]:0.0f);
+const float inv=metal::precise::rsqrt(red*as_type<float>(INV_C)+as_type<float>(EPS));
 _Pragma("clang loop unroll(full)") for (int it=0; it<ITERS; ++it) {
 const int g=simd+it*SIMDS; if (g<NG) {
 const int c0=g*128+lane*4; const float4 v=xv[it]; float4 wv;

@@ -1441,7 +1441,7 @@ constexpr int NSB = K / 32;
 constexpr uint B2 = (uint(BASE) * 0x10001u) << 7;
 const uint lane = thread_index_in_simdgroup;
 const int ks = int(simdgroup_index_in_threadgroup), count = PAIRED_X ? 3 : x0_shape[0];
-const int lr = min(count, max(1, FLAT_PAIRS ? ink2_load_live_rows(liveRows) : liveRows[0]));
+const int lr = PAIRED_X ? 3 : min(count, max(1, FLAT_PAIRS ? ink2_load_live_rows(liveRows) : liveRows[0]));
 const int sizes[8] = {N0, N1, N2, N3, N4, N5, N6, N7};
 const int sources[8] = {X0, X1, X2, X3, X4, X5, X6, X7};
 const int gtile = int(threadgroup_position_in_grid.x);
@@ -2111,6 +2111,11 @@ if constexpr (PAREPI) {
         const int64_t aps0 = ap_strides[0], aps1 = ap_strides[1], aps2 = ap_strides[2];
         const int64_t eb = b * aps0 + int64_t(n) * aps2;
         const int q0 = (sib && t == 2) ? 1 : t;
+        const int at = baseAt + r * O_ROW_STEP;
+        float v = buf[at];
+        for (int s = 1; s < SK; s++) v += buf[s * O_STRIDE + at];
+        const bfloat h3 = static_cast<bfloat>(v);
+        const ushort h3Peer = (tid < 32 && lr >= 2) ? simd_shuffle_xor(as_type<ushort>(h3), 16u) : 0u;
         bfloat hh[3];
         #pragma unroll
         for (int j = 0; j < 3; j++) {
@@ -2118,16 +2123,17 @@ if constexpr (PAREPI) {
             if (q < 3) {
                 hh[j] = OHOIST ? oh_hh[j] : ap[eb + q * aps1];
             } else {
-                const int atq = baseAt + ((r - t) + (q - 3)) * O_ROW_STEP;
-                float vq = buf[atq];
-                for (int s = 1; s < SK; s++) vq += buf[s * O_STRIDE + atq];
-                hh[j] = static_cast<bfloat>(vq);
+                const int srcR = (r - t) + (q - 3);
+                if (r == 1 && srcR == 0) {
+                    hh[j] = as_type<bfloat>(h3Peer);
+                } else {
+                    const int atq = baseAt + srcR * O_ROW_STEP;
+                    float vq = buf[atq];
+                    for (int s = 1; s < SK; s++) vq += buf[s * O_STRIDE + atq];
+                    hh[j] = static_cast<bfloat>(vq);
+                }
             }
         }
-        const int at = baseAt + r * O_ROW_STEP;
-        float v = buf[at];
-        for (int s = 1; s < SK; s++) v += buf[s * O_STRIDE + at];
-        const bfloat h3 = static_cast<bfloat>(v);
         float acc = fma(float(hh[0]), c4.x, 0.0f);
         acc = fma(float(hh[1]), c4.y, acc);
         acc = fma(float(hh[2]), c4.z, acc);
