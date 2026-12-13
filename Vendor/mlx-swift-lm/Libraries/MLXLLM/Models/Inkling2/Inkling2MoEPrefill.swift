@@ -2801,6 +2801,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
     /// `columnsFirst` / `tilesFirst` / `bands16` / `colBand2` visit the same (tile, column-block) items in a
     /// different dispatch order. An alternative is kept only if it is bit-identical (`uint16`) to the
     /// baseline on two synthetic 24x/40x-occupancy plans and >= 4% faster (median of 8 ABBA pairs).
+    /// Among qualifying schedules minimize the worse of the two median time ratios.
     /// `DARKBLOOM_INKLING2_PF_UP_TRAVERSAL_TUNE=0` (or legacy `INK2_PREFILL_TUNE_GRID=0`) disables.
     private static let tuneGateUpGrid = ProcessInfo.processInfo.environment["INK2_PREFILL_TUNE_GRID"] != "0"
         && ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PF_UP_TRAVERSAL_TUNE"] != "0"
@@ -2859,15 +2860,10 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                 }
                 let caps = constants.activationFactors(mlp.gateSoftcap, mlp.upSoftcap)
                 let baseline: GateUpTraversal = regNaxConfig(up: true).gridXY ? .columnsFirst : .tilesFirst
-                let opposite: GateUpTraversal = baseline == .columnsFirst ? .tilesFirst : .columnsFirst
-                // Keep a two-column weight band hot across adjacent expert tiles.
-                // Only try this ordering if neither existing alternative qualified.
-                let selected = [opposite, .bands16, .colBand2].first { other in
-                    samples.allSatisfy { sample in
-                        prefersAlternateGrid(sample: sample, bank: bank, pack: pack, caps: caps,
-                            baseline: baseline, other: other)
-                    }
-                } ?? baseline
+                let selected = bestGateUpGrid(baseline: baseline, sampleCount: samples.count) { other, i in
+                    gateUpGridRatio(sample: samples[i], bank: bank, pack: pack, caps: caps,
+                        baseline: baseline, other: other)
+                }
                 let tuned = RegNaxBank(format: pack.format, experts: pack.experts,
                     outputs: pack.outputs, inputs: pack.inputs, isW13: true, chunks: pack.chunks,
                     allFit: pack.allFit, rankLut: pack.rankLut, directRank: pack.directRank,
@@ -2882,9 +2878,29 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         }
     }
 
-    private static func prefersAlternateGrid(
+    private static func bestGateUpGrid(
+        baseline: GateUpTraversal, sampleCount: Int, measure: (GateUpTraversal, Int) -> Double?
+    ) -> GateUpTraversal {
+        guard sampleCount > 0 else { return baseline }
+        let opposite: GateUpTraversal = baseline == .columnsFirst ? .tilesFirst : .columnsFirst
+        var selected = baseline
+        var bestWorst = 1.0
+        candidate: for other in [opposite, .bands16, .colBand2] {
+            var worst = 0.0
+            for i in 0 ..< sampleCount {
+                // Another sample cannot lower the maximum. Keep the earlier choice on ties.
+                guard let ratio = measure(other, i), ratio < bestWorst else { continue candidate }
+                worst = max(worst, ratio)
+            }
+            bestWorst = worst
+            selected = other
+        }
+        return selected
+    }
+
+    private static func gateUpGridRatio(
         sample: GridSample, bank: Bank, pack: RegNaxBank, caps: MLXArray, baseline: GateUpTraversal, other: GateUpTraversal
-    ) -> Bool {
+    ) -> Double? {
         func project(_ traversal: GateUpTraversal) -> MLXArray {
             runRegNaxOne(sample.x, tiles: sample.tiles, order: sample.order, bank: bank, pack: pack,
                 topK: 8, pairs: sample.pairs, maxTiles: sample.maximumTiles, up: true, table: true,
@@ -2895,7 +2911,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         guard original.shape == [sample.pairs, bank.outputs / 2], trial.shape == original.shape,
             all(isFinite(original)).item(Bool.self),
             all(original.view(dtype: .uint16) .== trial.view(dtype: .uint16)).item(Bool.self)
-        else { return false }
+        else { return nil }
         func elapsed(_ traversal: GateUpTraversal) -> Double {
             let start = DispatchTime.now().uptimeNanoseconds
             eval(project(traversal))
@@ -2905,11 +2921,12 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         for i in 0 ..< 8 {
             let first = i.isMultiple(of: 2) ? baseline : other
             let a = elapsed(first), b = elapsed(first == baseline ? other : baseline)
-            guard a > 0, b > 0 else { return false }
+            guard a > 0, b > 0 else { return nil }
             ratios.append(first == baseline ? b / a : a / b)
         }
         ratios.sort()
-        return ratios[5] < 1 && (ratios[3] + ratios[4]) * 0.5 <= 0.96
+        let median = (ratios[3] + ratios[4]) * 0.5
+        return ratios[5] < 1 && median <= 0.96 ? median : nil
     }
 
     private struct DownGridSample {

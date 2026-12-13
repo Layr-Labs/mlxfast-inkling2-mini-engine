@@ -104,7 +104,8 @@ enum Inkling2EarlySubmit {
     }
     private static let d74Enabled =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_D7_4"] != "0"
-    static let verifyStride = max(0, env("DARKBLOOM_INKLING2_LAYER_SUBMIT") ?? (d74Enabled ? 6 : 4))
+    private static let configuredStride = env("DARKBLOOM_INKLING2_LAYER_SUBMIT")
+    static let verifyStride = max(0, configuredStride ?? (d74Enabled ? 6 : 4))
     static let prefillStride = max(0, env("DARKBLOOM_INKLING2_LAYER_SUBMIT_PREFILL") ?? verifyStride)
     static let serialStride = max(0, env("DARKBLOOM_INKLING2_LAYER_SUBMIT_SERIAL") ?? 0)
     static let firstFlush: Int? = {
@@ -113,13 +114,17 @@ enum Inkling2EarlySubmit {
     }()
     @TaskLocal static var strideOverride: Int? = nil
 
-    static func plan(length: Int, prefill: Bool, rowExact: Bool) -> (first: Int, stride: Int)? {
+    static func plan(length: Int, prefill: Bool, rowExact: Bool) -> (first: Int, stride: Int, lateStride: Int)? {
         let s: Int
         if let o = strideOverride { s = max(0, o) }
         else if prefill { guard length > 16 else { return nil }; s = prefillStride }
         else if rowExact { s = length >= 2 ? verifyStride : serialStride }
         else { return nil }
-        return s > 0 ? (prefill ? s : (firstFlush ?? s), s) : nil
+        guard s > 0 else { return nil }
+        // Explicit strides stay uniform, including an explicit 6 for the control.
+        let mixed = !prefill && rowExact && length >= 2 && d74Enabled
+            && configuredStride == nil && strideOverride == nil
+        return (prefill ? s : (firstFlush ?? s), s, mixed ? 8 : s)
     }
 }
 
