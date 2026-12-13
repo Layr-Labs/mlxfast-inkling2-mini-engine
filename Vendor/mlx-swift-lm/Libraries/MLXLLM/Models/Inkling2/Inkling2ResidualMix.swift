@@ -94,11 +94,12 @@ enum Inkling2ResidualMix {
     }
     private static let kernels = Kernels()
 
-    private static func passProlog(_ states: Int) -> String {
-        """
+    private static func passProlog(_ states: Int, localWeights: Bool = false) -> String {
+        let weights = localWeights ? "" : ", weights[NQ*S]"
+        return """
 constexpr int S=\(states), T=\(threads), PER=(H+T-1)/T, SIMDS=T/32;
 constexpr float EPS=1e-6f; const float SCALE=1.0f/sqrt(float(H));
-threadgroup float partial[NQ*S*SIMDS], stat[S*SIMDS], weights[NQ*S];
+threadgroup float partial[NQ*S*SIMDS], stat[S*SIMDS]\(weights);
 const uint row=threadgroup_position_in_grid.y, tid=thread_position_in_threadgroup.x;
 const uint lane=thread_index_in_simdgroup, simd=simdgroup_index_in_threadgroup;
 const size_t base=size_t(row)*H;
@@ -134,8 +135,34 @@ for (int q=0; q<NQ; ++q) { float acc=0.0f; for (int j=0; j<PER; ++j) { const int
 """
     }
 
-    private static func singlePassAndSoftmax(states: Int, lastStateExpr: String? = nil) -> String {
+    // Used only by the two single-query BF16 post-attention kernels.
+    // Each SIMD group computes the same weights in registers. States run in
+    // separate lanes. Each state still visits partial sums in ascending order.
+    private static let localSoftmaxTail = """
+threadgroup_barrier(mem_flags::mem_threadgroup);
+float localScore = 0.0f;
+if (lane < uint(S)) {
+    float localTotal = 0.0f;
+    for (int g=0; g<SIMDS; ++g) localTotal+=partial[g*S+int(lane)];
+    localScore = localTotal*SCALE;
+}
+float localTop = -INFINITY;
+for (int s=0; s<S; ++s) localTop=max(localTop,simd_shuffle(localScore,ushort(s)));
+const float mass = lane<uint(S) ? exp(localScore-localTop) : 0.0f;
+float massSum = 0.0f;
+for (int s=0; s<S; ++s) massSum+=simd_shuffle(mass,ushort(s));
+const float prob = mass/massSum;
+float weights[S];
+for (int s=0; s<S; ++s) weights[s]=simd_shuffle(prob,ushort(s));
+"""
+
+    private static func singlePassAndSoftmax(
+        states: Int, lastStateExpr: String? = nil, localWeights: Bool = false
+    ) -> String {
         let r = 0 ..< states
+        let publish = r.map { i in
+            localWeights ? "partial[simd*S+\(i)]=a\(i);" : "partial[(q*S+\(i))*SIMDS+simd]=a\(i);"
+        }.joined(separator: "")
         let loadLines = r.map { i in
             let expr = (i == states - 1 && lastStateExpr != nil) ? lastStateExpr! : "float(s\(i)[base+h])"
             return "const float x\(i)=h<H?\(expr):0.0f; v\(i)[j]=x\(i); ss\(i)=fma(x\(i),x\(i),ss\(i));"
@@ -162,7 +189,7 @@ const float \(r.map { "is\($0)=rsqrt(t\($0)/float(H)+EPS)" }.joined(separator: "
 """
         }
         return """
-\(passProlog(states))
+\(passProlog(states, localWeights: localWeights))
 float \(r.map { "v\($0)[PER]" }.joined(separator: ",")); float \(r.map { "ss\($0)=0.0f" }.joined(separator: ","));
 for (int j=0; j<PER; ++j) { const int h=int(tid)+j*T; \(loadLines) }
 \(r.map { "ss\($0)=simd_sum(ss\($0));" }.joined(separator: ""))
@@ -172,9 +199,9 @@ for (int q=0; q<NQ; ++q) {
 float \(r.map { "a\($0)=0.0f" }.joined(separator: ","));
 for (int j=0; j<PER; ++j) { const int h=int(tid)+j*T; const float qv=h<H?queries[q*H+h]:0.0f; \(r.map { "a\($0)=fma(v\($0)[j],qv,a\($0));" }.joined(separator: "")) }
 \(r.map { "a\($0)=simd_sum(a\($0));" }.joined(separator: ""))
-if (lane==0) { \(r.map { "partial[(q*S+\($0))*SIMDS+simd]=a\($0);" }.joined(separator: "")) }
+if (lane==0) { \(publish) }
 }
-\(softmaxTail)
+\(localWeights ? localSoftmaxTail : softmaxTail)
 """
     }
 
@@ -467,9 +494,9 @@ template <typename T, typename TW, bool HAS_PREV, bool ADD_HID>
 static inline float rm_pac(const device T* att, const device T* prev, const device TW* taps, const device T* hid, device T* resOut, device T* convNext, int row, int L, int H, int h, float div) {
 #pragma clang fp contract(off)
 const size_t off=size_t(row)*H+h; const T xv=att[off];
-const T w0=row>=3?att[size_t(row-3)*H+h]:(HAS_PREV?prev[size_t(row)*H+h]:T(0));
-const T w1=row>=2?att[size_t(row-2)*H+h]:(HAS_PREV?prev[size_t(row+1)*H+h]:T(0));
-const T w2=row>=1?att[size_t(row-1)*H+h]:(HAS_PREV?prev[size_t(row+2)*H+h]:T(0));
+const T w0=(row>=3 || HAS_PREV) ? (row>=3 ? att+size_t(row-3)*H : prev+size_t(row)*H)[h] : T(0);
+const T w1=(row>=2 || HAS_PREV) ? (row>=2 ? att+size_t(row-2)*H : prev+size_t(row+1)*H)[h] : T(0);
+const T w2=(row>=1 || HAS_PREV) ? (row>=1 ? att+size_t(row-1)*H : prev+size_t(row+2)*H)[h] : T(0);
 const device TW* tp=taps+size_t(h)*4; const float cur=float(xv);
 float acc=float(w0)*float(tp[0]); acc=acc+(float(w1)*float(tp[1])); acc=acc+(float(w2)*float(tp[2])); acc=acc+(cur*float(tp[3]));
 const T cvT=static_cast<T>((acc+cur)/div); float val=float(cvT);
@@ -576,7 +603,7 @@ p0[i]=rh; p0[H+i]=bfloat(m0*im0); p1[i]=rh; p1[H+i]=bfloat(m1*im1); p2[i]=rh; p2
             outputNames: ["resOut", "convNext", "mlpOut"],
             source: """
 constexpr int NQ=1, NG=H/128; const int L=int(threadgroups_per_grid.y);
-\(singlePassAndSoftmax(states: states, lastStateExpr: convLastExpr))
+\(singlePassAndSoftmax(states: states, lastStateExpr: convLastExpr, localWeights: res16))
 threadgroup float tmp[H], sh[32]; const float \(wLoads);
 for (int j=0; j<PER; ++j) { const int h=int(tid)+j*T; if (h<H) { float acc=0.0f; \(fmas) tmp[h]=acc; } }
 threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -597,7 +624,7 @@ device Y* op=mlpOut+base;
             inputNames: inBase + ["queries", "ms0", "ms1", "inv0", "inv1", "mw"],
             outputNames: ["resOut", "convNext", "mlpInOut", "giOut"],
             source: "constexpr int NQ=1; const int L=int(threadgroups_per_grid.y);\n"
-                + singlePassAndSoftmax(states: states, lastStateExpr: convLastExpr) + "\n" + tail,
+                + singlePassAndSoftmax(states: states, lastStateExpr: convLastExpr, localWeights: res16) + "\n" + tail,
             header: res16 ? postAttnConvHeader16 : postAttnConvHeader, ensureRowContiguous: true)
     }
 
