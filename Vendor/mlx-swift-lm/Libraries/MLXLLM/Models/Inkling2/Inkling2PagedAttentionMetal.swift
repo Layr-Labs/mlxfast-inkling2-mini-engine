@@ -3370,7 +3370,7 @@ extension Inkling2PagedAttentionMetal {
     /// `fused8PrepBody` with the CS bits applied. 64: the final merge of the partitions takes one
     /// partition per step, kept rolled (the record's step of two runs the same per-partition merges,
     /// `merge_partition_scalars` then `fma`, in the same order on the same values: same bits, 0.57 KB
-    /// less kernel text on g17s).
+    /// less kernel text on g17s). 1, 2, 4: `DARKBLOOM_INKLING2_ATT_LAT` (same bits).
     static func fusedPrepBodyCS(bits: Int, directPrefixLength: Int = 0, directSliding: Bool = false) -> String {
         var b = fused8PrepBody
         if bits & 64 != 0 {
@@ -3406,26 +3406,64 @@ extension Inkling2PagedAttentionMetal {
                 }
                 """)
         }
+        if bits & 1 != 0 {
+            // The partition holding qstart writes the new K/V rows and the conv state, and runs first.
+            b = csOnce(b, "const bool need_kv = (z == 0) || ((p_est + 1) * PTOK > qstart && p_est * PTOK <= qstart + lastKey);",
+                "const int zw = qstart / PTOK - ink2::lowest_key(qstart, base, window) / PTOK;\n const bool need_kv = ((p_est + 1) * PTOK > qstart && p_est * PTOK <= qstart + lastKey);")
+            b = csOnce(b, "if (HAS_WRITE && z == 0 && t >= i0) {", "if (HAS_WRITE && z == zw && t >= i0) {")
+            b = csOnce(b, "const bool doCap = (z == 0 && t >= i0) && (CAP || t == L - 1);",
+                "const bool doCap = (z == zw && t >= i0) && (CAP || t == L - 1);")
+            b = csOnce(b, "const int z = (int)threadgroup_position_in_grid.z;", "const int z_grid_ = (int)threadgroup_position_in_grid.z;")
+            b = csOnce(b, "const int maxparts = (int)threadgroups_per_grid.z;",
+                "const int maxparts = (int)threadgroups_per_grid.z;\n const int z = maxparts - 1 - z_grid_;")
+        }
+        if bits & 2 != 0 {
+            // kv head in the low part of the threadgroup's x index, query group in the high part.
+            b = csOnce(b, "const int kvh = (int)threadgroup_position_in_grid.x / groups;", "const int kvh = (int)threadgroup_position_in_grid.x % KVH;")
+            b = csOnce(b, "const int g = (int)threadgroup_position_in_grid.x % groups;", "const int g = (int)threadgroup_position_in_grid.x / KVH;")
+        }
+        if bits & 4 != 0 {
+            // Q rows stored lane-transposed (with `fusedPrepHeaderCS`); needs both uint4 Q paths.
+            b = csOnce(b, "q_tg[d] = static_cast<T>(c * tau);",
+                "q_tg[(d & ~31) + ((d & 7) >> 1) * 8 + ((d >> 3) & 3) * 2 + (d & 1)] = static_cast<T>(c * tau);")
+        }
         guard (2...4).contains(directPrefixLength) else { return b }
         // attendFusedPrep checks prod.shape[0] == batch * queries. Direct prefix/sliding
         // requires batch == 1 and QPT == 2, so the grid's groups are known here.
-        let direct = directSliding ? directSlidingBody(b) : directPrefixBody(b)
+        let perm = bits & 2 != 0
+        let direct = directSliding ? directSlidingBody(b, perm: perm) : directPrefixBody(b, perm: perm)
         return csOnce(direct, "const int L = prod_shape[0] / nrows;",
             "constexpr int L = \(directPrefixLength);")
     }
 
-    private static func directSlidingBody(_ source: String) -> String {
+    /// `fusedPrepHeader` with the CS bits applied. 4: both uint4 Q loads read the lane-transposed Q rows.
+    static func fusedPrepHeaderCS(bits: Int) -> String {
+        var h = fusedPrepHeader
+        if bits & 4 != 0 {
+            for _ in 0 ..< 2 {
+                h = csOnce(h, "const uint4 qt = transpose_q4(*reinterpret_cast<const threadgroup uint4*>(q_row + (c0 + sub) * 8), lane);",
+                    "const uint4 qt = *reinterpret_cast<const threadgroup uint4*>(q_row + (c0 + sub) * 8);",
+                    from: "inline float page_qk_bias_tmax_tg(")
+            }
+        }
+        return h
+    }
+
+    private static func directSlidingBody(_ source: String, perm: Bool = false) -> String {
         // Sliding-window decode (B = 1, QPT = 2, maxparts > 1, base = 0, end > window):
         // same specialization as directPrefixBody with compile-time ring length TLEN.
         var b = csOnce(source, "const int b = (int)threadgroup_position_in_grid.y;", "constexpr int b = 0;")
         b = csOnce(b, "const int nrows = (int)threadgroups_per_grid.y;", "constexpr int nrows = 1;")
-        b = csOnce(b, """
-            const int kvh = (int)threadgroup_position_in_grid.x / groups;
-            const int g = (int)threadgroup_position_in_grid.x % groups;
-            """, """
-            const int kvh = int(threadgroup_position_in_grid.x >> uint(groups - 1));
-                const int g = int(threadgroup_position_in_grid.x & uint(groups - 1));
-            """)
+        // With the kv head low in x, the head index is already a constant mask and shift.
+        if !perm {
+            b = csOnce(b, """
+                const int kvh = (int)threadgroup_position_in_grid.x / groups;
+                const int g = (int)threadgroup_position_in_grid.x % groups;
+                """, """
+                const int kvh = int(threadgroup_position_in_grid.x >> uint(groups - 1));
+                    const int g = int(threadgroup_position_in_grid.x & uint(groups - 1));
+                """)
+        }
         b = csOnce(b, "const int qstart = info[0], base = info[1], tlen = info[2], window = info[3];",
             "const int qstart = info[0]; constexpr int base = 0, tlen = TLEN, window = WIN;")
         b = b.replacingOccurrences(of: "const bool r_live = r < live_cap;", with: "constexpr bool r_live = true;")
@@ -3445,19 +3483,22 @@ extension Inkling2PagedAttentionMetal {
         return b
     }
 
-    private static func directPrefixBody(_ source: String) -> String {
+    private static func directPrefixBody(_ source: String, perm: Bool = false) -> String {
         // QPT = 2 and L = 2...4 give one or two groups per KV head.
         var b = csOnce(source, "const int b = (int)threadgroup_position_in_grid.y;", "constexpr int b = 0;")
         b = csOnce(b, "const int nrows = (int)threadgroups_per_grid.y;", "constexpr int nrows = 1;")
         b = csOnce(b, "const int qstart = info[0], base = info[1], tlen = info[2], window = info[3];",
             "const int qstart = info[0], tlen = info[2]; constexpr int base = 0, window = 0;")
-        b = csOnce(b, """
-            const int kvh = (int)threadgroup_position_in_grid.x / groups;
-            const int g = (int)threadgroup_position_in_grid.x % groups;
-            """, """
-            const int kvh = int(threadgroup_position_in_grid.x >> uint(groups - 1));
-                const int g = int(threadgroup_position_in_grid.x & uint(groups - 1));
-            """)
+        // With the kv head low in x, the head index is already a constant mask and shift.
+        if !perm {
+            b = csOnce(b, """
+                const int kvh = (int)threadgroup_position_in_grid.x / groups;
+                const int g = (int)threadgroup_position_in_grid.x % groups;
+                """, """
+                const int kvh = int(threadgroup_position_in_grid.x >> uint(groups - 1));
+                    const int g = int(threadgroup_position_in_grid.x & uint(groups - 1));
+                """)
+        }
         // Both prep blocks run only for t <= i1 after clipping i1 to live_cap - 1.
         b = b.replacingOccurrences(of: "const bool r_live = r < live_cap;", with: "constexpr bool r_live = true;")
         // All writes, including dead rows, have pos < tlen*S + 4. Only page tlen wraps.

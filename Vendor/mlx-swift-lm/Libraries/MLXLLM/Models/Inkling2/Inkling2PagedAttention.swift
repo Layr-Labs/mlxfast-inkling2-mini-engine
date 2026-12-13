@@ -80,6 +80,11 @@ public enum Inkling2PagedAttention {
     public static let csRoll: Int =
         (Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_CS_ROLL"] ?? "") ?? 64) & 64
 
+    /// `DARKBLOOM_INKLING2_ATT_LAT` (default 7; 0 = the record's kernel): fused-prep CS bits 1 = the qstart
+    /// partition writes K/V and runs first, 2 = kv head low in grid x, 4 = Q stored lane-transposed.
+    public static let attLat: Int =
+        (Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ATT_LAT"] ?? "") ?? 7) & 7
+
     /// `DARKBLOOM_INKLING2_PREFILL_ATTN_GRID` (default 3; 0 = the record's kernel): dense r8 prefill bits
     /// 1 = threadgroups ordered (query tile, block, kv head), 2 = early first value load. Same bits.
     public static let prefillAttnGrid: Int = {
@@ -1016,11 +1021,16 @@ public enum Inkling2PagedAttention {
             directPrefixLength: (directPrefix || directSlidingTlen > 0) ? l : 0,
             directSlidingTlen: directSlidingTlen,
             directSlidingWindow: directSlidingWin)
+        // ATT_LAT only on the verified shapes; QT also needs both uint4 Q loads (U4_OPT & 3 == 3).
+        let u4 = Self.fused8U4Opt & 3
+        let latShape = dtype == .bfloat16 && headDim == 128 && gqa == 3 && kvHeads == 8 && b == 1 && write
+            && prep.referenceRounding && [fewSegmentBindings, fusedMaximumSegmentBindings].contains(storageBindings)
+        let lat = latShape ? Self.attLat & (u4 == 3 ? 7 : 3) : 0
         let variant = Variant(
             dtype: dtype, headDim: headDim, gqa: gqa, qpt: qpt, storageBindings: storageBindings,
             tokenMajor: true, extent: proj.dim(1), relativeWidth: proj.dim(0),
             write: write, psub: 8, rowLimited: rowLimited,
-            u4Opt: (Self.fused8U4Opt & 3) | ((Self.csRoll & 0xFF) << 8), prep: prepVar)
+            u4Opt: u4 | (((Self.csRoll | lat) & 0xFF) << 8), prep: prepVar)
         let (counters, states) = plan.workspace.buffers(
             counters: b * kvHeads * groups, states: fusedStates)
         let threads = 256
@@ -1437,7 +1447,8 @@ public enum Inkling2PagedAttention {
                             .replacingOccurrences(
                                 of: "LIVE_CAP_EXPR",
                                 with: variant.rowLimited ? "max(1, int(liveRows[0]))" : "(1 << 20)"),
-                        header: Inkling2PagedAttentionMetal.header + Inkling2PagedAttentionMetal.fusedPrepHeader,
+                        header: Inkling2PagedAttentionMetal.header
+                            + Inkling2PagedAttentionMetal.fusedPrepHeaderCS(bits: variant.u4Opt >> 8),
                         mutableInputs: (variant.write ? pageInputs : []) + ["counters", "work"])
                 case .split, .splitItemsFirst, .splitItems, .fused, .sequential, .prefill:
                     let items = pass == .splitItemsFirst || pass == .splitItems
