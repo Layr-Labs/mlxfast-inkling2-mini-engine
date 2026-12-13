@@ -1611,18 +1611,8 @@ for (int e = int(thread_index_in_threadgroup); e < OUTPUTS; e += int(threads_per
         source: "(void)slcDep;\n" + segmentedPreSource,
         header: header + "\n" + Inkling2Kernels.liveRowsLoadHeader)
 
-    /// Concurrent SLC weight pre-load touch kernel: streams `[0, NVEC4)` strided `uint4` elements in
-    /// 4x-unrolled coalesced bursts (`TGS × 256` threads, 0 B TG mem, 0 barriers) on idle GPU cores
-    /// alongside an immediately preceding low-occupancy kernel.
-    fileprivate static let slcTouchKernel = MLXFast.metalKernel(
-        name: "inkling2_bytes_slc_touch",
-        inputNames: ["buf", "orderDep"],
-        outputNames: ["out"],
-        source: """
-(void)orderDep;
-const device uint4* src = (const device uint4*)buf;
-const uint gid = thread_position_in_grid.x;
-const uint stride = threads_per_grid.x;
+    /// Shared by the standalone launch and the first 16 groups of paged attention.
+    static let slcTouchLoop = """
 uint acc0 = 0u, acc1 = 0u, acc2 = 0u, acc3 = 0u;
 uint i = gid;
 const uint end = uint(NVEC4);
@@ -1642,6 +1632,21 @@ for (; i < end; i += stride) {
     acc0 ^= v.x ^ v.y ^ v.z ^ v.w;
 }
 const uint acc = simd_xor((acc0 ^ acc1) ^ (acc2 ^ acc3));
+"""
+
+    /// Concurrent SLC weight pre-load touch kernel: streams `[0, NVEC4)` strided `uint4` elements in
+    /// 4x-unrolled coalesced bursts (`TGS × 256` threads, 0 B TG mem, 0 barriers) on idle GPU cores
+    /// alongside an immediately preceding low-occupancy kernel.
+    fileprivate static let slcTouchKernel = MLXFast.metalKernel(
+        name: "inkling2_bytes_slc_touch",
+        inputNames: ["buf", "orderDep"],
+        outputNames: ["out"],
+        source: """
+(void)orderDep;
+const device uint4* src = (const device uint4*)buf;
+const uint gid = thread_position_in_grid.x;
+const uint stride = threads_per_grid.x;
+\(slcTouchLoop)
 if (thread_index_in_simdgroup == 0u) {
     out[threadgroup_position_in_grid.x * 8u + simdgroup_index_in_threadgroup] = acc;
 }

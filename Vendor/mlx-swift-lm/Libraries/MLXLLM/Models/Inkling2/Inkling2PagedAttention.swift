@@ -117,6 +117,9 @@ public enum Inkling2PagedAttention {
         /// When true (with `gateOffset != nil`, BF16, `b * l <= 4`), stores the pregated output directly
         /// in W3 pair layout `[4, queryHeads * headDim]` for single-`uint4` zero-shuffle `oProj` loads.
         public var prepackOProj: Bool = false
+        // Only set when this layer would also schedule the independent weight touch.
+        var oProjTouch: MLXArray?
+        var oProjTouchBytes = 0
 
         public init(
             products: MLXArray, queryScale: MLXArray, relativeScale: MLXArray,
@@ -140,6 +143,7 @@ public enum Inkling2PagedAttention {
         public var outputGateApplied: Bool = false
         /// True when `output` is prepacked in W3 pair layout `[4, queryHeads * headDim]` for `oProj`.
         public var oProjPrepacked: Bool = false
+        var oProjTouched = false
     }
 
     /// One layer group's paged K/V in either engine layout. Pages are written
@@ -389,6 +393,9 @@ public enum Inkling2PagedAttention {
     /// Most segment buffers the fused kernel binds: with its workspace and the
     /// sinks it needs, 16 segments would pass Metal's 31 buffer slots.
     public static let fusedMaximumSegmentBindings = 8
+
+    private static let prepCoGridEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PAGED_COGRID"] != "0"
 
     /// Row-major contiguity check without copying MLX shape/stride arrays.
     private static func isRowContiguous(_ a: MLXArray) -> Bool {
@@ -998,6 +1005,51 @@ public enum Inkling2PagedAttention {
             tokenMajor: true, extent: proj.dim(1), relativeWidth: proj.dim(0),
             write: write, psub: 8, rowLimited: rowLimited,
             u4Opt: (Self.fused8U4Opt & 3) | ((Self.csRoll & 0xFF) << 8), prep: prepVar)
+        var args = [MLXArray]()
+        args.reserveCapacity(14 + storageInputs.count)
+        args.append(proj); args.append(prep.products); args.append(prep.queryScale)
+        args.append(prep.relativeScale); args.append(prep.keyStatic); args.append(prep.valueStatic)
+        args.append(prep.convPrev); args.append(prep.params)
+        args.append(contentsOf: storageInputs)
+        args.append(cache.tables); args.append(plan.rowInfo); args.append(cache.writeFence)
+        // The producer also binds liveRows and the weight tile, two implicit shapes
+        // (prod, tables), and four outputs. Keep within the 31 Metal buffer slots.
+        let parts = plan.maxPartitions
+        if prepCoGridEnabled, write, doPrepack, prepVar.gateOffset >= 0,
+            b == 1, (3 ... 4).contains(l), headDim == 128, kvHeads == 8, gqa == 3,
+            (2 ... 8).contains(parts), let liveRows, liveRows.dtype == .int32,
+            args.count + 2 + 2 + 4 <= 31,
+            prep.oProjTouchBytes == 5 * 1024 * 1024, Inkling2BytesProjection.slcTouchTGs == 16,
+            let tile = prep.oProjTouch, tile.dtype == .uint32, tile.nbytes >= prep.oProjTouchBytes
+        {
+            args.append(liveRows); args.append(tile)
+            let produce = launches.launch(
+                .init(pass: .prepPartials, variant: variant, b: b, l: l, heads: queryHeads, parts: parts)
+            ) {
+                $0.prepare(
+                    template: variant.template(pass: .prepPartials),
+                    grid: ((16 + kvHeads * groups * parts) * 256, 1, 1), threadGroup: (256, 1, 1),
+                    outputShapes: [
+                        [b, queryHeads, l, parts, headDim + 2], [1],
+                        [prep.capture ? b * l : b, 3, 2 * kvHeads * headDim], [16 * 8],
+                    ],
+                    outputDTypes: [.float32, .int32, dtype, .uint32])
+            }
+            let merge = launches.launch(
+                .init(pass: .prepPackedMerge, variant: variant, b: b, l: l, heads: queryHeads, parts: parts)
+            ) {
+                $0.prepare(
+                    template: variant.template(pass: .prepPackedMerge),
+                    grid: (queryHeads * 32, l, 1), threadGroup: (32, 1, 1),
+                    outputShapes: [[4, queryHeads * headDim]], outputDTypes: [dtype])
+            }
+            // Fresh partials order both passes without mutating the plan's shared workspace.
+            let p = produce(args, stream: stream)
+            let packed = merge([p[0], prep.products, plan.rowInfo, liveRows, p[3]], stream: stream)
+            return FusedPrepOutput(
+                output: packed[0], convState: p[2], writeFence: p[1],
+                outputGateApplied: true, oProjPrepacked: true, oProjTouched: true)
+        }
         let (counters, states) = plan.workspace.buffers(
             counters: b * kvHeads * groups, states: fusedStates)
         let threads = 256
@@ -1014,13 +1066,6 @@ public enum Inkling2PagedAttention {
                 ],
                 outputDTypes: [dtype, .int32, dtype])
         }
-        var args = [MLXArray]()
-        args.reserveCapacity(14 + storageInputs.count)
-        args.append(proj); args.append(prep.products); args.append(prep.queryScale)
-        args.append(prep.relativeScale); args.append(prep.keyStatic); args.append(prep.valueStatic)
-        args.append(prep.convPrev); args.append(prep.params)
-        args.append(contentsOf: storageInputs)
-        args.append(cache.tables); args.append(plan.rowInfo); args.append(cache.writeFence)
         args.append(counters); args.append(states)
         if rowLimited, let liveRows { args.append(liveRows) }
         let outputs = launch(args, stream: stream)
@@ -1176,6 +1221,8 @@ public enum Inkling2PagedAttention {
         case splitItems
         case fused
         case fusedPrep
+        case prepPartials
+        case prepPackedMerge
         case merge
         /// The merge pass ordered behind a fence (bucketed calls).
         case mergeAfter
@@ -1273,7 +1320,14 @@ public enum Inkling2PagedAttention {
                     ("DENSE_PREFILL", densePrefill), ("PREFILL_REG8", prefillReg8),
                 ]
             }
-            if pass == .fusedPrep, let p = prep {
+            if pass == .prepPackedMerge, let p = prep {
+                return [
+                    ("T", dtype), ("D", headDim), ("PTOK", partitionTokens),
+                    ("NTOT", p.ntot), ("SO", p.so), ("OGO", p.gateOffset),
+                    ("OGATE", true), ("PPACK", true), ("DIRECT_PREFIX", p.directPrefix),
+                ]
+            }
+            if (pass == .fusedPrep || pass == .prepPartials), let p = prep {
                 return [
                     ("T", dtype), ("D", headDim), ("S", pageSize), ("GQA", gqa), ("KVH", p.kvHeads),
                     ("QPT", qpt), ("PTOK", partitionTokens), ("REL", extent), ("DREL", relativeWidth),
@@ -1304,9 +1358,14 @@ public enum Inkling2PagedAttention {
             case .merge, .mergeAfter:
                 return "inkling2_paged_\(pass)_\(dtypeName(dtype))_d\(headDim)_"
                     + (tokenMajor ? "tm" : "hm") + (psub == 8 ? "_sib" : "")
-            case .fusedPrep:
+            case .prepPackedMerge:
                 let p = prep!
-                return "inkling2_paged_fusedprep_\(dtypeName(dtype))_d\(headDim)_g\(gqa)_k\(p.kvHeads)_q\(qpt)_"
+                return "inkling2_paged_packed_merge_d\(headDim)_n\(p.ntot)_s\(p.so)_g\(p.gateOffset)"
+                    + (p.directPrefix ? "_prefix" : "")
+            case .fusedPrep, .prepPartials:
+                let p = prep!
+                let kind = pass == .fusedPrep ? "fusedprep" : "prep_partials"
+                return "inkling2_paged_\(kind)_\(dtypeName(dtype))_d\(headDim)_g\(gqa)_k\(p.kvHeads)_q\(qpt)_"
                     + "\(storage)_\(p.isFull ? "full" : "swa")_n\(p.ntot)"
                     + (write ? "_w" : "") + (p.capture ? "_cap" : "") + (p.referenceRounding ? "_rr" : "")
                     + (rowLimited ? "_lr" : "")
@@ -1385,6 +1444,28 @@ public enum Inkling2PagedAttention {
                 if let made = kernels[name] { return made }
                 let made: MLXFast.MLXFastKernel
                 switch pass {
+                case .prepPackedMerge:
+                    made = MLXFast.metalKernel(
+                        name: name,
+                        inputNames: ["partials", "prod", "rowinfo", "liveRows", "checks"],
+                        outputNames: ["out"],
+                        source: Inkling2PagedAttentionMetal.prepPackedMergeBody,
+                        header: Inkling2PagedAttentionMetal.header)
+                case .prepPartials:
+                    let binding = storageBinding(variant.storageBindings, mapped: false)
+                    let body = variant.prep?.directPrefix == true
+                        ? Inkling2PagedAttentionMetal.prepPartialsPrefixBody
+                        : Inkling2PagedAttentionMetal.prepPartialsBody
+                    made = MLXFast.metalKernel(
+                        name: name,
+                        inputNames: ["proj", "prod", "qs", "rsc", "kw", "vw", "convPrev", "prm"]
+                            + binding.names + ["tables", "rowinfo", "wfence", "liveRows", "touch"],
+                        outputNames: ["partials", "fence", "cn", "checks"],
+                        source: body
+                            .replacingOccurrences(of: "PAGES_DECL", with: binding.declaration)
+                            .replacingOccurrences(of: "LIVE_CAP_EXPR", with: "max(1, int(liveRows[0]))"),
+                        header: Inkling2PagedAttentionMetal.header + Inkling2PagedAttentionMetal.fusedPrepHeader,
+                        mutableInputs: binding.names.filter { $0 != "segoff" })
                 case .fusedPrep:
                     let binding = storageBinding(variant.storageBindings, mapped: false)
                     let pageInputs = binding.names.filter { $0 != "segoff" }

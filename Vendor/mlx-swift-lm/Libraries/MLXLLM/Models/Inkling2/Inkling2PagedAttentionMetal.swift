@@ -2240,7 +2240,9 @@ enum Inkling2PagedAttentionMetal {
         """#
 
     /// 8-simdgroup split-phase `.split` pass (exact same arithmetic as `fused8Body` and `sequential8Body`).
-    static let split8Body = split8Core + "\n" + #"""
+    static let split8Body = split8Core + "\n" + split8Store
+
+    private static let split8Store = #"""
             if (sg_valid) {
                 const size_t slot = ((size_t)(b * QH + sg_h) * L + sg_qi) * maxparts + z;
                 const size_t slots = (size_t)nrows * QH * L * maxparts;
@@ -2864,11 +2866,67 @@ enum Inkling2PagedAttentionMetal {
 
         """#
 
+    private static let prepGrid = #"""
+            const int b = (int)threadgroup_position_in_grid.y;
+            const int z = (int)threadgroup_position_in_grid.z;
+            const int maxparts = (int)threadgroups_per_grid.z;
+            const int nrows = (int)threadgroups_per_grid.y;
+            const int L = prod_shape[0] / nrows;
+            PAGES_DECL
+            const int groups = (L + QPT - 1) / QPT;
+            const int kvh = (int)threadgroup_position_in_grid.x / groups;
+            const int g = (int)threadgroup_position_in_grid.x % groups;
+        """#
+
+    // 16 weight groups precede P planes of 8 KV heads x 2 query tiles.
+    // The return is uniform across the group and precedes every attention barrier.
+    private static let prepTouchGrid = #"""
+            const uint groupID = threadgroup_position_in_grid.x;
+            if (groupID < 16u) {
+                constexpr uint NVEC4 = 5u * 1024u * 1024u / 16u;
+                constexpr uint STRIDE = 1u;
+                const device uint4* src = reinterpret_cast<const device uint4*>(touch);
+                const uint gid = groupID * 256u + tid;
+                const uint stride = 16u * 256u;
+                \#(Inkling2BytesRows.slcTouchLoop)
+                if (lane == 0u) checks[groupID * 8u + sg] = acc;
+                return;
+            }
+            constexpr int b = 0, nrows = 1;
+            const int L = prod_shape[0];
+            const int z = int(groupID >> 4) - 1;
+            const int maxparts = int(threadgroups_per_grid.x >> 4) - 1;
+            const int kvh = int((groupID >> 1) & 7u);
+            const int g = int(groupID & 1u);
+            PAGES_DECL
+        """#
+
+    private static let zeroDeadGroup = #"""
+                    if constexpr (!PPACK) {
+                        for (int k = (int)tid; k < pairs * (D / 4); k += 256) {
+                            const int pair = k / (D / 4);
+                            const size_t row = (size_t)(b * L + i0 + pair / GQA) * QH + kvh * GQA + pair % GQA;
+                            *reinterpret_cast<device vec<T, 4>*>(out + row * D + (k % (D / 4)) * 4) = vec<T, 4>(T(0));
+                        }
+                    }
+        """#
+
+    private static let zeroDeadTail = #"""
+                    if constexpr (!PPACK) {
+                        const int dead_p0 = (live_cap - i0) * GQA;
+                        for (int k = (int)tid; k < (pairs - dead_p0) * (D / 4); k += 256) {
+                            const int pair = dead_p0 + k / (D / 4);
+                            const size_t row = (size_t)(b * L + i0 + pair / GQA) * QH + kvh * GQA + pair % GQA;
+                            *reinterpret_cast<device vec<T, 4>*>(out + row * D + (k % (D / 4)) * 4) = vec<T, 4>(T(0));
+                        }
+                    }
+        """#
+
     /// Fused `attentionPrep` + `fused8Body` (`PSUB == 8`, `KS == 4`, `L <= 4`, `D % 32 == 0`, `DREL <= 16`).
-    /// Eliminates `attentionPrepKernel` dispatch and all intermediate Q/K/V/rel/sink DRAM round-trips;
-    /// stages prepared Q/rel/sinks/new-KV in TG SRAM (`< 15 KB`, `63-68 GPRs`, `0 B` spill on `g17s`),
-    /// writes new K/V directly to pages and updated conv states to `cn` on `z == 0`. 0-ULP exact.
-    static let fused8PrepBody = #"""
+    /// Both variants prepare Q, relative states and new KV in threadgroup memory.
+    /// Partition zero owns the page and conv writes. Only the in-place merge needs staged sinks.
+    private static func prepCore(partials: Bool) -> String {
+        #"""
             constexpr int NF = D / 8;
             constexpr int C_PER_SG = NF / 4;
             constexpr int E = D / 32;
@@ -2880,22 +2938,13 @@ enum Inkling2PagedAttentionMetal {
             const uint lane = thread_index_in_simdgroup;
             const uint sg = simdgroup_index_in_threadgroup;
             const uint tid = thread_position_in_threadgroup.x;
-            const int b = (int)threadgroup_position_in_grid.y;
-            const int z = (int)threadgroup_position_in_grid.z;
-            const int maxparts = (int)threadgroups_per_grid.z;
-            const int nrows = (int)threadgroups_per_grid.y;
-            const int L = prod_shape[0] / nrows;
-            PAGES_DECL
-            const int groups = (L + QPT - 1) / QPT;
-            const int kvh = (int)threadgroup_position_in_grid.x / groups;
-            const int g = (int)threadgroup_position_in_grid.x % groups;
+            \#(partials ? prepTouchGrid : prepGrid)
             const int i0 = g * QPT;
             int i1 = min(i0 + QPT - 1, L - 1);
             int pairs = (i1 - i0 + 1) * GQA;
             bool has_second = (QPT > 1) && (i1 > i0);
             const int maxp = tables_shape[1];
-            if (thread_position_in_grid.x == 0 && thread_position_in_grid.y == 0
-                && thread_position_in_grid.z == 0) {
+            if (\#(partials ? "groupID == 16u && tid == 0u" : "thread_position_in_grid.x == 0 && thread_position_in_grid.y == 0 && thread_position_in_grid.z == 0")) {
                 fence[0] = wfence[0] + 1;
             }
             const device int32_t* info = rowinfo + b * 8;
@@ -2918,13 +2967,7 @@ enum Inkling2PagedAttentionMetal {
                             }
                         }
                     }
-                    if constexpr (!PPACK) {
-                        for (int k = (int)tid; k < pairs * (D / 4); k += 256) {
-                            const int pair = k / (D / 4);
-                            const size_t row = (size_t)(b * L + i0 + pair / GQA) * QH + kvh * GQA + pair % GQA;
-                            *reinterpret_cast<device vec<T, 4>*>(out + row * D + (k % (D / 4)) * 4) = vec<T, 4>(T(0));
-                        }
-                    }
+            \#(partials ? "" : zeroDeadGroup)
                 }
                 return;
             }
@@ -2941,14 +2984,7 @@ enum Inkling2PagedAttentionMetal {
                             }
                         }
                     }
-                    if constexpr (!PPACK) {
-                        const int dead_p0 = (live_cap - i0) * GQA;
-                        for (int k = (int)tid; k < (pairs - dead_p0) * (D / 4); k += 256) {
-                            const int pair = dead_p0 + k / (D / 4);
-                            const size_t row = (size_t)(b * L + i0 + pair / GQA) * QH + kvh * GQA + pair % GQA;
-                            *reinterpret_cast<device vec<T, 4>*>(out + row * D + (k % (D / 4)) * 4) = vec<T, 4>(T(0));
-                        }
-                    }
+            \#(partials ? "" : zeroDeadTail)
                 }
                 i1 = live_cap - 1;
                 pairs = (i1 - i0 + 1) * GQA;
@@ -2960,7 +2996,7 @@ enum Inkling2PagedAttentionMetal {
             const int lastKey = altRoot ? 1 : i1;
             alignas(16) threadgroup T tg_q[PAIRS_CAP * D];
             threadgroup T tg_rel[PAIRS_CAP * DREL];
-            threadgroup T tg_sk[PAIRS_CAP];
+            \#(partials ? "" : "threadgroup T tg_sk[PAIRS_CAP];")
             alignas(16) threadgroup T tg_kn[4 * D];
             threadgroup T tg_vn[4 * D];
 
@@ -3082,7 +3118,7 @@ enum Inkling2PagedAttentionMetal {
                         _Pragma("clang loop unroll(full)")
                         for (int i = 0; i < DPL; i++) q_tg[(int)lane + 32 * i] = T(0);
                         if ((int)lane < DREL) rel_tg[lane] = T(0);
-                        if (lane == 0) tg_sk[sg] = T(0);
+                        \#(partials ? "" : "if (lane == 0) tg_sk[sg] = T(0);")
                     } else {
                         float tau = 1.0f;
                         if constexpr (FULL) {
@@ -3121,7 +3157,7 @@ enum Inkling2PagedAttentionMetal {
                             const float c = RR ? float(static_cast<T>(rv * fr)) : rv * fr;
                             rel_tg[lane] = static_cast<T>(c * tau);
                         }
-                        if (lane == 0) tg_sk[sg] = pr[SO + h];
+                        \#(partials ? "" : "if (lane == 0) tg_sk[sg] = pr[SO + h];")
                     }
                 }
             }
@@ -3304,9 +3340,65 @@ enum Inkling2PagedAttentionMetal {
                 const VecF h1v = reinterpret_cast<threadgroup const VecF*>(tg_o + (PAIRS_CAP + (int)sg) * D)[lane];
                 my_merged = fma(h1v, mw, h0v * ma);
             }
-        """# + "\n" + fused8Epilogue.replacingOccurrences(
+        """#
+    }
+
+    static let fused8PrepBody = prepCore(partials: false) + "\n" + fused8Epilogue.replacingOccurrences(
             of: "sinks[ink2::io_row<TM>(b, sg_h, sg_qi, QH, L)]", with: "tg_sk[sg]")
             .replacingOccurrences(of: fused8OutStore, with: fusedPrepGatedOutStore)
+
+    static let prepPartialsBody = prepCore(partials: true) + "\n" + split8Store
+    // The flat grid already decodes the head and tile with shifts. Share only
+    // the page specialization, which depends on the plan's direct-prefix guard.
+    static let prepPartialsPrefixBody = directPrefixPages(prepPartialsBody)
+
+    // One SIMD group per (query, head). Stage all active vectors before the
+    // ordered fold. The sibling's upper bound agrees with the producer's lastKey.
+    static let prepPackedMergeBody = #"""
+            (void)checks;
+            constexpr int b = 0, nrows = 1, E = D / 32;
+            using VecF = vec<float, E>;
+            using VecT = vec<T, E>;
+            const uint lane = thread_index_in_simdgroup;
+            const int sg_h = int(threadgroup_position_in_grid.x);
+            const int sg_qi = int(threadgroup_position_in_grid.y);
+            const int live_cap = max(1, int(liveRows[0]));
+            if (sg_qi >= live_cap) return;
+
+            const int QH = partials_shape[1], L = partials_shape[2], maxparts = partials_shape[3];
+            const int qstart = rowinfo[0], base = rowinfo[1], window = rowinfo[3];
+            const int qpos = qstart + ((L == 3 && sg_qi == 2 && rowinfo[7] != 0) ? 1 : sg_qi);
+            // A directly addressed prefix starts at key zero for every scheduled query.
+            const int pfirst = DIRECT_PREFIX ? 0 : ink2::lowest_key(qstart, base, window) / PTOK;
+            const int first = DIRECT_PREFIX ? 0 : ink2::lowest_key(qpos, base, window) / PTOK;
+            const int np = qpos / PTOK - first + 1;
+            const size_t slots = (size_t)QH * L * maxparts;
+            const size_t slot = ((size_t)sg_h * L + sg_qi) * maxparts + (first - pfirst);
+            const device VecF* src = reinterpret_cast<const device VecF*>(partials + slot * D);
+            const device float2* meta = reinterpret_cast<const device float2*>(partials + slots * D) + slot;
+            const float2 ml = int(lane) < np ? meta[lane] : float2(-FLT_MAX, 0.0f);
+            const float sink_val = float(prod[(size_t)sg_qi * NTOT + SO + sg_h]);
+            VecF pv[8];
+            _Pragma("clang loop unroll(full)")
+            for (int k = 0; k < 8; k++) {
+                pv[k] = k < np ? src[k * 32 + lane] : VecF(0.0f);
+            }
+            float m = -FLT_MAX, l = 0.0f;
+            VecF acc = VecF(0.0f);
+            _Pragma("clang loop unroll(full)")
+            for (int k = 0; k < 8; k++) {
+                if (k < np) {
+                    float a, w;
+                    ink2::merge_partition_scalars(
+                        m, l, simd_shuffle(ml.x, ushort(k)), simd_shuffle(ml.y, ushort(k)), a, w);
+                    acc = fma(pv[k], w, acc * a);
+                }
+            }
+            const float2 f = ink2::sink_factors(m, l, sink_val);
+            VecT ov;
+            _Pragma("clang loop unroll(full)")
+            for (int e = 0; e < E; e++) ov[e] = T(ink2::finish_value(acc[e], f));
+        """# + "\n" + fusedPrepGatedOutStore
 
     private static let fused8OutStore =
         "reinterpret_cast<device VecT*>(out + ((size_t)(b * L + sg_qi) * QH + sg_h) * D)[lane] = ov;"
@@ -3420,8 +3512,12 @@ extension Inkling2PagedAttentionMetal {
             const int kvh = int(threadgroup_position_in_grid.x >> uint(groups - 1));
                 const int g = int(threadgroup_position_in_grid.x & uint(groups - 1));
             """)
+        return directPrefixPages(b)
+    }
+
+    private static func directPrefixPages(_ source: String) -> String {
         // Both prep blocks run only for t <= i1 after clipping i1 to live_cap - 1.
-        b = b.replacingOccurrences(of: "const bool r_live = r < live_cap;", with: "constexpr bool r_live = true;")
+        var b = source.replacingOccurrences(of: "const bool r_live = r < live_cap;", with: "constexpr bool r_live = true;")
         // All writes, including dead rows, have pos < tlen*S + 4. Only page tlen wraps.
         b = b.replacingOccurrences(
             of: "table[(pos / S) % tlen]", with: "table[uint(pos) / S == uint(tlen) ? 0u : uint(pos) / S]")

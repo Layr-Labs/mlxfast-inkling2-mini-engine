@@ -170,7 +170,7 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
         window: Int?, scale: Float, relativeProjection: MLXArray,
         prep: Inkling2PagedAttention.FusedPrepInputs,
         fallback: () -> (inputs: Inkling2AttentionInputs, convState: MLXArray)
-    ) -> (output: MLXArray, convState: MLXArray, gated: Bool, prepacked: Bool) {
+    ) -> (output: MLXArray, convState: MLXArray, gated: Bool, prepacked: Bool, oProjTouched: Bool) {
         guard let paged = cache as? PagedLayerCache else {
             preconditionFailure("Inkling2 slot \(slot): the paged kernel needs a PagedLayerCache")
         }
@@ -181,6 +181,7 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
         var convResult: MLXArray?
         var gated = false
         var prepacked = false
+        var oProjTouched = false
         func materializedFallback() -> (inputs: Inkling2AttentionInputs, convState: MLXArray) {
             if let cached = fallbackCache { return cached }
             let made = fallback()
@@ -220,6 +221,7 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
                 convResult = fused.convState
                 gated = fused.outputGateApplied
                 prepacked = fused.oProjPrepacked
+                oProjTouched = fused.oProjTouched
                 return (fused.output, fused.writeFence)
             }
             let fb = materializedFallback()
@@ -242,7 +244,8 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
         }
         let finalOut = output ?? MLXArray.zeros([b, l, width], dtype: dtype)
         let finalConv = convResult ?? materializedFallback().convState
-        return (finalOut, finalConv, gated && output != nil, prepacked && output != nil)
+        return (finalOut, finalConv, gated && output != nil, prepacked && output != nil,
+                oProjTouched && output != nil)
     }
 
     /// `DARKBLOOM_INKLING2_ATTN_DEAD_TILE=0` computes every row of a row-limited window.
