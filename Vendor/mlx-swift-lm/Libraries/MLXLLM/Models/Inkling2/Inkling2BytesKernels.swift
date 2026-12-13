@@ -337,3 +337,179 @@ extension Inkling2Bytes {
         return out
     }
 }
+
+// The attention MMA consumes two 8-weight fragments per lane. A full SIMD
+// step has 512 sign/mantissa bytes and 192 code bytes, in three aligned planes.
+extension Inkling2BytesRows {
+    static let exp3Header = """
+struct ink2_exp3_fragment {
+    uint4 sm;
+    uint2 codes;
+};
+
+template <bool THREE>
+inline uint2 ink2_pre_codes(const device uint* p, uint lane) {
+    if constexpr (!THREE) return ((const device uint2*)(p + 128u))[lane];
+    const uint a = p[128u + lane];
+    const uint b = uint(((const device ushort*)(p + 160u))[lane]);
+    return uint2(a & 0xFFFFFFu, (a >> 24) | (b << 8));
+}
+
+inline ink2_exp3_fragment ink2_exp3_load(const device uint* p, uint lane) {
+    return {((const device uint4*)p)[lane], ink2_pre_codes<true>(p, lane)};
+}
+
+inline uint4 ink2_exp3_pairs(uint2 sm, uint codes, uint b2) {
+    const uint4 v = uint4(sm.x, sm.x >> 8, sm.y, sm.y >> 8);
+    const uint4 c = uint4(codes, codes >> 6, codes >> 12, codes >> 18);
+    const uint4 e = ((c & 7u) << 7) | ((c & 56u) << 20);
+    return (v & 0x007F007Fu) | ((v & 0x00800080u) << 8) | (e + b2);
+}
+
+inline void ink2_exp3_patch(thread uint4& pairs, uint mask, const device uchar* stream, uint pos) {
+    while (mask != 0u) {
+        // The low bit of 3*j is the parity of j. Avoid a dynamically indexed vector.
+        const uint bit = ctz(mask), shift = 7u + ((bit & 1u) << 4);
+        const uint keep = ~(255u << shift), put = uint(stream[pos++]) << shift;
+        if (bit < 6u) pairs.x = (pairs.x & keep) | put;
+        else if (bit < 12u) pairs.y = (pairs.y & keep) | put;
+        else if (bit < 18u) pairs.z = (pairs.z & keep) | put;
+        else pairs.w = (pairs.w & keep) | put;
+        mask &= mask - 1u;
+    }
+}
+
+inline void ink2_exp3_decode(ink2_exp3_fragment f, uint b2, const device uint* esc,
+    uint cursor, thread uint4& p0, thread uint4& p1) {
+    const uint2 m = f.codes & (f.codes >> 1) & (f.codes >> 2) & 0x249249u;
+    const uint count0 = popcount(m.x), count = count0 + popcount(m.y);
+    const uint pos = cursor + simd_prefix_exclusive_sum(count);
+    p0 = ink2_exp3_pairs(f.sm.xy, f.codes.x, b2);
+    p1 = ink2_exp3_pairs(f.sm.zw, f.codes.y, b2);
+    const device uchar* stream = (const device uchar*)esc;
+    if (m.x != 0u) ink2_exp3_patch(p0, m.x, stream, pos);
+    if (m.y != 0u) ink2_exp3_patch(p1, m.y, stream, pos + count0);
+}
+
+inline void ink2_exp3_mma(thread simdgroup_float8x8& a0, thread simdgroup_float8x8& a1,
+    ink2_exp3_fragment f, uint b2, const device uint* esc, uint cursor, bfloat4 u, bfloat4 v) {
+    uint4 p0, p1;
+    ink2_exp3_decode(f, b2, esc, cursor, p0, p1);
+    bytes_mma_1pair(a0, p0.x, u.x, v.x); bytes_mma_1pair(a1, p1.x, u.x, v.x);
+    bytes_mma_1pair(a0, p0.y, u.y, v.y); bytes_mma_1pair(a1, p1.y, u.y, v.y);
+    bytes_mma_1pair(a0, p0.z, u.z, v.z); bytes_mma_1pair(a1, p1.z, u.z, v.z);
+    bytes_mma_1pair(a0, p0.w, u.w, v.w); bytes_mma_1pair(a1, p1.w, u.w, v.w);
+}
+"""
+
+    private static let exp3PackHeader = """
+inline uint ink2_exp3_index(const device uint* tileRows, uint tile, uint nsb, uint s, uint lane, uint halfRow) {
+    const uint fm = ((lane >> 2) & 4u) + ((lane >> 1) & 3u);
+    const uint sub = ((lane >> 2) & 2u) | (lane & 1u);
+    return ((tileRows[2u * tile + halfRow] + fm) * nsb + s) * 32u + sub * 8u;
+}
+"""
+
+    // Each chain owns its K steps and writes one prefix-table count.
+    static let exp3PackKernel = MLXFast.metalKernel(
+        name: "inkling2_exp3_pack", inputNames: ["w", "tileRows", "prm"],
+        outputNames: ["tiled", "counts"], source: """
+const uint chain = thread_position_in_grid.x >> 5, lane = thread_index_in_simdgroup;
+const uint nsb = prm[1], sk = prm[2], base = prm[3], tile = chain / sk;
+if (tile >= prm[0]) return;
+uint count = 0u;
+for (uint s = chain % sk; s < nsb; s += sk) {
+    uint4 sm = uint4(0u);
+    uint2 codes = uint2(0u);
+    #pragma unroll
+    for (uint h = 0; h < 2; ++h) {
+        const uint at = ink2_exp3_index(tileRows, tile, nsb, s, lane, h);
+        #pragma unroll
+        for (uint j = 0; j < 8; ++j) {
+            const uint v = uint(w[at + j]), e = (v >> 7) & 255u;
+            const uint c = min(e - base, 7u);
+            const uint b = (v & 127u) | ((v >> 8) & 128u);
+            sm[h * 2u + j / 4u] |= b << ((j & 1u) * 16u + (j & 2u) * 4u);
+            codes[h] |= c << (j * 3u);
+            count += uint(c == 7u);
+        }
+    }
+    device uint* dst = tiled + (tile * nsb + s) * 176u;
+    ((device uint4*)dst)[lane] = sm;
+    dst[128u + lane] = codes.x | (codes.y << 24);
+    ((device ushort*)(dst + 160u))[lane] = ushort(codes.y >> 8);
+}
+const uint total = simd_sum(count);
+if (lane == 0u) counts[chain] = total;
+""", header: header + exp3PackHeader)
+
+    static let exp3EscapeKernel = MLXFast.metalKernel(
+        name: "inkling2_exp3_escapes", inputNames: ["w", "tileRows", "prm", "offs"],
+        outputNames: ["stream", "starts"], source: """
+const uint chain = thread_position_in_grid.x >> 5, lane = thread_index_in_simdgroup;
+const uint nsb = prm[1], sk = prm[2], base = prm[3], tile = chain / sk;
+if (tile >= prm[0]) return;
+uint cursor = offs[chain];
+for (uint s = chain % sk; s < nsb; s += sk) {
+    // Cache the relative cursor before this step. The hot loop only scans lanes.
+    if (lane == 0u) starts[tile * nsb + s] = ushort(cursor - offs[chain]);
+    uint mask = 0u;
+    #pragma unroll
+    for (uint h = 0; h < 2; ++h) {
+        const uint at = ink2_exp3_index(tileRows, tile, nsb, s, lane, h);
+        #pragma unroll
+        for (uint j = 0; j < 8; ++j) {
+            const uint e = (uint(w[at + j]) >> 7) & 255u;
+            mask |= uint(e < base || e >= base + 7u) << (h * 8u + j);
+        }
+    }
+    const uint count = popcount(mask);
+    uint pos = cursor + simd_prefix_exclusive_sum(count);
+    cursor += simd_sum(count);
+    while (mask != 0u) {
+        const uint j = ctz(mask);
+        const uint at = ink2_exp3_index(tileRows, tile, nsb, s, lane, j >> 3);
+        if (pos < offs[chain + 1u]) stream[pos] = uchar(uint(w[at + (j & 7u)]) >> 7);
+        ++pos;
+        mask &= mask - 1u;
+    }
+}
+""", header: header + exp3PackHeader)
+
+    static let exp3VerifyKernel = MLXFast.metalKernel(
+        name: "inkling2_exp3_verify", inputNames: ["w", "tileRows", "prm", "tiled", "esc", "offs", "starts"],
+        outputNames: ["mismatches"], source: """
+const uint chain = thread_position_in_grid.x >> 5, lane = thread_index_in_simdgroup;
+const uint nsb = prm[1], sk = prm[2], tile = chain / sk;
+if (tile >= prm[0]) return;
+uint cursor = offs[chain];
+const uint end = offs[chain + 1u], b2 = prm[3] * 0x00800080u;
+bool bad = false;
+for (uint s = chain % sk; s < nsb; s += sk) {
+    const auto f = ink2_exp3_load(tiled + (tile * nsb + s) * 176u, lane);
+    // Bound the replay even if a packed word is corrupt.
+    uint count = 0u;
+    for (uint j = 0u; j < 24u; j += 3u) {
+        count += uint(((f.codes.x >> j) & 7u) == 7u) + uint(((f.codes.y >> j) & 7u) == 7u);
+    }
+    const uint stepCount = simd_sum(count);
+    if (cursor + stepCount > end || cursor != offs[chain] + uint(starts[tile * nsb + s])) {
+        bad = true;
+        break;
+    }
+    uint4 p0, p1;
+    ink2_exp3_decode(f, b2, esc, cursor, p0, p1);
+    cursor += stepCount;
+    // Reconstruct the consumer's coordinates independently of the packer.
+    const uint qid = lane / 4u, fm = (qid & 4u) + (lane / 2u) % 4u;
+    const uint fn = (qid & 2u) * 2u + (lane % 2u) * 2u;
+    const uint k0 = s * 32u + (fn / 2u) * 8u;
+    const uint i0 = (tileRows[tile * 2u] + fm) * (nsb * 32u) + k0;
+    const uint i1 = (tileRows[tile * 2u + 1u] + fm) * (nsb * 32u) + k0;
+    if (any(p0 != *((const device uint4*)(w + i0))) || any(p1 != *((const device uint4*)(w + i1)))) {
+        bad = true;
+    }
+}
+if (bad || cursor != end) atomic_fetch_add_explicit((device atomic_uint*)mismatches, 1u, memory_order_relaxed);
+""", header: header + exp3Header)
+}

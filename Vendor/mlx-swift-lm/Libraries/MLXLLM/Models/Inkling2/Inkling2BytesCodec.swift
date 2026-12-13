@@ -239,3 +239,112 @@ public enum Inkling2Bytes {
         }
     }
 }
+
+// The attention stream follows the two-row MMA consumer. Keep the original
+// bank for larger batches and for any failed admission or validation check.
+extension Inkling2BytesRows {
+    static let exp3Enabled = ProcessInfo.processInfo.environment["INKLING2_BYTES_EXP3"] != "0"
+
+    struct Exp3Stream {
+        let base: Int
+        let tiled: MLXArray
+        let escapes: MLXArray
+        let offsets: MLXArray
+        let starts: MLXArray
+        var byteCount: Int { tiled.nbytes + escapes.nbytes + offsets.nbytes + starts.nbytes }
+    }
+
+    struct Exp3Packing {
+        let base: Int
+        let tileRows, params, tiled, counts: MLXArray
+        let chains: Int
+        let escaped: Int
+        var grid: (Int, Int, Int) { ((chains + 7) / 8 * 256, 1, 1) }
+    }
+
+    struct Exp3Trial {
+        let stream: Exp3Stream
+        let mismatches: MLXArray
+        let escaped: Int
+
+        func verified(n: Int, k: Int) -> Exp3Stream? {
+            let errors = mismatches.item(UInt32.self)
+            if Inkling2BytesProjection.codecLogEnabled {
+                let weights = Double(n * k)
+                fputs(String(format: "[exp3] [%d,%d] base=%d esc=%.4f%% %.4f b/w mm=%u\n",
+                    n, k, stream.base, 100.0 * Double(escaped) / weights,
+                    Double(stream.byteCount) * 8.0 / weights, errors), stderr)
+            }
+            return errors == 0 ? stream : nil
+        }
+    }
+
+    static func preTileRows(_ sizes: [Int]) -> MLXArray {
+        var rows = [UInt32]()
+        var col = 0
+        for n in sizes {
+            for first in stride(from: 0, to: n, by: 16) {
+                let lo = min(first, n - 8)
+                let hi = first + 8 < n ? min(first + 8, n - 8) : lo
+                rows.append(UInt32(col + lo))
+                rows.append(UInt32(col + hi))
+            }
+            col += n
+        }
+        return MLXArray(rows, [rows.count / 2, 2])
+    }
+
+    static func packExp3(
+        _ w: MLXArray, histogram: [UInt32], sizes: [Int]?, n: Int, k: Int
+    ) -> Exp3Packing? {
+        guard exp3Enabled, Inkling2BytesProjection.segPreEnabled, Inkling2BytesProjection.tileEnabled,
+            let sizes, sizes.reduce(0, +) == n, sizes.allSatisfy({ $0 >= 8 && $0 % 8 == 0 }),
+            (k == 2304 && n >= 4096 && sizes.count >= 6) || (k == 3072 && sizes == [2304])
+        else { return nil }
+        let base = bestExponentBase(histogram, width: 7)
+        let escaped = n * k - histogram[base ..< base + 7].reduce(0) { $0 + Int($1) }
+        guard escaped * 100 <= 3 * n * k else {
+            if Inkling2BytesProjection.codecLogEnabled {
+                fputs("[exp3] [\(n),\(k)] fallback escapes=\(escaped)/\(n * k)\n", stderr)
+            }
+            return nil
+        }
+        let sk = Inkling2Kernels.segmentedSplitK(k, outputs: n)
+        let rows = preTileRows(sizes)
+        let tiles = rows.dim(0), nsb = k / 32, chains = tiles * sk
+        guard (nsb + sk - 1) / sk * 512 <= Int(UInt16.max) else { return nil }
+        let params = MLXArray([UInt32(tiles), UInt32(nsb), UInt32(sk), UInt32(base), 0, 0, 0, 0], [8])
+        let packed = exp3PackKernel(
+            [w, rows, params], grid: ((chains + 7) / 8 * 256, 1, 1), threadGroup: (256, 1, 1),
+            outputShapes: [[tiles, nsb, 176], [chains]], outputDTypes: [.uint32, .uint32])
+        return Exp3Packing(base: base, tileRows: rows, params: params, tiled: packed[0],
+            counts: packed[1], chains: chains, escaped: escaped)
+    }
+
+    static func finishExp3(_ p: Exp3Packing, original: MLXArray) -> Exp3Trial? {
+        var prefix = [UInt32](repeating: 0, count: p.chains + 1)
+        let counts = p.counts.asArray(UInt32.self)
+        for i in counts.indices { prefix[i + 1] = prefix[i] + counts[i] }
+        let total = Int(prefix[p.chains])
+        // The last tile of an 8 mod 16 segment repeats its first fragment.
+        let slots = p.tileRows.dim(0) * 16 * original.dim(1)
+        guard total * 100 <= slots * 3 else {
+            if Inkling2BytesProjection.codecLogEnabled {
+                fputs("[exp3] padded fallback escapes=\(total)/\(slots)\n", stderr)
+            }
+            return nil
+        }
+        let offsets = MLXArray(prefix, [prefix.count])
+        let bytes = exp3EscapeKernel(
+            [original, p.tileRows, p.params, offsets], grid: p.grid, threadGroup: (256, 1, 1),
+            outputShapes: [[max(32, (total + 3) / 4 * 4)], [p.tileRows.dim(0), original.dim(1) / 32]],
+            outputDTypes: [.uint8, .uint16], initValue: 0)
+        let stream = Exp3Stream(base: p.base, tiled: p.tiled, escapes: bytes[0].view(dtype: .uint32),
+            offsets: offsets, starts: bytes[1])
+        let mm = exp3VerifyKernel(
+            [original, p.tileRows, p.params, p.tiled, stream.escapes, offsets, stream.starts],
+            grid: p.grid, threadGroup: (256, 1, 1),
+            outputShapes: [[1]], outputDTypes: [.uint32], initValue: 0)[0]
+        return Exp3Trial(stream: stream, mismatches: mm, escaped: p.escaped)
+    }
+}

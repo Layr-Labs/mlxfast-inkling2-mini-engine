@@ -4443,7 +4443,7 @@ extension Inkling2Kernels {
             let inputs = distinct ? [plane(viaScale, 0), plane(viaScale, 1), plane(viaScale, 2)] : [plane(viaScale, 0)]
             guard let projSpec else { preconditionFailure("Inkling2 fused layer: projection shapes changed after the check") }
             let qkvSlcDep = qkvTouch.flatMap { touch in
-                Inkling2BytesProjection.cachedPreTile(projSpec.segments.map(\.weight)).flatMap {
+                Inkling2BytesProjection.cachedPreTile(projSpec.segments.map(\.weight), rows: rows).flatMap {
                     Inkling2BytesProjection.slcTouch($0, byteCount: touch.bytes, orderDep: touch.orderDep)
                 }
             }
@@ -4569,7 +4569,7 @@ extension Inkling2Kernels {
             && Inkling2BytesProjection.slcTouchOProjMB > 0)
             ? (Inkling2BytesProjection.slcTouchOProjMB * 1024 * 1024) : 0
         let oProjSlcDep: MLXArray? = (oProjSlcBytes > 0)
-            ? cachedOProjBank?.packedPreTile.flatMap {
+            ? cachedOProjBank?.attentionTile(rows: rows).flatMap {
                 Inkling2BytesProjection.slcTouch($0, byteCount: oProjSlcBytes, orderDep: products)
             }
             : nil
