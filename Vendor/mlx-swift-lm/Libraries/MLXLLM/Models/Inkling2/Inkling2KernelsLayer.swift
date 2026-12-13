@@ -2516,6 +2516,9 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
         const int cnt = int(popcount(m0)) + ((!PACK_PLAN && PAIRS > 32) ? int(popcount(m1)) : 0);
         const int p_ex = PACK_PLAN ? 0 : simd_prefix_exclusive_sum(cnt);
         int p_off = p_ex, i_off = 0, nitems = 0;
+        // Effective number of pairs for a DT16 half. Adjacent active items
+        // share a loop count when the list is sorted by decreasing size.
+        uint pairWidth = uint(cnt);
         if constexpr (DESC_ITEMS) {
             const int bkt = (cnt >= 4) ? 0 : (cnt == 3 ? 1 : (cnt == 2 ? 2 : 3));
             const uint bmask = (tid < E && cnt > 0) ? (1u << uint(bkt * 8)) : 0u;
@@ -2538,6 +2541,10 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
             nitems = int(c0 + c1 + c2 + c3);
             const uint bbase = (bkt == 0) ? 0u : (bkt == 1 ? c0 : (bkt == 2 ? (c0 + c1) : (c0 + c1 + c2)));
             i_off = int(bbase + (((bprev + bex) >> uint(bkt * 8)) & 0xFFu));
+            if constexpr (PACK_PLAN && ROWS == 3 && TOPK == 8) {
+                const uint left = uint(i_off) & ~1u;
+                pairWidth = left < c1 ? 3u : (left < c1 + c2 ? 2u : 1u);
+            }
         } else {
             const int act = cnt > 0 ? 1 : 0;
             const int i_ex = simd_prefix_exclusive_sum(act);
@@ -2559,9 +2566,12 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
             if (tid < E && cnt > 0) {
                 uint mm = m0;
                 const uint p0 = ctz(mm); mm &= mm - 1u;
-                const uint p1 = (mm != 0u) ? ctz(mm) : 0u; mm &= mm - 1u;
-                const uint p2 = (mm != 0u) ? ctz(mm) : 0u;
-                items[i_off] = int(uint(tid) | (uint(cnt) << 7u) | (p0 << 9u) | (p1 << 14u) | (p2 << 19u));
+                constexpr bool sharedWidth = ROWS == 3 && TOPK == 8;
+                const uint pad = sharedWidth ? p0 : 0u;
+                const uint p1 = (mm != 0u) ? ctz(mm) : pad; mm &= mm - 1u;
+                const uint p2 = (mm != 0u) ? ctz(mm) : pad;
+                items[i_off] = int(uint(tid) | (uint(cnt) << 7u) | (p0 << 9u) | (p1 << 14u)
+                    | (p2 << 19u) | (sharedWidth ? (pairWidth << 24u) : 0u));
             }
             for (int row = nitems + tid; row < ITEMS; row += NT) {
                 items[row] = 0;
