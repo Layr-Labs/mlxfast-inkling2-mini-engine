@@ -446,7 +446,7 @@ public final class Inkling2DSparkModel: Module {
     private var kvCtxAllKind: Int = 0
     private var featureNormAll: MLXArray?
     private var kNormCtxAll: MLXArray?
-    private var shortlistTouchWeights: (head: Inkling2CertifiedHead, weights: Inkling2CertifiedHead.ShortlistQ3)?
+    private var shortlistTouchWeights: (head: Inkling2CertifiedHead, weights: Inkling2CertifiedHead.DSparkShortlistWeights)?
 
     /// In-memory quantized linear projection (group_size = 64): `fastKind == 4` (2-step LS affine Q4),
     /// `fastKind == 8` (zero-shuffle symmetric int8), or `fastKind == 0` (MLX affine Q4/Q8).
@@ -4691,7 +4691,7 @@ public final class Inkling2DSparkModel: Module {
         return (quantizedLinear(mid, down), sum)
     }
 
-    /// Pre-builds the Q3 shortlist SLC-touch PSO (first used by the first speculated round).
+    /// Pre-builds the shortlist SLC-touch PSO (first used by the first speculated round).
     func prewarmShortlistTouch() {
         guard let prepared = shortlistTouchWeights else { return }
         let dep = MLXArray.zeros([1, 2, 2304], dtype: .bfloat16)
@@ -4701,7 +4701,7 @@ public final class Inkling2DSparkModel: Module {
     func prepareShortlistTouch(head: Inkling2DSparkFoldedHead) {
         guard Self.slcTouch, head.certified == nil, let shortlist = head.shortlist,
             let approx = head.approxBaseHead,
-            let weights = approx.prepareDSparkShortlistQ3(bits: Self.dsparkBaseBits, list: shortlist.rows)
+            let weights = approx.prepareDSparkShortlist(bits: Self.dsparkBaseBits, list: shortlist.rows)
         else { return }
         shortlistTouchWeights = (approx, weights)
     }
@@ -4710,7 +4710,7 @@ public final class Inkling2DSparkModel: Module {
         let hidden = addNorm(down, residual, norm.weight, writeSum: false).0
         guard canTouch(down, rows: 2), let prepared = shortlistTouchWeights else { return hidden }
         let touch = Inkling2CertifiedHead.touchDSparkShortlist(prepared.weights, after: down)
-        // The hidden input carries the touch into Q3 without a dispatch. The normal
+        // The hidden input carries the touch into shortlist unembed without a dispatch. The normal
         // norm-to-consumer buffer barrier covers both producers on the concurrent encoder.
         return depends(input: hidden, dependencies: [touch])
     }
@@ -4992,7 +4992,7 @@ public final class Inkling2DSparkModel: Module {
                 if batch * steps <= 5, let prepared = shortlistTouchWeights,
                     prepared.head === approx, prepared.weights.list === shortlist.rows
                 {
-                    listed = approx.dsparkShortlistQ3Logits(flat, weights: prepared.weights)
+                    listed = approx.dsparkShortlistLogits(flat, weights: prepared.weights)
                 } else {
                     listed = approx.approximateBaseLogits(flat, bits: Self.dsparkBaseBits, rows: shortlist.rows)
                 }

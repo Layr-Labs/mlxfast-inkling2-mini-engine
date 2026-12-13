@@ -29,6 +29,9 @@ enum Inkling2PrefillGEMM {
     static let gate1DownEnabled: Bool = envFlag("DARKBLOOM_INKLING2_PF_MLP_GATE1", default: true)
     /// `DARKBLOOM_INKLING2_PF_SPLIT2_REG=0|1`: zero-TG-SRAM, zero-barrier `32x64` `64t` in-register split-K (`PSZ+REM`, 0-ULP, default `1`).
     static let split2RegEnabled: Bool = envFlag("DARKBLOOM_INKLING2_PF_SPLIT2_REG", default: true)
+    /// `DARKBLOOM_INKLING2_PREFILL_GEMM_SG2X=0|1`: boot-race register-blocked `64x32` & `32x64` per-SG NAX
+    /// challengers (`pp_128x64_64x32`, `pp_64x64_64x32`, `pp_64x128_32x64`) at `M=512` (0-ULP + >=2.5% gate, default `1`).
+    static let sg2xEnabled: Bool = envFlag("DARKBLOOM_INKLING2_PREFILL_GEMM_SG2X", default: true)
     /// N-padding alignment step for `Inkling2Attention.concatPadded`: `64` when `pp_64x64_2x2` is active
     /// (`DARKBLOOM_INKLING2_PF_ALIGN64=0` keeps `128`), saving 64 wasted zero-padded rows on QKV projections.
     static let alignNPadStep: Int =
@@ -60,10 +63,22 @@ enum Inkling2PrefillGEMM {
             .reshaped(Array(shape.dropLast()) + [n])
     }
 
+    enum SGKernel: Hashable, Sendable { case sg32x32, sg64x32, sg32x64 }
+
     struct FastConfig: Hashable, Sendable {
         let name: String
         let bm: Int; let bn: Int; let bk: Int; let wm: Int; let wn: Int; let swizMax: Int
+        let sgKernel: SGKernel
+        init(
+            name: String, bm: Int, bn: Int, bk: Int, wm: Int, wn: Int, swizMax: Int,
+            sgKernel: SGKernel = .sg32x32
+        ) {
+            self.name = name; self.bm = bm; self.bn = bn; self.bk = bk
+            self.wm = wm; self.wn = wn; self.swizMax = swizMax; self.sgKernel = sgKernel
+        }
         var threads: Int { 32 * wm * wn }
+        var sgM: Int { sgKernel == .sg64x32 ? 64 : 32 }
+        var sgN: Int { sgKernel == .sg32x64 ? 64 : 32 }
     }
 
     private static let pp64x128 = FastConfig(
@@ -74,9 +89,20 @@ enum Inkling2PrefillGEMM {
         name: "pp_32x128_1x4", bm: 32, bn: 128, bk: 32, wm: 1, wn: 4, swizMax: 3)
     private static let pp32x64 = FastConfig(
         name: "pp_32x64_1x2", bm: 32, bn: 64, bk: 32, wm: 1, wn: 2, swizMax: 3)
+    private static let pp128x64_64x32 = FastConfig(
+        name: "pp_128x64_64x32", bm: 128, bn: 64, bk: 32, wm: 2, wn: 2, swizMax: 2, sgKernel: .sg64x32)
+    private static let pp64x64_64x32 = FastConfig(
+        name: "pp_64x64_64x32", bm: 64, bn: 64, bk: 32, wm: 1, wn: 2, swizMax: 3, sgKernel: .sg64x32)
+    private static let pp64x128_32x64 = FastConfig(
+        name: "pp_64x128_32x64", bm: 64, bn: 128, bk: 32, wm: 2, wn: 2, swizMax: 3, sgKernel: .sg32x64)
+
+    private static let sg2xChallengers: [FastConfig] = [pp128x64_64x32, pp64x64_64x32, pp64x128_32x64]
 
     /// Proven zero-spill barrier-free ping-pong NAX configs (`pp_32x128_1x4` 4-SG default).
-    static let fastCandidates: [FastConfig] = [pp32x128, pp64x64, pp64x128]
+    static let fastCandidates: [FastConfig] = [
+        pp32x128, pp64x64, pp64x128, pp32x64,
+        pp128x64_64x32, pp64x64_64x32, pp64x128_32x64,
+    ]
 
     private static let envFastConfig: (forced: Bool, config: FastConfig?) = {
         let env = ProcessInfo.processInfo.environment
@@ -122,11 +148,28 @@ enum Inkling2PrefillGEMM {
         ) {
             let span = 1 << swiz
             let gx = (tilesN * span) * config.threads, gy = (tilesM + span - 1) / span
-            return ppFastKernel.prepare(
+            let kernel: MLXFast.MLXFastKernel
+            let alignM: Bool
+            let alignN: Bool
+            switch config.sgKernel {
+            case .sg32x32:
+                kernel = ppFastKernel
+                alignM = (m % config.bm == 0)
+                alignN = (n % config.bn == 0)
+            case .sg64x32:
+                kernel = ppFast64x32SGKernel
+                alignM = (m % config.sgM == 0)
+                alignN = (n % config.sgN == 0)
+            case .sg32x64:
+                kernel = ppFast32x64SGKernel
+                alignM = (m % config.sgM == 0)
+                alignN = (n % config.sgN == 0)
+            }
+            return kernel.prepare(
                 template: [
                     ("T", xFlat.dtype), ("N", n), ("K", k), ("SWIZ", swiz),
                     ("WM", config.wm), ("WN", config.wn),
-                    ("ALIGN_M", m % config.bm == 0), ("ALIGN_N", n % config.bn == 0),
+                    ("ALIGN_M", alignM), ("ALIGN_N", alignN),
                 ],
                 grid: (gx, gy, 1), threadGroup: (config.threads, 1, 1),
                 outputShapes: [[m, n]], outputDTypes: [xFlat.dtype])
@@ -134,23 +177,75 @@ enum Inkling2PrefillGEMM {
         return launch([xFlat, w])[0]
     }
 
-    /// Deterministic pinned selection with one-shot 0-ULP parity guard + pipeline warm per shape.
+    /// Deterministic pinned selection with one-shot 0-ULP parity guard + boot-only SG2x self-race per shape.
     private final class FastResolver: @unchecked Sendable {
         struct ShapeKey: Hashable { let n: Int; let k: Int; let dtype: DType }
         private let lock = NSLock()
         private var cache: [ShapeKey: FastConfig?] = [:]
 
-        func resolve(m: Int, weight w: MLXArray, dtype: DType) -> FastConfig? {
+        func resolve(m: Int, weight w: MLXArray, dtype: DType, allowRace: Bool = false) -> FastConfig? {
             let key = ShapeKey(n: w.dim(0), k: w.dim(1), dtype: dtype)
             if let hit = lock.withLock({ cache[key] }) { return hit }
-            let chosen = verifyAndWarm(m: m, weight: w, dtype: dtype)
+            let chosen = verifyAndWarm(m: m, weight: w, dtype: dtype, allowRace: allowRace)
             return lock.withLock {
                 if let existing = cache[key] { return existing }
                 cache[key] = chosen; return chosen
             }
         }
 
-        private func verifyAndWarm(m: Int, weight w: MLXArray, dtype: DType) -> FastConfig? {
+        private func raceSG2x(
+            incumbent: FastConfig, outU16: MLXArray, xSynth: MLXArray, weight w: MLXArray
+        ) -> FastConfig {
+            let n = w.dim(0), k = w.dim(1)
+            let reps = (n >= 4096) ? 4 : 8
+            func elapsed(_ c: FastConfig) -> Double {
+                let outs = (0 ..< reps).map { _ in Inkling2PrefillGEMM.runFast(xSynth, weight: w, config: c) }
+                let t0 = DispatchTime.now().uptimeNanoseconds
+                eval(outs)
+                return Double(DispatchTime.now().uptimeNanoseconds - t0)
+            }
+            var best = incumbent
+            var bestRatio = 1.0
+            for cand in Inkling2PrefillGEMM.sg2xChallengers {
+                guard k % cand.bk == 0 else { continue }
+                let trial = Inkling2PrefillGEMM.runFast(xSynth, weight: w, config: cand)
+                eval(trial)
+                let exact = trial.shape == [512, n]
+                    && (trial.view(dtype: .uint16) .== outU16).all().item(Bool.self)
+                guard exact else {
+                    if Inkling2PrefillGEMM.logEnabled {
+                        fputs("[prefill-gemm] race 512x\(n)x\(k) \(cand.name) parity=FAIL\n", stderr)
+                    }
+                    continue
+                }
+                _ = elapsed(incumbent)
+                _ = elapsed(cand)
+                var ratios = [Double]()
+                ratios.reserveCapacity(6)
+                var valid = true
+                for i in 0 ..< 6 {
+                    let baseFirst = i.isMultiple(of: 2)
+                    let tFirst = elapsed(baseFirst ? incumbent : cand)
+                    let tSecond = elapsed(baseFirst ? cand : incumbent)
+                    guard tFirst > 0, tSecond > 0 else { valid = false; break }
+                    ratios.append(baseFirst ? (tSecond / tFirst) : (tFirst / tSecond))
+                }
+                guard valid, ratios.count == 6 else { continue }
+                let wins = ratios.filter { $0 < 1.0 }.count
+                ratios.sort()
+                let med = (ratios[2] + ratios[3]) * 0.5
+                if Inkling2PrefillGEMM.logEnabled {
+                    fputs("[prefill-gemm] race 512x\(n)x\(k) \(cand.name) vs \(incumbent.name) wins=\(wins)/6 med=\(String(format: "%.4f", med))\n", stderr)
+                }
+                if wins >= 5 && med <= 0.975 && med < bestRatio {
+                    bestRatio = med
+                    best = cand
+                }
+            }
+            return best
+        }
+
+        private func verifyAndWarm(m: Int, weight w: MLXArray, dtype: DType, allowRace: Bool) -> FastConfig? {
             let n = w.dim(0), k = w.dim(1), max512 = max(512, n)
             let benchM = (k < 3 * max512) ? 512 : m
             let candidate: FastConfig? = Inkling2PrefillGEMM.envFastConfig.forced
@@ -177,11 +272,19 @@ enum Inkling2PrefillGEMM {
                 eval(out, ref)
                 ok = (out.view(dtype: .uint16) .== ref.view(dtype: .uint16)).all().item(Bool.self)
             }
+            var chosen: FastConfig? = ok ? cfg : nil
+            if ok, allowRace, benchM == 512, !Inkling2PrefillGEMM.envFastConfig.forced,
+                Inkling2PrefillGEMM.sg2xEnabled, Device.defaultDevice().deviceType == .gpu
+            {
+                let outU16 = out.view(dtype: .uint16)
+                eval(outU16)
+                chosen = raceSG2x(incumbent: cfg, outU16: outU16, xSynth: xSynth, weight: w)
+            }
             if Inkling2PrefillGEMM.logEnabled {
-                fputs("[prefill-gemm] \(benchM)x\(n)x\(k) pinned=\(ok ? cfg.name : "mlx") parity=\(ok ? "ok" : "fallback")\n", stderr)
+                fputs("[prefill-gemm] \(benchM)x\(n)x\(k) pinned=\(chosen?.name ?? "mlx") base=\(cfg.name) parity=\(ok ? "ok" : "fallback")\n", stderr)
             }
             Memory.clearCache()
-            return ok ? cfg : nil
+            return chosen
         }
     }
 
@@ -197,7 +300,7 @@ enum Inkling2PrefillGEMM {
     static func warmFast(weight w: MLXArray) {
         guard fastActive, w.ndim == 2, w.dtype == .bfloat16 || w.dtype == .float16 else { return }
         guard matchesRegularNAX(rows: 512, n: w.dim(0), k: w.dim(1)) else { return }
-        _ = fastResolver.resolve(m: 512, weight: w, dtype: w.dtype)
+        _ = fastResolver.resolve(m: 512, weight: w, dtype: w.dtype, allowRace: true)
     }
 
     static func fastMatmul(_ x: MLXArray, transposedWeight w: MLXArray) -> MLXArray? {
@@ -207,7 +310,7 @@ enum Inkling2PrefillGEMM {
         let shape = x.shape, k = shape.last!, rows = x.size / max(k, 1), n = w.dim(0)
         guard k == w.dim(1) else { return nil }
         if matchesRegularNAX(rows: rows, n: n, k: k),
-            let config = fastResolver.resolve(m: rows, weight: w, dtype: x.dtype)
+            let config = fastResolver.resolve(m: rows, weight: w, dtype: x.dtype, allowRace: false)
         {
             return runFast(x.reshaped(rows, k), weight: w, config: config)
                 .reshaped(Array(shape.dropLast()) + [n])
@@ -1000,6 +1103,188 @@ dg::store_frag16x32<T, N, ALIGN_M, ALIGN_N>(y, M, r0 + 16, c0, fc, c10, c11);
 """#,
         header: header, ensureRowContiguous: true)
 
+    /// Register-blocked `64x32` per-SG barrier-free ping-pong NAX GEMM (4x `16x32` MMAs per `b` load,
+    /// 2x weight reuse in registers, 0 B TG mem, 0 barriers, bit-exact K=16 accumulation order).
+    private static let ppFast64x32SGKernel = MLXFast.metalKernel(
+        name: "inkling2_prefill_gemm_pp64x32sg",
+        inputNames: ["x", "w"], outputNames: ["y"],
+        source: #"""
+const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+const int M = int(x_shape[0]);
+const int ty = (SWIZ > 0) ? ((int(threadgroup_position_in_grid.y) << SWIZ) + (int(threadgroup_position_in_grid.x) & ((1 << SWIZ) - 1))) : int(threadgroup_position_in_grid.y);
+const int tx = (SWIZ > 0) ? (int(threadgroup_position_in_grid.x) >> SWIZ) : int(threadgroup_position_in_grid.x);
+const int r0 = ty * (WM * 64) + (int(sg) / WN) * 64, c0 = tx * (WN * 32) + (int(sg) % WN) * 32;
+if (r0 >= M || c0 >= N) return;
+const short2 fc = dg::coord(lane);
+const device T* ap = ALIGN_M ? (x + size_t(r0 + int(fc.y)) * K + int(fc.x)) : (x + size_t(r0) * K + int(fc.x));
+const int ao0 = ALIGN_M ? 0 : (min(r0 + int(fc.y), M - 1) - r0) * K;
+const int ao1 = ALIGN_M ? 8 * K : (min(r0 + int(fc.y) + 8, M - 1) - r0) * K;
+const int ao2 = ALIGN_M ? 16 * K : (min(r0 + int(fc.y) + 16, M - 1) - r0) * K;
+const int ao3 = ALIGN_M ? 24 * K : (min(r0 + int(fc.y) + 24, M - 1) - r0) * K;
+const int ao4 = ALIGN_M ? 32 * K : (min(r0 + int(fc.y) + 32, M - 1) - r0) * K;
+const int ao5 = ALIGN_M ? 40 * K : (min(r0 + int(fc.y) + 40, M - 1) - r0) * K;
+const int ao6 = ALIGN_M ? 48 * K : (min(r0 + int(fc.y) + 48, M - 1) - r0) * K;
+const int ao7 = ALIGN_M ? 56 * K : (min(r0 + int(fc.y) + 56, M - 1) - r0) * K;
+const device T* bp = ALIGN_N ? (w + size_t(c0 + int(fc.y)) * K + int(fc.x)) : (w + size_t(c0) * K + int(fc.x));
+const int bo0 = ALIGN_N ? 0 : (min(c0 + int(fc.y), N - 1) - c0) * K;
+const int bo1 = ALIGN_N ? 8 * K : (min(c0 + int(fc.y) + 8, N - 1) - c0) * K;
+const int bo2 = ALIGN_N ? 16 * K : (min(c0 + int(fc.y) + 16, N - 1) - c0) * K;
+const int bo3 = ALIGN_N ? 24 * K : (min(c0 + int(fc.y) + 24, N - 1) - c0) * K;
+device T* const d0 = (ALIGN_M && ALIGN_N && (N % 4 == 0)) ? (y + size_t(r0 + int(fc.y)) * N + (c0 + int(fc.x))) : y;
+constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+    16, 32, 16, false, true, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+auto ta0 = op.template get_left_input_cooperative_tensor<T, T, float>();
+auto ta1 = op.template get_left_input_cooperative_tensor<T, T, float>();
+auto tb0 = op.template get_right_input_cooperative_tensor<T, T, float>();
+auto tb1 = op.template get_right_input_cooperative_tensor<T, T, float>();
+auto tc0 = op.template get_destination_cooperative_tensor<
+    metal::remove_addrspace_t<decltype(ta0)>, metal::remove_addrspace_t<decltype(tb0)>, float>();
+auto tc1 = op.template get_destination_cooperative_tensor<
+    metal::remove_addrspace_t<decltype(ta0)>, metal::remove_addrspace_t<decltype(tb0)>, float>();
+auto tc2 = op.template get_destination_cooperative_tensor<
+    metal::remove_addrspace_t<decltype(ta0)>, metal::remove_addrspace_t<decltype(tb0)>, float>();
+auto tc3 = op.template get_destination_cooperative_tensor<
+    metal::remove_addrspace_t<decltype(ta0)>, metal::remove_addrspace_t<decltype(tb0)>, float>();
+_Pragma("clang loop unroll(full)")
+for (short i = 0; i < 16; i++) { tc0[i] = 0.0f; tc1[i] = 0.0f; tc2[i] = 0.0f; tc3[i] = 0.0f; }
+dg::load_ta(ta0, ap, ao0, ao1);
+dg::load_ta(ta1, ap, ao2, ao3);
+dg::load_tb(tb0, bp, bo0, bo1, bo2, bo3);
+_Pragma("clang loop unroll(disable)")
+for (int k0 = 0; k0 < K - 32; k0 += 32) {
+    op.run(ta0, tb0, tc0);
+    dg::load_ta(ta0, ap, ao4, ao5);
+    op.run(ta1, tb0, tc1);
+    dg::load_ta(ta1, ap, ao6, ao7);
+    dg::load_tb(tb1, bp + 16, bo0, bo1, bo2, bo3);
+    op.run(ta0, tb0, tc2);
+    dg::load_ta(ta0, ap + 16, ao0, ao1);
+    op.run(ta1, tb0, tc3);
+    dg::load_ta(ta1, ap + 16, ao2, ao3);
+    ap += 16; bp += 32;
+    op.run(ta0, tb1, tc0);
+    dg::load_ta(ta0, ap, ao4, ao5);
+    op.run(ta1, tb1, tc1);
+    dg::load_ta(ta1, ap, ao6, ao7);
+    dg::load_tb(tb0, bp, bo0, bo1, bo2, bo3);
+    ap += 16;
+    op.run(ta0, tb1, tc2);
+    dg::load_ta(ta0, ap, ao0, ao1);
+    op.run(ta1, tb1, tc3);
+    dg::load_ta(ta1, ap, ao2, ao3);
+}
+op.run(ta0, tb0, tc0);
+dg::load_ta(ta0, ap, ao4, ao5);
+op.run(ta1, tb0, tc1);
+dg::load_ta(ta1, ap, ao6, ao7);
+dg::load_tb(tb1, bp + 16, bo0, bo1, bo2, bo3);
+op.run(ta0, tb0, tc2);
+dg::load_ta(ta0, ap + 16, ao0, ao1);
+op.run(ta1, tb0, tc3);
+dg::load_ta(ta1, ap + 16, ao2, ao3);
+ap += 16;
+op.run(ta0, tb1, tc0);
+dg::load_ta(ta0, ap, ao4, ao5);
+op.run(ta1, tb1, tc1);
+dg::load_ta(ta1, ap, ao6, ao7);
+op.run(ta0, tb1, tc2);
+op.run(ta1, tb1, tc3);
+if constexpr (ALIGN_M && ALIGN_N && (N % 4 == 0)) {
+    dg::store_tc16x32_aligned<T, N>(d0, tc0);
+    dg::store_tc16x32_aligned<T, N>(d0 + size_t(16) * N, tc1);
+    dg::store_tc16x32_aligned<T, N>(d0 + size_t(32) * N, tc2);
+    dg::store_tc16x32_aligned<T, N>(d0 + size_t(48) * N, tc3);
+} else {
+    dg::store_tc16x32<T, N, ALIGN_M, ALIGN_N>(d0, M, r0, c0, fc, tc0);
+    if (ALIGN_M || r0 + 16 < M) dg::store_tc16x32<T, N, ALIGN_M, ALIGN_N>(d0, M, r0 + 16, c0, fc, tc1);
+    if (ALIGN_M || r0 + 32 < M) dg::store_tc16x32<T, N, ALIGN_M, ALIGN_N>(d0, M, r0 + 32, c0, fc, tc2);
+    if (ALIGN_M || r0 + 48 < M) dg::store_tc16x32<T, N, ALIGN_M, ALIGN_N>(d0, M, r0 + 48, c0, fc, tc3);
+}
+"""#,
+        header: header, ensureRowContiguous: true)
+
+    /// Register-blocked `32x64` per-SG barrier-free ping-pong NAX GEMM (4x `16x32` MMAs per `a` load,
+    /// 2x activation reuse in registers, 0 B TG mem, 0 barriers, bit-exact K=16 accumulation order).
+    private static let ppFast32x64SGKernel = MLXFast.metalKernel(
+        name: "inkling2_prefill_gemm_pp32x64sg",
+        inputNames: ["x", "w"], outputNames: ["y"],
+        source: #"""
+const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+const int M = int(x_shape[0]);
+const int ty = (SWIZ > 0) ? ((int(threadgroup_position_in_grid.y) << SWIZ) + (int(threadgroup_position_in_grid.x) & ((1 << SWIZ) - 1))) : int(threadgroup_position_in_grid.y);
+const int tx = (SWIZ > 0) ? (int(threadgroup_position_in_grid.x) >> SWIZ) : int(threadgroup_position_in_grid.x);
+const int r0 = ty * (WM * 32) + (int(sg) / WN) * 32, c0 = tx * (WN * 64) + (int(sg) % WN) * 64;
+if (r0 >= M || c0 >= N) return;
+const short2 fc = dg::coord(lane);
+const device T* ap = ALIGN_M ? (x + size_t(r0 + int(fc.y)) * K + int(fc.x)) : (x + size_t(r0) * K + int(fc.x));
+const int ao0 = ALIGN_M ? 0 : (min(r0 + int(fc.y), M - 1) - r0) * K;
+const int ao1 = ALIGN_M ? 8 * K : (min(r0 + int(fc.y) + 8, M - 1) - r0) * K;
+const int ao2 = ALIGN_M ? 16 * K : (min(r0 + int(fc.y) + 16, M - 1) - r0) * K;
+const int ao3 = ALIGN_M ? 24 * K : (min(r0 + int(fc.y) + 24, M - 1) - r0) * K;
+const device T* bp = ALIGN_N ? (w + size_t(c0 + int(fc.y)) * K + int(fc.x)) : (w + size_t(c0) * K + int(fc.x));
+const int bo0 = ALIGN_N ? 0 : (min(c0 + int(fc.y), N - 1) - c0) * K;
+const int bo1 = ALIGN_N ? 8 * K : (min(c0 + int(fc.y) + 8, N - 1) - c0) * K;
+const int bo2 = ALIGN_N ? 16 * K : (min(c0 + int(fc.y) + 16, N - 1) - c0) * K;
+const int bo3 = ALIGN_N ? 24 * K : (min(c0 + int(fc.y) + 24, N - 1) - c0) * K;
+const int bo4 = ALIGN_N ? 32 * K : (min(c0 + int(fc.y) + 32, N - 1) - c0) * K;
+const int bo5 = ALIGN_N ? 40 * K : (min(c0 + int(fc.y) + 40, N - 1) - c0) * K;
+const int bo6 = ALIGN_N ? 48 * K : (min(c0 + int(fc.y) + 48, N - 1) - c0) * K;
+const int bo7 = ALIGN_N ? 56 * K : (min(c0 + int(fc.y) + 56, N - 1) - c0) * K;
+device T* const d0 = (ALIGN_M && ALIGN_N && (N % 4 == 0)) ? (y + size_t(r0 + int(fc.y)) * N + (c0 + int(fc.x))) : y;
+constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+    16, 32, 16, false, true, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+auto ta0 = op.template get_left_input_cooperative_tensor<T, T, float>();
+auto ta1 = op.template get_left_input_cooperative_tensor<T, T, float>();
+auto tb0 = op.template get_right_input_cooperative_tensor<T, T, float>();
+auto tb1 = op.template get_right_input_cooperative_tensor<T, T, float>();
+auto tc00 = op.template get_destination_cooperative_tensor<
+    metal::remove_addrspace_t<decltype(ta0)>, metal::remove_addrspace_t<decltype(tb0)>, float>();
+auto tc10 = op.template get_destination_cooperative_tensor<
+    metal::remove_addrspace_t<decltype(ta0)>, metal::remove_addrspace_t<decltype(tb0)>, float>();
+auto tc01 = op.template get_destination_cooperative_tensor<
+    metal::remove_addrspace_t<decltype(ta0)>, metal::remove_addrspace_t<decltype(tb0)>, float>();
+auto tc11 = op.template get_destination_cooperative_tensor<
+    metal::remove_addrspace_t<decltype(ta0)>, metal::remove_addrspace_t<decltype(tb0)>, float>();
+_Pragma("clang loop unroll(full)")
+for (short i = 0; i < 16; i++) { tc00[i] = 0.0f; tc10[i] = 0.0f; tc01[i] = 0.0f; tc11[i] = 0.0f; }
+dg::load_ta(ta0, ap, ao0, ao1);
+dg::load_ta(ta1, ap, ao2, ao3);
+dg::load_tb(tb0, bp, bo0, bo1, bo2, bo3);
+_Pragma("clang loop unroll(disable)")
+for (int k0 = 0; k0 < K - 16; k0 += 16) {
+    dg::load_tb(tb1, bp, bo4, bo5, bo6, bo7);
+    op.run(ta0, tb0, tc00);
+    op.run(ta1, tb0, tc10);
+    ap += 16; bp += 16;
+    dg::load_tb(tb0, bp, bo0, bo1, bo2, bo3);
+    op.run(ta0, tb1, tc01);
+    dg::load_ta(ta0, ap, ao0, ao1);
+    op.run(ta1, tb1, tc11);
+    dg::load_ta(ta1, ap, ao2, ao3);
+}
+dg::load_tb(tb1, bp, bo4, bo5, bo6, bo7);
+op.run(ta0, tb0, tc00);
+op.run(ta1, tb0, tc10);
+op.run(ta0, tb1, tc01);
+op.run(ta1, tb1, tc11);
+if constexpr (ALIGN_M && ALIGN_N && (N % 4 == 0)) {
+    dg::store_tc16x32_aligned<T, N>(d0, tc00);
+    dg::store_tc16x32_aligned<T, N>(d0 + size_t(16) * N, tc10);
+    dg::store_tc16x32_aligned<T, N>(d0 + 32, tc01);
+    dg::store_tc16x32_aligned<T, N>(d0 + size_t(16) * N + 32, tc11);
+} else {
+    dg::store_tc16x32<T, N, ALIGN_M, ALIGN_N>(d0, M, r0, c0, fc, tc00);
+    if (ALIGN_M || r0 + 16 < M) dg::store_tc16x32<T, N, ALIGN_M, ALIGN_N>(d0, M, r0 + 16, c0, fc, tc10);
+    if (ALIGN_N || c0 + 32 < N) {
+        dg::store_tc16x32<T, N, ALIGN_M, ALIGN_N>(d0, M, r0, c0 + 32, fc, tc01);
+        if (ALIGN_M || r0 + 16 < M) dg::store_tc16x32<T, N, ALIGN_M, ALIGN_N>(d0, M, r0 + 16, c0 + 32, fc, tc11);
+    }
+}
+"""#,
+        header: header, ensureRowContiguous: true)
+
     /// Ends with a newline: MLX appends the kernel signature right after it.
     static let header = #"""
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
@@ -1079,6 +1364,46 @@ inline void store_frag16x32(
             }
         }
     }
+}
+template <typename T, typename CT>
+__attribute__((always_inline)) inline void load_ta(thread CT& ta, const device T* base, int o0, int o1) {
+    const vec<T, 4> v0 = *(const device vec<T, 4>*)(base + o0);
+    const vec<T, 4> v1 = *(const device vec<T, 4>*)(base + o1);
+    ta[0] = v0[0]; ta[1] = v0[1]; ta[2] = v0[2]; ta[3] = v0[3];
+    ta[4] = v1[0]; ta[5] = v1[1]; ta[6] = v1[2]; ta[7] = v1[3];
+}
+template <typename T, typename CT>
+__attribute__((always_inline)) inline void load_tb(thread CT& tb, const device T* base, int o0, int o1, int o2, int o3) {
+    const vec<T, 4> v0 = *(const device vec<T, 4>*)(base + o0);
+    const vec<T, 4> v1 = *(const device vec<T, 4>*)(base + o1);
+    const vec<T, 4> v2 = *(const device vec<T, 4>*)(base + o2);
+    const vec<T, 4> v3 = *(const device vec<T, 4>*)(base + o3);
+    tb[0] = v0[0]; tb[1] = v0[1]; tb[2] = v0[2]; tb[3] = v0[3];
+    tb[4] = v1[0]; tb[5] = v1[1]; tb[6] = v1[2]; tb[7] = v1[3];
+    tb[8] = v2[0]; tb[9] = v2[1]; tb[10] = v2[2]; tb[11] = v2[3];
+    tb[12] = v3[0]; tb[13] = v3[1]; tb[14] = v3[2]; tb[15] = v3[3];
+}
+template <typename T, int N, typename CT>
+__attribute__((always_inline)) inline void store_tc16x32_aligned(device T* d0, thread const CT& tc) {
+    vec<T, 4> o0, o1, o2, o3;
+    o0[0] = static_cast<T>(tc[0]);  o0[1] = static_cast<T>(tc[1]);  o0[2] = static_cast<T>(tc[2]);  o0[3] = static_cast<T>(tc[3]);
+    o1[0] = static_cast<T>(tc[8]);  o1[1] = static_cast<T>(tc[9]);  o1[2] = static_cast<T>(tc[10]); o1[3] = static_cast<T>(tc[11]);
+    *(device vec<T, 4>*)(d0) = o0;
+    *(device vec<T, 4>*)(d0 + 16) = o1;
+    device T* d1 = d0 + size_t(8) * N;
+    o2[0] = static_cast<T>(tc[4]);  o2[1] = static_cast<T>(tc[5]);  o2[2] = static_cast<T>(tc[6]);  o2[3] = static_cast<T>(tc[7]);
+    o3[0] = static_cast<T>(tc[12]); o3[1] = static_cast<T>(tc[13]); o3[2] = static_cast<T>(tc[14]); o3[3] = static_cast<T>(tc[15]);
+    *(device vec<T, 4>*)(d1) = o2;
+    *(device vec<T, 4>*)(d1 + 16) = o3;
+}
+template <typename T, int N, bool ALIGN_M, bool ALIGN_N, typename CT>
+__attribute__((always_inline)) inline void store_tc16x32(device T* y, int M, int r0, int c0, short2 fc, thread const CT& tc) {
+    vec<float, 8> c0f, c1f;
+    c0f[0] = tc[0]; c0f[1] = tc[1]; c0f[2] = tc[2]; c0f[3] = tc[3];
+    c0f[4] = tc[4]; c0f[5] = tc[5]; c0f[6] = tc[6]; c0f[7] = tc[7];
+    c1f[0] = tc[8]; c1f[1] = tc[9]; c1f[2] = tc[10]; c1f[3] = tc[11];
+    c1f[4] = tc[12]; c1f[5] = tc[13]; c1f[6] = tc[14]; c1f[7] = tc[15];
+    store_frag16x32<T, N, ALIGN_M, ALIGN_N>(y, M, r0, c0, fc, c0f, c1f);
 }
 }  // namespace dg
 

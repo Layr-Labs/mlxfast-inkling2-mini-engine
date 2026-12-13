@@ -35,6 +35,11 @@ extension Inkling2Kernels {
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_GATE_TAIL_COALESCED"] != "0"
     /// Threadgroup size of the fused `gate_tail_flat` kernel (`NN = 3`: 256 -> 54 TGs vs 108 TGs at 128).
     static let gateTailFlatThreads = 256
+    /// `DARKBLOOM_INKLING2_SLC_MOE_WAVES_MX=0` disables 2-wave MoE SLC prefetch on MXFP8 layers (L20-23).
+    static let slcMoeWavesMxEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SLC_MOE_WAVES_MX"]?.lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
 
     fileprivate final class LayerConstants: @unchecked Sendable {
         private let lock = NSLock()
@@ -4609,8 +4614,10 @@ extension Inkling2Kernels {
                     moeTouchW, experts: prep.gateUp.experts, predIds: prediction.ids,
                     predLiveRows: prediction.liveRows, orderDep: dep, startKB: startKB, spanKB: spanKB)
             }
+            let waveFormatOk = (prep.gateUp.format == .nvfp4 && moeTouchW.nbytes == 128 * 2304 * 1152)
+                || (slcMoeWavesMxEnabled && prep.gateUp.format == .mxfp8 && moeTouchW.nbytes == 128 * 2304 * 2304)
             let waves = (b == 1 && ((rows == 3 && canPackPlan) || rows == 4) && mlpGate != nil && msg != nil
-                && prep.gateUp.format == .nvfp4 && moeTouchW.nbytes == 128 * 2304 * 1152)
+                && waveFormatOk)
                 ? Inkling2BytesProjection.expertTouchWaves : 1
             if waves == 1 { moeSlcDep = touch(residual, 0, 1024) }
             if let mlpGate, let msg {

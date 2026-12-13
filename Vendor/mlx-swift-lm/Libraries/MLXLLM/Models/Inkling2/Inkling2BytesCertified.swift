@@ -87,9 +87,64 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         let scales3: MLXArray
         let rowScale3: MLXArray
     }
+    struct ShortlistNax4D {
+        let list: MLXArray
+        let pack4d: MLXArray
+        let rowScale: MLXArray
+        let wBar: MLXArray
+        let sg: Int
+    }
+    enum DSparkShortlistWeights {
+        case q3(ShortlistQ3)
+        case nax4d(ShortlistNax4D)
+        var list: MLXArray {
+            switch self {
+            case .q3(let q): return q.list
+            case .nax4d(let n): return n.list
+            }
+        }
+    }
+    private enum DSparkShortlistNaxMode {
+        case off
+        case auto
+        case force
+    }
+    /// Env kill-switch (`DARKBLOOM_INKLING2_DSPARK_SHORTLIST_NAX`: `0`/`false`/`off` disables;
+    /// `force` forces on any NAX-capable GPU; default auto-races on `applegpu_g17s` / `*17s`).
+    private static let dsparkShortlistNaxMode: DSparkShortlistNaxMode = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_SHORTLIST_NAX"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+            !raw.isEmpty
+        else { return .auto }
+        if ["0", "false", "off", "no"].contains(raw) { return .off }
+        if raw == "force" { return .force }
+        return .auto
+    }()
+    private static let dsparkShortlistNaxEligible: Bool = {
+        #if os(macOS)
+        guard #available(macOS 26.2, *), Inkling2PagedAttention.neuralAcceleratorsAvailable,
+            Device.defaultDevice().deviceType == .gpu
+        else { return false }
+        switch dsparkShortlistNaxMode {
+        case .off: return false
+        case .force: return true
+        case .auto: return GPU.deviceInfo().architecture.hasSuffix("17s")
+        }
+        #else
+        return false
+        #endif
+    }()
+    /// Optional NAX shortlist simdgroups/TG override (`DARKBLOOM_INKLING2_DSPARK_SHORTLIST_NAX_SG=2|4|8`).
+    private static let dsparkShortlistNaxSGOverride: Int? = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_SHORTLIST_NAX_SG"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+            let v = Int(raw), v == 2 || v == 4 || v == 8
+        else { return nil }
+        return v
+    }()
     private let shortlistQ4Lock = NSLock()
     private var cachedShortlistQ4: ShortlistQ4?
-    private var cachedShortlistQ3: ShortlistQ3?
+    private var cachedShortlist: DSparkShortlistWeights?
     private static let dsparkQ4Enabled: Bool = {
         let raw = ProcessInfo.processInfo.environment["INKLING2_CERTIFIED_DSPARK_Q4"]?.lowercased()
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
@@ -3670,6 +3725,198 @@ dst[lane]=iw;
         #endif
     }
 
+    /// Load-time GPU packer for shortlist-only 3.00-bpw H256 + 4D-SignSym-K256 NAX (`52.3 MB`
+    /// for 60,274 rows: `[M_pad/32, K/64, 48] uint4` 12-bit signed-LUT pack + `[M_pad]` FP32 rowScale).
+    private static let dsparkBuildShortlistNaxKernel = MLXFast.metalKernel(
+        name: "inkling2_dspark_build_shortlist_nax",
+        inputNames: ["w", "list", "wBar"],
+        outputNames: ["pack4d", "rowScale"],
+        source: """
+const uint n32=threadgroup_position_in_grid.x, tid=thread_index_in_threadgroup, sg=simdgroup_index_in_threadgroup, lane=thread_index_in_simdgroup, row0=n32*32u;
+constexpr uint nb256=uint(K)>>8u, nblk=uint(K)>>6u;
+constexpr auto desc=matmul2d_descriptor(8,32,64,false,true,true,matmul2d_descriptor::mode::multiply_accumulate);
+matmul2d<desc,execution_simdgroup> op; auto wCT=op.get_right_input_cooperative_tensor<half,half,float>();
+threadgroup half4 tgLut[256]; threadgroup float tgN2[256];
+threadgroup ushort tgCode[32][64]; threadgroup float tgSc[32]; threadgroup uint tgBad[32], tgSrc[32];
+{ half4 l0=as_type<half4>(INK2_4D_LUT[tid]), l1=as_type<half4>(INK2_4D_LUT[tid+128u]);
+  tgLut[tid]=l0; tgN2[tid]=0.5f*dot(float4(l0),float4(l0));
+  tgLut[tid+128u]=l1; tgN2[tid+128u]=0.5f*dot(float4(l1),float4(l1));
+  if (tid<32u) { uint myR=row0+tid; tgSrc[tid]=(myR<uint(N))?list[myR]:0u; } }
+TGB;
+const device float4* wb4=(const device float4*)wBar;
+for (uint rr=0u;rr<8u;++rr) {
+  uint rLoc=sg*8u+rr, myR=row0+rLoc; float ss=0.0f; uint bad=0u;
+  if (myR<uint(N)) {
+    const device uint4* rw4=(const device uint4*)(w+ulong(tgSrc[rLoc])*uint(K));
+    for (uint b=0u;b<nb256;++b) {
+      uint k8=b*32u+lane; float4 f0,f1; ink2_u4_bf16(rw4[k8],f0,f1);
+      if (any(isnan(f0))||any(isinf(f0))||any(isnan(f1))||any(isinf(f1))) bad=1u;
+      float4 d0=f0-wb4[k8*2u], d1=f1-wb4[k8*2u+1u]; ss+=dot(d0,d0)+dot(d1,d1);
+    }
+    ss=simd_sum(ss); bad=simd_or(bad);
+  }
+  if (lane==0u) {
+    tgBad[rLoc]=bad;
+    if (myR<uint(N)&&bad==0u&&ss>0.0f&&isfinite(ss)) { float sc=max(sqrt(ss/float(K)),1e-6f); tgSc[rLoc]=isfinite(sc)?sc:0.0f; }
+    else tgSc[rLoc]=0.0f;
+  }
+}
+TGB;
+device uint4* dstBase=(device uint4*)pack4d+ulong(n32)*(ulong(nblk)*48ul);
+for (uint b=0u;b<nb256;++b) {
+  uint k8=b*32u+lane, k0=k8*8u; float4 wb0=wb4[k8*2u], wb1=wb4[k8*2u+1u], rs0=ink2_rsgn4(k0), rs1=ink2_rsgn4(k0+4u);
+  for (uint rr=0u;rr<8u;++rr) {
+    uint rLoc=sg*8u+rr, myR=row0+rLoc;
+    if (myR<uint(N)&&tgBad[rLoc]==0u) {
+      float4 f0,f1; ink2_u4_bf16(((const device uint4*)(w+ulong(tgSrc[rLoc])*uint(K)))[k8],f0,f1);
+      float4 c0=(f0-wb0)*rs0, c1=(f1-wb1)*rs1;
+      float v[8]={c0.x,c0.y,c0.z,c0.w,c1.x,c1.y,c1.z,c1.w}; ink2_fwht256(v,lane);
+      float sc=tgSc[rLoc], inv=(sc>0.0f)?(1.0f/sc):0.0f;
+      #pragma unroll
+      for (uint p=0u;p<2u;++p) {
+        float4 vf(v[p*4u],v[p*4u+1u],v[p*4u+2u],v[p*4u+3u]);
+        uint sb=(vf.x<0.0f?1u:0u)|(vf.y<0.0f?2u:0u)|(vf.z<0.0f?4u:0u)|(vf.w<0.0f?8u:0u);
+        float4 af=fabs(vf)*inv; uint bc=0u; float bs=-INFINITY;
+        if (sc>0.0f) for (uint ci=0u;ci<256u;++ci) { float s4=dot(af,float4(tgLut[ci]))-tgN2[ci]; if (s4>bs) { bs=s4; bc=ci; } }
+        tgCode[rLoc][lane*2u+p]=ushort((bc<<4u)|sb);
+      }
+    } else { tgCode[rLoc][lane*2u]=0u; tgCode[rLoc][lane*2u+1u]=0u; }
+  }
+  TGB;
+  uint g=b*4u+sg;
+  uint4 iw=uint4(0u); uint2 tail=uint2(0u);
+  #pragma unroll
+  for (ushort t=0u;t<4u;++t) {
+    auto i0=wCT.get_multidimensional_index(ushort(t*16u+0u));
+    auto i1=wCT.get_multidimensional_index(ushort(t*16u+4u));
+    auto i2=wCT.get_multidimensional_index(ushort(t*16u+8u));
+    auto i3=wCT.get_multidimensional_index(ushort(t*16u+12u));
+    uint a=uint(tgCode[uint(i0[1])][sg*16u+(uint(i0[0])>>2u)]);
+    uint b1=uint(tgCode[uint(i1[1])][sg*16u+(uint(i1[0])>>2u)]);
+    uint c=uint(tgCode[uint(i2[1])][sg*16u+(uint(i2[0])>>2u)]);
+    uint d=uint(tgCode[uint(i3[1])][sg*16u+(uint(i3[0])>>2u)]);
+    iw[t]=a|(b1<<12u)|((d&0xFFu)<<24u);
+    tail[t>>1u]|=(c|((d>>8u)<<12u))<<((t&1u)*16u);
+  }
+  device uint4* dstG=dstBase+g*48u;
+  dstG[lane]=iw; ((device uint2*)(dstG+32u))[lane]=tail;
+  TGB;
+}
+if (tid<32u) {
+  uint myR=row0+tid; bool ok=(myR<uint(N))&&(tgBad[tid]==0u);
+  rowScale[myR]=ok?tgSc[tid]:0.0f;
+}
+""", header: naxH256Header)
+
+    /// Orthonormal FWHT-256 + power-of-2 FP16 input prep for DSpark NAX shortlist GEMV (`8` TGs, `< 4 us`).
+    private static let dsparkShortlistNaxPrepKernel = MLXFast.metalKernel(
+        name: "inkling2_dspark_shortlist_nax_prep",
+        inputNames: ["x", "wBar"],
+        outputNames: ["xHalf", "xMeta"],
+        source: """
+threadgroup float tgX[K], smP[8], smW[8]; threadgroup uint smB[8];
+const uint r=threadgroup_position_in_grid.x, tid=thread_index_in_threadgroup, sg=simdgroup_index_in_threadgroup, lane=thread_index_in_simdgroup;
+const uint R=uint(x_shape[0]);
+device half4* xhOut=(device half4*)(xHalf+size_t(r)*uint(K));
+if (r>=R) {
+  for (uint i=tid;i<uint(K/4);i+=256u) xhOut[i]=half4(0.0h);
+  if (tid<2u) xMeta[r*2u+tid]=0.0f;
+  return;
+}
+const device uint4* row4=(const device uint4*)(x+size_t(r)*uint(K));
+const device float4* wb4=(const device float4*)wBar;
+constexpr uint nb256=uint(K)>>8u; float pk=0.0f, wbD=0.0f; uint bad=0u;
+for (uint b=sg;b<nb256;b+=8u) {
+  uint k8=b*32u+lane, k0=k8*8u; float4 a0,a1; ink2_u4_bf16(row4[k8],a0,a1);
+  if (any(isnan(a0))||any(isinf(a0))||any(fabs(a0)>1e30f)||any(isnan(a1))||any(isinf(a1))||any(fabs(a1)>1e30f)) bad=1u;
+  wbD+=dot(a0,wb4[k8*2u])+dot(a1,wb4[k8*2u+1u]);
+  float4 c0=a0*ink2_rsgn4(k0), c1=a1*ink2_rsgn4(k0+4u);
+  float v[8]={c0.x,c0.y,c0.z,c0.w,c1.x,c1.y,c1.z,c1.w}; ink2_fwht256(v,lane);
+  for (int j=0;j<8;++j) { tgX[k0+uint(j)]=v[j]; pk=max(pk,fabs(v[j])); }
+}
+pk=simd_max(pk); wbD=simd_sum(wbD); bad=simd_or(bad);
+if (lane==0u) { smP[sg]=pk; smW[sg]=wbD; smB[sg]=bad; }
+TGB;
+if (sg==0u) {
+  float p=simd_max(lane<8u?smP[lane]:0.0f), wS=simd_sum(lane<8u?smW[lane]:0.0f);
+  uint b=simd_or(lane<8u?smB[lane]:0u);
+  if (lane==0u) { smP[0]=p; smW[0]=wS; smB[0]=(b||!isfinite(wS)||!isfinite(p))?1u:0u; }
+}
+TGB;
+if (smB[0]!=0u) {
+  for (uint i=tid;i<uint(K/4);i+=256u) xhOut[i]=half4(0.0h);
+  if (tid==0u) { xMeta[r*2u]=0.0f; xMeta[r*2u+1u]=NAN; }
+  return;
+}
+float peak=smP[0], xSc=1.0f, invSc=1.0f;
+if (peak>0.0f) { int ep=0; frexp(peak,ep); xSc=ldexp(1.0f,ep-6); invSc=ldexp(1.0f,6-ep); }
+for (uint i=tid;i<uint(K/4);i+=256u) {
+  float4 sf=float4(tgX[i*4u],tgX[i*4u+1u],tgX[i*4u+2u],tgX[i*4u+3u])*invSc;
+  xhOut[i]=half4(sf);
+}
+if (tid==0u) { xMeta[r*2u]=xSc; xMeta[r*2u+1u]=smW[0]; }
+""", header: naxH256Header)
+
+    /// Pure branchless Metal 4.0 NAX `matmul2d(8, 32, 64)` DSpark shortlist base unembed (`R = 1...8`,
+    /// `3.00 bpw` 4D-SignSym-K256 via `INK2_SIGNED4D`, 0 B TG mem, zero atomics/bounds overhead).
+    private static let dsparkShortlistNaxGemvKernel = MLXFast.metalKernel(
+        name: "inkling2_dspark_shortlist_nax_gemv",
+        inputNames: ["pack4d", "rowScale", "xHalf", "xMeta"],
+        outputNames: ["out"],
+        source: """
+constexpr uint nblk=uint(K)>>6u, totalN32=(uint(N)+31u)>>5u;
+const uint n32=threadgroup_position_in_grid.x*uint(SG)+simdgroup_index_in_threadgroup;
+if (n32>=totalN32) return;
+const uint lane=thread_index_in_simdgroup, row0=n32*32u;
+tensor<device half,dextents<int,2>,tensor_inline> tX(const_cast<device half*>(xHalf),dextents<int,2>(K,8));
+constexpr auto desc=matmul2d_descriptor(8,32,64,false,true,true,matmul2d_descriptor::mode::multiply_accumulate);
+matmul2d<desc,execution_simdgroup> op;
+auto wCT=op.get_right_input_cooperative_tensor<half,half,float>();
+auto cT=op.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(tX)>,metal::remove_addrspace_t<decltype(wCT)>,float>();
+for (ushort i=0;i<cT.get_capacity();++i) if (cT.is_valid_element(i)) cT[i]=0.0f;
+const device uint4* rw=(const device uint4*)pack4d+ulong(n32)*(ulong(nblk)*48ul);
+uint4 idx4=rw[lane]; uint2 sgn2=((const device uint2*)(rw+32u))[lane];
+#pragma clang loop unroll(disable)
+for (uint g=0u;g<nblk;++g) {
+  uint4 ni; uint2 ns;
+  if (g+1u<nblk) { const device uint4* nrg=rw+(g+1u)*48u; ni=nrg[lane]; ns=((const device uint2*)(nrg+32u))[lane]; }
+  #define U4D_CT(W,S,B) { half4 h0,h1,h2,h3; ink2_u4d((W),(S),h0,h1,h2,h3); \
+    wCT[(B)+0]=h0.x; wCT[(B)+1]=h0.y; wCT[(B)+2]=h0.z; wCT[(B)+3]=h0.w; \
+    wCT[(B)+4]=h1.x; wCT[(B)+5]=h1.y; wCT[(B)+6]=h1.z; wCT[(B)+7]=h1.w; \
+    wCT[(B)+8]=h2.x; wCT[(B)+9]=h2.y; wCT[(B)+10]=h2.z; wCT[(B)+11]=h2.w; \
+    wCT[(B)+12]=h3.x; wCT[(B)+13]=h3.y; wCT[(B)+14]=h3.z; wCT[(B)+15]=h3.w; }
+  U4D_CT(idx4.x,sgn2.x,0); U4D_CT(idx4.y,sgn2.x>>16u,16); U4D_CT(idx4.z,sgn2.y,32); U4D_CT(idx4.w,sgn2.y>>16u,48);
+  #undef U4D_CT
+  auto sX=tX.slice<64,8>(int(g*64u),0); op.run(sX,wCT,cT);
+  if (g+1u<nblk) { idx4=ni; sgn2=ns; }
+}
+const auto c0=cT.get_multidimensional_index(ushort(0));
+const uint myM=uint(c0[1]);
+if (myM<uint(R_CONST)) {
+  const uint myN0=uint(c0[0]), myN1=uint(cT.get_multidimensional_index(ushort(8))[0]);
+  const float xSc=xMeta[myM*2u], wb=xMeta[myM*2u+1u];
+  device bfloat* outRow=out+size_t(myM)*uint(N);
+  #define EMIT4(NOFF,COFF) { \
+    const uint rB=row0+(NOFF); \
+    const float4 rsc=*((const device float4*)(rowScale+rB)); \
+    const bfloat b0=static_cast<bfloat>(fma(cT[(COFF)+0u]*xSc,rsc.x,wb)); \
+    const bfloat b1=static_cast<bfloat>(fma(cT[(COFF)+1u]*xSc,rsc.y,wb)); \
+    const bfloat b2=static_cast<bfloat>(fma(cT[(COFF)+2u]*xSc,rsc.z,wb)); \
+    const bfloat b3=static_cast<bfloat>(fma(cT[(COFF)+3u]*xSc,rsc.w,wb)); \
+    if constexpr ((uint(N)&3u)==0u) { \
+      if (rB+3u<uint(N)) *((device ushort4*)(outRow+rB))=ushort4(as_type<ushort>(b0),as_type<ushort>(b1),as_type<ushort>(b2),as_type<ushort>(b3)); \
+    } else if constexpr ((uint(N)&1u)==0u) { \
+      if (rB+3u<uint(N)) { *((device ushort2*)(outRow+rB))=ushort2(as_type<ushort>(b0),as_type<ushort>(b1)); *((device ushort2*)(outRow+rB+2u))=ushort2(as_type<ushort>(b2),as_type<ushort>(b3)); } \
+      else if (rB+1u<uint(N)) *((device ushort2*)(outRow+rB))=ushort2(as_type<ushort>(b0),as_type<ushort>(b1)); \
+    } else { \
+      if (rB<uint(N)) outRow[rB]=b0; if (rB+1u<uint(N)) outRow[rB+1u]=b1; if (rB+2u<uint(N)) outRow[rB+2u]=b2; if (rB+3u<uint(N)) outRow[rB+3u]=b3; \
+    } \
+  }
+  EMIT4(myN0,0u); EMIT4(myN1,8u);
+  #undef EMIT4
+}
+""", header: naxSignedStageHeader)
+
 
 
     /// Fused Stage 1.5+2 for `H256 + 4D-SignSym`: exact `j*` tau tightening (`UNR=6`, `SPEC_SEARCH`,
@@ -5036,30 +5283,196 @@ for (int c=int(tid);c<lr;c+=NT) {
         }
     }
 
-    /// Caches (by list identity) a GPU-packed 3-bit LM8-g32-s4 slice of `list` rows directly from
-    /// `self.weight` (`58.2 MB` for 64,370 rows, `-18.5 MB/r` DRAM vs Q4).
-    private func shortlistQ3(for list: MLXArray) -> ShortlistQ3 {
+    /// Packs a GPU 3-bit LM8-g32-s4 slice of `list` rows directly from `self.weight`.
+    private func buildShortlistQ3(for list: MLXArray) -> ShortlistQ3 {
+        let n = list.dim(0), blks = (n + 3) / 4, ni = columns / 256
+        let tgs = (blks + 3) / 4
+        let out = Self.packShortlistQ3Kernel(
+            [weight, list],
+            template: [("K", columns), ("N", n)],
+            grid: (tgs * 128, 1, 1), threadGroup: (128, 1, 1),
+            outputShapes: [[blks, ni * 96], [blks, ni * 4], [blks, 4]],
+            outputDTypes: [.uint32, .uint32, .float32])
+        eval(out[0], out[1], out[2])
+        return ShortlistQ3(list: list, codes3: out[0], scales3: out[1], rowScale3: out[2])
+    }
+
+    /// Packs a GPU 3.00-bpw H256 + 4D-SignSym-K256 NAX slice of `list` rows directly from `self.weight`.
+    private func buildShortlistNax4D(for list: MLXArray, sg: Int) -> ShortlistNax4D {
+        let n = list.dim(0), k = columns, nblk = k / 64, vPad32 = (n + 31) & ~31, numN32 = vPad32 / 32
+        let wBar: MLXArray
+        if let existing = naxWBar {
+            wBar = existing
+        } else {
+            let meanW = weight.asType(.float32).mean(axis: 0)
+            eval(meanW)
+            wBar = meanW
+        }
+        let out = Self.dsparkBuildShortlistNaxKernel(
+            [weight, list, wBar],
+            template: [("N", n), ("K", k)],
+            grid: (numN32 * 128, 1, 1), threadGroup: (128, 1, 1),
+            outputShapes: [[numN32, nblk, 192], [vPad32]],
+            outputDTypes: [.uint32, .float32])
+        eval(out[0], out[1])
+        return ShortlistNax4D(list: list, pack4d: out[0], rowScale: out[1], wBar: wBar, sg: sg)
+    }
+
+    /// Boot-time numerical sanity check + 6-pair ABBA self-race at `R = 3` (`ShortlistNax4D` vs `ShortlistQ3`).
+    private func chooseDSparkShortlistNax(for list: MLXArray, q3: ShortlistQ3) -> ShortlistNax4D? {
+        #if os(macOS)
+        let n = list.dim(0), k = columns
+        guard #available(macOS 26.2, *), Self.dsparkShortlistNaxEligible,
+            k % 256 == 0, k <= 4096, n > 0
+        else { return nil }
+        let forced = Self.dsparkShortlistNaxMode == .force
+        if !forced {
+            guard n >= 1024, !Self.censusEnabled else { return nil }
+        }
+        let gpu = GPU.deviceInfo()
+        let vPad32 = (n + 31) & ~31
+        let estBytes = (vPad32 / 32) * (k / 64) * 768 + vPad32 * 4
+        let limit = min(Int(clamping: gpu.maxRecommendedWorkingSetSize), Memory.memoryLimit)
+        guard gpu.maxBufferSize >= estBytes, Memory.activeMemory + estBytes + (256 << 20) < limit
+        else { return nil }
+
+        func now() -> UInt64 { DispatchTime.now().uptimeNanoseconds }
+        let start = now()
+        func inBudget() -> Bool { now() - start < 2_000_000_000 }
+
+        let initialSG = Self.dsparkShortlistNaxSGOverride ?? 4
+        var candidate = buildShortlistNax4D(for: list, sg: initialSG)
+        guard inBudget() else { return nil }
+
+        // Numerical sanity gate at R = 3 against ShortlistQ3: finite, correlation > 0.95, scale & mean match.
+        let probe = MLXRandom.normal([3, k], key: MLXRandom.key(UInt64(0xD5A4_0003))).asType(.bfloat16)
+        eval(probe)
+        let yQ3 = dsparkShortlistQ3Logits(probe, weights: q3)
+        let yNax = dsparkShortlistNaxLogits(probe, weights: candidate)
+        eval(yQ3, yNax)
+        guard yNax.shape == [3, n], yNax.dtype == .bfloat16, yQ3.shape == [3, n] else { return nil }
+        let a = yNax.asType(.float32).asArray(Float.self)
+        let b = yQ3.asType(.float32).asArray(Float.self)
+        guard a.count == 3 * n, b.count == 3 * n else { return nil }
+        for r in 0 ..< 3 {
+            let base = r * n
+            var sumA = 0.0, sumB = 0.0
+            for j in 0 ..< n {
+                let va = a[base + j], vb = b[base + j]
+                guard va.isFinite, vb.isFinite else { return nil }
+                sumA += Double(va); sumB += Double(vb)
+            }
+            let meanA = sumA / Double(n), meanB = sumB / Double(n)
+            var varA = 0.0, varB = 0.0, cov = 0.0
+            for j in 0 ..< n {
+                let da = Double(a[base + j]) - meanA, db = Double(b[base + j]) - meanB
+                varA += da * da; varB += db * db; cov += da * db
+            }
+            if varB <= 1e-12 {
+                guard varA <= 1e-8, Swift.abs(meanA - meanB) <= 1e-2 else { return nil }
+            } else {
+                guard varA > 0 else { return nil }
+                let stdA = varA.squareRoot(), stdB = varB.squareRoot()
+                let corr = cov / (stdA * stdB)
+                let scaleRatio = stdA / stdB
+                let rmsB = (varB / Double(n)).squareRoot()
+                guard corr > 0.95, scaleRatio > 0.75, scaleRatio < 1.33,
+                    Swift.abs(meanA - meanB) <= 0.35 * rmsB + 1e-2
+                else { return nil }
+            }
+        }
+        if forced { return candidate }
+        guard inBudget() else { return nil }
+
+        func timeNax(_ w: ShortlistNax4D) -> Double {
+            let t0 = now()
+            let out = dsparkShortlistNaxLogits(probe, weights: w)
+            eval(out)
+            return Double(now() - t0)
+        }
+        func timeQ3() -> Double {
+            let t0 = now()
+            let out = dsparkShortlistQ3Logits(probe, weights: q3)
+            eval(out)
+            return Double(now() - t0)
+        }
+
+        // Quick 3-pair ABBA SG micro-tune (SG=4 vs SG=2) when SG override is unset.
+        if Self.dsparkShortlistNaxSGOverride == nil, inBudget() {
+            let alt = ShortlistNax4D(
+                list: candidate.list, pack4d: candidate.pack4d, rowScale: candidate.rowScale,
+                wBar: candidate.wBar, sg: 2)
+            _ = timeNax(alt)
+            var altWins = 0
+            var altRatios: [Double] = []
+            for pair in 0 ..< 3 {
+                guard inBudget() else { break }
+                let altFirst = (pair % 2 == 1)
+                let t0 = altFirst ? timeNax(alt) : timeNax(candidate)
+                let t1 = altFirst ? timeNax(candidate) : timeNax(alt)
+                let t2 = altFirst ? timeNax(candidate) : timeNax(alt)
+                let t3 = altFirst ? timeNax(alt) : timeNax(candidate)
+                let baseSum = altFirst ? (t1 + t2) : (t0 + t3)
+                let altSum = altFirst ? (t0 + t3) : (t1 + t2)
+                guard baseSum > 0, altSum > 0 else { break }
+                let ratio = altSum / baseSum
+                altRatios.append(ratio)
+                if altSum < baseSum { altWins += 1 }
+            }
+            if altRatios.count == 3, altWins >= 2, altRatios.sorted()[1] < 0.98 {
+                candidate = alt
+            }
+        }
+
+        // 6-pair ABBA self-race at R = 3 (`ShortlistNax4D` [prep+gemm] vs `ShortlistQ3`):
+        // adopt NAX only if wins >= 5 AND medianRatio <= 0.97 (zero regression guarantee).
+        var wins = 0
+        var ratios: [Double] = []
+        ratios.reserveCapacity(6)
+        for pair in 0 ..< 6 {
+            guard inBudget() else { return nil }
+            let q3First = (pair % 2 == 0)
+            let t0 = q3First ? timeQ3() : timeNax(candidate)
+            let t1 = q3First ? timeNax(candidate) : timeQ3()
+            let t2 = q3First ? timeNax(candidate) : timeQ3()
+            let t3 = q3First ? timeQ3() : timeNax(candidate)
+            let q3Sum = q3First ? (t0 + t3) : (t1 + t2)
+            let naxSum = q3First ? (t1 + t2) : (t0 + t3)
+            guard q3Sum > 0, naxSum > 0 else { return nil }
+            ratios.append(naxSum / q3Sum)
+            if naxSum < q3Sum { wins += 1 }
+        }
+        guard ratios.count == 6 else { return nil }
+        let sorted = ratios.sorted()
+        let medianRatio = 0.5 * (sorted[2] + sorted[3])
+        return (wins >= 5 && medianRatio <= 0.97) ? candidate : nil
+        #else
+        return nil
+        #endif
+    }
+
+    /// Caches (by list identity) the winning shortlist unembed weights (`ShortlistNax4D` on M5 Max
+    /// when sanity + 6-pair ABBA self-race win, dropping `ShortlistQ3` to save 2.2 MB wired RAM;
+    /// otherwise `ShortlistQ3`).
+    private func dsparkShortlist(for list: MLXArray) -> DSparkShortlistWeights {
         shortlistQ4Lock.withLock {
-            if let c = cachedShortlistQ3, c.list === list { return c }
-            let n = list.dim(0), blks = (n + 3) / 4, ni = columns / 256
-            let tgs = (blks + 3) / 4
-            let out = Self.packShortlistQ3Kernel(
-                [weight, list],
-                template: [("K", columns), ("N", n)],
-                grid: (tgs * 128, 1, 1), threadGroup: (128, 1, 1),
-                outputShapes: [[blks, ni * 96], [blks, ni * 4], [blks, 4]],
-                outputDTypes: [.uint32, .uint32, .float32])
-            eval(out[0], out[1], out[2])
-            let built = ShortlistQ3(list: list, codes3: out[0], scales3: out[1], rowScale3: out[2])
-            cachedShortlistQ3 = built
-            return built
+            if let c = cachedShortlist, c.list === list { return c }
+            let q3 = buildShortlistQ3(for: list)
+            let chosen: DSparkShortlistWeights
+            if let nax = chooseDSparkShortlistNax(for: list, q3: q3) {
+                chosen = .nax4d(nax)
+            } else {
+                chosen = .q3(q3)
+            }
+            cachedShortlist = chosen
+            return chosen
         }
     }
 
-    func prepareDSparkShortlistQ3(bits: Int, list: MLXArray) -> ShortlistQ3? {
+    func prepareDSparkShortlist(bits: Int, list: MLXArray) -> DSparkShortlistWeights? {
         guard bits != 8, Self.dsparkQ4Enabled, Self.dsparkShortlistBits == 3, columns % 256 == 0
         else { return nil }
-        return shortlistQ3(for: list)
+        return dsparkShortlist(for: list)
     }
 
     private static let shortlistTouchKernel = MLXFast.metalKernel(
@@ -5093,18 +5506,31 @@ for (int c=int(tid);c<lr;c+=NT) {
         """, ensureRowContiguous: false)
 
     static func touchDSparkShortlist(
-        _ weights: ShortlistQ3, after down: MLXArray
+        _ weights: DSparkShortlistWeights, after down: MLXArray
     ) -> MLXArray {
         let totalVecs = 512 * 1024 / 16
-        // Each Q3 block has 24 code vectors per scale vector.
-        let scaleVecs = min(weights.scales3.nbytes / 16, totalVecs / 25)
-        let codeVecs = min(weights.codes3.nbytes / 16, totalVecs - scaleVecs)
-        return Self.launchCache.launch(LaunchKey(kind: 14, a: codeVecs, b: scaleVecs, c: 0, d: 0)) {
-            Self.shortlistTouchKernel.prepare(
-                template: [("CODE_VECS", codeVecs), ("SCALE_VECS", scaleVecs)],
-                grid: (16 * 256, 1, 1), threadGroup: (256, 1, 1),
-                outputShapes: [[16 * 8]], outputDTypes: [.uint32])
-        }([weights.codes3, weights.scales3, down])[0]
+        switch weights {
+        case .q3(let q3):
+            // Each Q3 block has 24 code vectors per scale vector.
+            let scaleVecs = min(q3.scales3.nbytes / 16, totalVecs / 25)
+            let codeVecs = min(q3.codes3.nbytes / 16, totalVecs - scaleVecs)
+            return Self.launchCache.launch(LaunchKey(kind: 14, a: codeVecs, b: scaleVecs, c: 0, d: 0)) {
+                Self.shortlistTouchKernel.prepare(
+                    template: [("CODE_VECS", codeVecs), ("SCALE_VECS", scaleVecs)],
+                    grid: (16 * 256, 1, 1), threadGroup: (256, 1, 1),
+                    outputShapes: [[16 * 8]], outputDTypes: [.uint32])
+            }([q3.codes3, q3.scales3, down])[0]
+        case .nax4d(let nax):
+            // Touch 508 KB of NAX `pack4d` + 4 KB of `rowScale` into SLC before NAX shortlist GEMV.
+            let scaleVecs = min(nax.rowScale.nbytes / 16, 256)
+            let codeVecs = min(nax.pack4d.nbytes / 16, totalVecs - scaleVecs)
+            return Self.launchCache.launch(LaunchKey(kind: 14, a: codeVecs, b: scaleVecs, c: 1, d: 0)) {
+                Self.shortlistTouchKernel.prepare(
+                    template: [("CODE_VECS", codeVecs), ("SCALE_VECS", scaleVecs)],
+                    grid: (16 * 256, 1, 1), threadGroup: (256, 1, 1),
+                    outputShapes: [[16 * 8]], outputDTypes: [.uint32])
+            }([nax.pack4d, nax.rowScale, down])[0]
+        }
     }
 
     func dsparkShortlistQ3Logits(_ inputRows: MLXArray, weights q3: ShortlistQ3) -> MLXArray {
@@ -5125,9 +5551,39 @@ for (int c=int(tid);c<lr;c+=NT) {
         }([q3.codes3, q3.scales3, q3.rowScale3, inputRows])[0]
     }
 
+    func dsparkShortlistNaxLogits(_ inputRows: MLXArray, weights nax: ShortlistNax4D) -> MLXArray {
+        let v = inputRows.dim(0), outCols = nax.list.dim(0), sg = nax.sg
+        let vPad32 = (outCols + 31) & ~31
+        let numBlks = (vPad32 + sg * 32 - 1) / (sg * 32)
+        let prep = Self.launchCache.launch(
+            LaunchKey(kind: 30, a: v, b: columns, c: 0, d: 0)
+        ) {
+            Self.dsparkShortlistNaxPrepKernel.prepare(
+                template: [("K", columns)],
+                grid: (8 * 256, 1, 1), threadGroup: (256, 1, 1),
+                outputShapes: [[8, columns], [8, 2]], outputDTypes: [.float16, .float32])
+        }([inputRows, nax.wBar])
+        return Self.launchCache.launch(
+            LaunchKey(kind: 31, a: v, b: outCols, c: columns, d: sg)
+        ) {
+            Self.dsparkShortlistNaxGemvKernel.prepare(
+                template: [("K", columns), ("N", outCols), ("SG", sg), ("R_CONST", v)],
+                grid: (numBlks * sg * 32, 1, 1), threadGroup: (sg * 32, 1, 1),
+                outputShapes: [[v, outCols]], outputDTypes: [.bfloat16])
+        }([nax.pack4d, nax.rowScale, prep[0], prep[1]])[0]
+    }
+
+    func dsparkShortlistLogits(_ inputRows: MLXArray, weights: DSparkShortlistWeights) -> MLXArray {
+        switch weights {
+        case .q3(let q3): return dsparkShortlistQ3Logits(inputRows, weights: q3)
+        case .nax4d(let nax): return dsparkShortlistNaxLogits(inputRows, weights: nax)
+        }
+    }
+
     /// Single-pass approximate unembedding `rows @ W_q^T` (`[V, N]` or `[V, M]` bf16) for DSpark.
-    /// Listed non-8-bit calls default to contiguous 3-bit LM8-g32-s4 (`58.2 MB`, `-24%` DRAM vs Q4)
-    /// when `V <= 5`; `INKLING2_CERTIFIED_DSPARK_BITS=4` or `V > 5` uses LM16-g32 int4.
+    /// Listed non-8-bit calls default to 3.00-bpw 4D-SignSym-K256 NAX on M5 Max (`52.3 MB`) when
+    /// boot-race validated, else 3-bit LM8-g32-s4 (`54.5 MB`), when `V <= 5`; `INKLING2_CERTIFIED_DSPARK_BITS=4`
+    /// or `V > 5` uses LM16-g32 int4.
     public func approximateBaseLogits(
         _ inputRows: MLXArray, bits: Int = 6, rows list: MLXArray? = nil
     ) -> MLXArray {
@@ -5140,7 +5596,7 @@ for (int c=int(tid);c<lr;c+=NT) {
         if bits != 8, let list, Self.dsparkQ4Enabled, Self.dsparkShortlistBits == 3,
             v <= 5, columns % 256 == 0
         {
-            return dsparkShortlistQ3Logits(inputRows, weights: shortlistQ3(for: list))
+            return dsparkShortlistLogits(inputRows, weights: dsparkShortlist(for: list))
         }
         let (codes, scales, rsc, effectiveBits, listed, listInput): (MLXArray, MLXArray, MLXArray, Int, Bool, MLXArray)
         let empty = Self.emptyU32

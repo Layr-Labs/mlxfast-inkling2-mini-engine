@@ -188,6 +188,16 @@ final class Inkling2Attention: Module {
 
     private let _decodeProjections = Inkling2DecodeProjections()
 
+    /// `DARKBLOOM_INKLING2_WARM_SLIDING_KV=0` reverts sliding-window warmup in
+    /// `prepareDecodeProjections()` to the legacy partial set. Default on: warms
+    /// all 5 prefill GEMM weight shapes (`shared`, `query`, `key`, `value`, `oProj`)
+    /// at boot so Pair-1 controlled visits never miss `fastResolver` during timed prefill.
+    static let warmSlidingKVEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_WARM_SLIDING_KV"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+
     /// `DARKBLOOM_INKLING2_PREFILL_OGATE_FUSED=0` (or `DARKBLOOM_INKLING2_PREFILL_FUSED_OG=0`)
     /// keeps the separate prefill output gate. Default on: fused into paged attention.
     static let prefillOutputGateFusedEnabled: Bool = {
@@ -368,11 +378,21 @@ final class Inkling2Attention: Module {
             if let shared = buffers.sharedPadded ?? buffers.shared {
                 Inkling2PrefillGEMM.warmFast(weight: shared)
             }
-            if buffers.sharedPadded == nil, let query = buffers.queryPadded ?? buffers.query {
-                Inkling2PrefillGEMM.warmFast(weight: query)
-            }
-            if let key = buffers.keyPadded ?? buffers.key {
-                Inkling2PrefillGEMM.warmFast(weight: key)
+            if Self.warmSlidingKVEnabled {
+                if let query = buffers.queryPadded ?? buffers.query {
+                    Inkling2PrefillGEMM.warmFast(weight: query)
+                }
+                Inkling2PrefillGEMM.warmFast(
+                    weight: buffers.keyPadded ?? buffers.key ?? keyProjection.weight)
+                Inkling2PrefillGEMM.warmFast(
+                    weight: buffers.valuePadded ?? buffers.value ?? valueProjection.weight)
+            } else {
+                if buffers.sharedPadded == nil, let query = buffers.queryPadded ?? buffers.query {
+                    Inkling2PrefillGEMM.warmFast(weight: query)
+                }
+                if let key = buffers.keyPadded ?? buffers.key {
+                    Inkling2PrefillGEMM.warmFast(weight: key)
+                }
             }
             Inkling2PrefillGEMM.warmFast(weight: outputProjection.weight)
         }

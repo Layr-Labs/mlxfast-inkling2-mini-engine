@@ -176,6 +176,7 @@ final class Inkling2NVFP4Scales5Bank: @unchecked Sendable {
     let mode: Int          // 1/2/3/6 = NVFP4 (K=2304/2304/1152/2304), 4/5 = MXFP8 3-bit (K=2304/1152)
     let packed: MLXArray   // uint32 (modes 1, 2, 3, 4, 6) or uint16 (mode 5)
     let allFit: Bool       // true when 0 rows overflowed to raw fallback (verified on GPU)
+    let allNarrow: Bool    // MXFP8: true when every raw E8M0 scale is in 112..134 (0-ULP FP16 narrow mul)
     let poolWords: Int     // mode 6: mode 1 words appended after the stride-80 tiles (0 otherwise)
 
     // Each published copy is immutable and keeps the existing packed buffer alive.
@@ -187,7 +188,8 @@ final class Inkling2NVFP4Scales5Bank: @unchecked Sendable {
 
     init(
         experts: Int, outputs: Int, inputs: Int, mode: Int, packed: MLXArray, allFit: Bool = false,
-        poolWords: Int = 0, plane3Weight: MLXArray? = nil, plane3Enabled: Bool = false
+        allNarrow: Bool = false, poolWords: Int = 0, plane3Weight: MLXArray? = nil,
+        plane3Enabled: Bool = false
     ) {
         self.experts = experts
         self.outputs = outputs
@@ -195,6 +197,7 @@ final class Inkling2NVFP4Scales5Bank: @unchecked Sendable {
         self.mode = mode
         self.packed = packed
         self.allFit = allFit
+        self.allNarrow = allNarrow
         self.poolWords = poolWords
         self.plane3Weight = plane3Weight
         self.plane3Enabled = plane3Enabled
@@ -246,8 +249,8 @@ enum Inkling2NVFP4Scales5 {
             guard let (owner, current) = banks[id], current === bank else { return }
             let chosen = Inkling2NVFP4Scales5Bank(
                 experts: bank.experts, outputs: bank.outputs, inputs: bank.inputs, mode: bank.mode,
-                packed: bank.packed, allFit: bank.allFit, poolWords: bank.poolWords,
-                plane3Weight: weight, plane3Enabled: enabled)
+                packed: bank.packed, allFit: bank.allFit, allNarrow: bank.allNarrow,
+                poolWords: bank.poolWords, plane3Weight: weight, plane3Enabled: enabled)
             banks[id] = (owner, chosen)
         }
     }
@@ -722,15 +725,30 @@ if constexpr (MODE == 4) {
 }
 if (base == 255u) {
     if (sub == 0u) atomic_fetch_add_explicit((device atomic_uint*)(stats + 1), 1u, memory_order_relaxed);
+    uint wide = 0u;
+    #pragma unroll
+    for (uint it = 0u; it < IT; it++) {
+        const uint s = sub + it * 8u;
+        if (MODE == 4 || s < SB) {
+            const uint raw = uint(srow[s]);
+            if (raw < 112u || raw > 134u) wide++;
+        }
+    }
+    if (wide != 0u) atomic_fetch_add_explicit((device atomic_uint*)(stats + 2), wide, memory_order_relaxed);
     return;
 }
-uint bad = 0u, sw = w;
+uint bad = 0u, wide = 0u, sw = w;
 #pragma unroll
 for (uint it = 0u; it < IT; it++, sw >>= 3) {
     const uint s = sub + it * 8u;
-    if ((MODE == 4 || s < SB) && (base + (sw & 7u)) != uint(srow[s])) bad++;
+    if (MODE == 4 || s < SB) {
+        const uint raw = uint(srow[s]);
+        if ((base + (sw & 7u)) != raw) bad++;
+        if (raw < 112u || raw > 134u) wide++;
+    }
 }
 if (bad != 0u) atomic_fetch_add_explicit((device atomic_uint*)stats, bad, memory_order_relaxed);
+if (wide != 0u) atomic_fetch_add_explicit((device atomic_uint*)(stats + 2), wide, memory_order_relaxed);
 """)
 
     static func encodeAndVerify(
@@ -752,12 +770,13 @@ if (bad != 0u) atomic_fetch_add_explicit((device atomic_uint*)stats, bad, memory
             let stats = verifyMxSc3Kernel(
                 [packed, scales, prm], template: [("MODE", mode)],
                 grid: (grid, 1, 1), threadGroup: (256, 1, 1),
-                outputShapes: [[2]], outputDTypes: [.uint32], initValue: 0)[0]
+                outputShapes: [[3]], outputDTypes: [.uint32], initValue: 0)[0]
             eval(packed, stats)
             let st = stats.asArray(UInt32.self)
             guard st[0] == 0 else { return nil }
             return Inkling2NVFP4Scales5Bank(
-                experts: e, outputs: n, inputs: k, mode: mode, packed: packed, allFit: st[1] == 0)
+                experts: e, outputs: n, inputs: k, mode: mode, packed: packed,
+                allFit: st[1] == 0, allNarrow: st[2] == 0)
         }
         guard sCount == k / 16 else { return nil }
         if k == 2304 {
