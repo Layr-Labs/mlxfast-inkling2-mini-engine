@@ -104,6 +104,9 @@ enum Inkling2EarlySubmit {
     }
     private static let d74Enabled =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_D7_4"] != "0"
+    static let rampVerify = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_VERIFY_RAMP"] == "1"
+        && d74Enabled && env("DARKBLOOM_INKLING2_LAYER_SUBMIT") == nil
+        && env("DARKBLOOM_INKLING2_LAYER_SUBMIT_FIRST") == nil
     static let verifyStride = max(0, env("DARKBLOOM_INKLING2_LAYER_SUBMIT") ?? (d74Enabled ? 6 : 4))
     static let prefillStride = max(0, env("DARKBLOOM_INKLING2_LAYER_SUBMIT_PREFILL") ?? verifyStride)
     static let serialStride = max(0, env("DARKBLOOM_INKLING2_LAYER_SUBMIT_SERIAL") ?? 0)
@@ -726,7 +729,7 @@ extension Inkling2Model: CBv2DecodeCommandBufferLimitsProviding {
 
     static let prefillCommandBufferOperationsKey = "DARKBLOOM_INKLING2_PREFILL_CB_OPS"
     static let prefillCommandBufferOperations: Int? = {
-        guard let raw = ProcessInfo.processInfo.environment[prefillCommandBufferOperationsKey], let v = Int(raw) else { return nil }
+        guard let raw = ProcessInfo.processInfo.environment[prefillCommandBufferOperationsKey], let v = Int(raw) else { return 400 }
         return v > 0 ? v : nil
     }()
 

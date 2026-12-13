@@ -221,7 +221,10 @@ public final class Inkling2TextModel: Module {
             && Inkling2Diagnostics.section == nil
         let early = (rowExact && engine != nil && Inkling2Diagnostics.section == nil)
             ? Inkling2EarlySubmit.plan(length: inputs.dim(1), prefill: false, rowExact: true) : nil
-        var nextFlush = early?.first ?? 0
+        let ramp = early?.first == 2 && early?.stride == 6 && stepCtx != nil
+            && inputs.dim(0) == 1 && (2...4).contains(inputs.dim(1))
+            && Inkling2EarlySubmit.rampVerify && Inkling2EarlySubmit.strideOverride == nil
+        var nextFlush = ramp ? 1 : (early?.first ?? 0)
         let flushStride = early?.stride ?? 0
         var nextPrefillFlush = isLongPrefill ? Self.prefillEarlyFirst : 0
 
@@ -272,7 +275,7 @@ public final class Inkling2TextModel: Module {
             visit += 1
             if nextFlush > 0 && visit == nextFlush && visit < totalVisits {
                 engine?.flushEarly(hidden: next)
-                nextFlush += flushStride
+                nextFlush += (ramp && visit < 8) ? visit : flushStride
             } else if nextPrefillFlush > 0 && visit == nextPrefillFlush && visit < totalVisits {
                 Self.withPrefillLimits {
                     if let engine { engine.flushEarly(hidden: next) } else { asyncEval(next) }

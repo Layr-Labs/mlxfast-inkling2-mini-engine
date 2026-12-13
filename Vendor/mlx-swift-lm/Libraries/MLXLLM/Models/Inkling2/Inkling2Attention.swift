@@ -624,6 +624,18 @@ final class Inkling2Attention: Module {
                 query: parts[0], relative: parts[1], sink: parts[2], gate: parts[3],
                 key: parts[4], value: parts[5])
         }
+        if !isFull, buffers.key == nil, buffers.value == nil,
+            type(of: keyProjection) == Linear.self, keyProjection.bias == nil,
+            type(of: valueProjection) == Linear.self, valueProjection.bias == nil,
+            let (qRes, kRes, vRes) = Inkling2PrefillGEMM.fastMatmul3(
+                x, key, value, wQ: queryWeight, pwQ: buffers.queryPadded,
+                wK: keyProjection.weight, wV: valueProjection.weight)
+        {
+            let q = split(qRes, querySizes)
+            return ConcatenatedProducts(
+                query: q[0], relative: q[1], sink: q[2], gate: q[3],
+                key: kRes, value: vRes)
+        }
         let q = split(
             matmulProj(x, transposedWeight: queryWeight, paddedWeight: buffers.queryPadded),
             querySizes)
@@ -631,9 +643,10 @@ final class Inkling2Attention: Module {
         if let keyWeight = buffers.key, let valueWeight = buffers.value {
             let kvRows = keyProjection.weight.dim(0), kTotal = keyWeight.dim(0)
             let vRows = valueProjection.weight.dim(0), vTotal = valueWeight.dim(0)
-            let k = matmulProj(key, transposedWeight: keyWeight, paddedWeight: buffers.keyPadded)
-            let v = matmulProj(
-                value, transposedWeight: valueWeight, paddedWeight: buffers.valuePadded)
+            let (k, v) = Inkling2PrefillGEMM.pairRefill(
+                key, value, buffers.keyPadded ?? keyWeight, buffers.valuePadded ?? valueWeight)
+                ?? (matmulProj(key, transposedWeight: keyWeight, paddedWeight: buffers.keyPadded),
+                    matmulProj(value, transposedWeight: valueWeight, paddedWeight: buffers.valuePadded))
             products.key = k[.ellipsis, ..<kvRows]
             products.keyDynamic = k[.ellipsis, kvRows ..< kTotal]
             products.value = v[.ellipsis, ..<vRows]
