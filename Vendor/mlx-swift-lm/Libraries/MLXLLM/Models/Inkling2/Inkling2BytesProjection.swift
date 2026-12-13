@@ -3,6 +3,36 @@ import Cmlx
 import Foundation
 import MLX
 
+/// Read-only work for spare threadgroups in the producer of a projection input.
+/// The projection itself still reads every weight from its original bank.
+struct Inkling2ProjectionPrefetch {
+    let tile: MLXArray
+    let lines: Int
+
+    init?(tile: MLXArray?, bytes: Int) {
+        guard let tile, tile.dtype == .uint32, tile.ndim == 3, tile.dim(2) == 192,
+            bytes > 0, bytes <= tile.nbytes, bytes % 64 == 0
+        else { return nil }
+        self.tile = tile
+        self.lines = bytes / 64
+    }
+
+    // One word per 64 B of the same span. The checksum keeps these loads live
+    // and is separate from every model output. The branch is group-uniform.
+    static let walk = """
+        const uint planeSize = threads_per_grid.x * threads_per_grid.y;
+        const uint worker = pfPlane * planeSize + thread_position_in_grid.y * threads_per_grid.x
+            + thread_position_in_grid.x;
+        const uint step = pfPlanes * planeSize;
+        uint acc = 0u;
+        #pragma clang loop unroll_count(4)
+        for (uint i = worker; i < uint(PF_LINES); i += step) acc ^= pfTile[i * 16u];
+        const uint sum = simd_xor(acc);
+        if (thread_index_in_simdgroup == 0u) pfSums[worker >> 5] = sum;
+        return;
+        """
+}
+
 /// A BF16 `[N, K]` matrix stored in 75 % of the bytes as interleaved 48-byte superblocks
 /// (32 weights = 3 consecutive `uint4`s: pre-swizzled sign|mantissa bytes + pre-swizzled
 /// 4-bit exponent codes). Code 15 marks an escape (~0.02 % of Inkling 2 Mini's projection
@@ -2906,6 +2936,11 @@ public enum Inkling2BytesProjection {
         private let planes: Int
         private let lock = NSLock()
         private var binding: Binding?
+
+        // Read-ahead only. Retain the last bound tile across the launch, but
+        // never use this hint as a product binding. An in-place module update
+        // can at worst warm the previous tile. product still checks every ID.
+        var prefetchHint: MLXArray? { lock.withLock { binding?.tile } }
 
         init?(spec: Inkling2Kernels.PreparedSegments?, planes: Int) {
             guard flatProjectionPairs, projectionPairsEnabled, Inkling2Kernels.narrowOperands,

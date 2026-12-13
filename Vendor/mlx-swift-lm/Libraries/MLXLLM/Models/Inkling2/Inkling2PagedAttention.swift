@@ -114,6 +114,8 @@ public enum Inkling2PagedAttention {
         /// When true (with `gateOffset != nil`, BF16, `b * l <= 4`), stores the pregated output directly
         /// in W3 pair layout `[4, queryHeads * headDim]` for single-`uint4` zero-shuffle `oProj` loads.
         public var prepackOProj: Bool = false
+        /// Only the prepacked decode producer can absorb the output bank walk.
+        var oPrefetch: Inkling2ProjectionPrefetch? = nil
 
         public init(
             products: MLXArray, queryScale: MLXArray, relativeScale: MLXArray,
@@ -979,12 +981,16 @@ public enum Inkling2PagedAttention {
         let rowLimited = liveRows != nil && b == 1 && l > 1
         let doPrepack = prep.prepackOProj && prep.gateOffset != nil && dtype == .bfloat16
             && b * l <= 4 && (!Inkling2RowSkip.enabled || rowLimited || b * l == 1)
+        let prefetch = doPrepack ? prep.oPrefetch : nil
+        let planeGroups = b * kvHeads * groups
+        let extraPlanes = prefetch == nil ? 0 : (16 + planeGroups - 1) / planeGroups
         let prepVar = PrepVariant(
             kvHeads: kvHeads, ntot: prep.ntot, ro: prep.ro, so: prep.so, ko: prep.ko, vo: prep.vo,
             kdo: prep.isFull ? prep.kdo : 0, vdo: prep.isFull ? prep.vdo : 0,
             isFull: prep.isFull, referenceRounding: prep.referenceRounding, capture: prep.capture,
             qScaleDType: prep.queryScale.dtype, rScaleDType: prep.relativeScale.dtype,
-            gateOffset: prep.gateOffset ?? -1, prepackOProj: doPrepack)
+            gateOffset: prep.gateOffset ?? -1, prepackOProj: doPrepack,
+            prefetchLines: prefetch?.lines ?? 0)
         let variant = Variant(
             dtype: dtype, headDim: headDim, gqa: gqa, qpt: qpt, storageBindings: storageBindings,
             tokenMajor: true, extent: proj.dim(1), relativeWidth: proj.dim(0),
@@ -995,19 +1001,25 @@ public enum Inkling2PagedAttention {
         let threads = 256
         let launch = launches.launch(
             .init(pass: .fusedPrep, variant: variant, b: b, l: l, heads: queryHeads, parts: plan.maxPartitions)
-        ) {
-            $0.prepare(
-                template: variant.template(pass: .fusedPrep),
-                grid: (kvHeads * groups * threads, b, plan.maxPartitions),
-                threadGroup: (threads, 1, 1),
-                outputShapes: [
-                    doPrepack ? [4, queryHeads * headDim] : [b, l, queryHeads * headDim], [1],
-                    [prep.capture ? b * l : b, 3, 2 * kvHeads * headDim],
-                ],
-                outputDTypes: [dtype, .int32, dtype])
+        ) { kernel in
+            var t = variant.template(pass: .fusedPrep)
+            var shapes = [
+                doPrepack ? [4, queryHeads * headDim] : [b, l, queryHeads * headDim], [1],
+                [prep.capture ? b * l : b, 3, 2 * kvHeads * headDim],
+            ]
+            var types: [DType] = [dtype, .int32, dtype]
+            if let prefetch {
+                t.append(("PF_LINES", prefetch.lines))
+                t.append(("PF_PLANES", extraPlanes))
+                shapes.append([extraPlanes * planeGroups * threads / 32])
+                types.append(.uint32)
+            }
+            return kernel.prepare(
+                template: t, grid: (kvHeads * groups * threads, b, plan.maxPartitions + extraPlanes),
+                threadGroup: (threads, 1, 1), outputShapes: shapes, outputDTypes: types)
         }
         var args = [MLXArray]()
-        args.reserveCapacity(14 + storageInputs.count)
+        args.reserveCapacity(15 + storageInputs.count)
         args.append(proj); args.append(prep.products); args.append(prep.queryScale)
         args.append(prep.relativeScale); args.append(prep.keyStatic); args.append(prep.valueStatic)
         args.append(prep.convPrev); args.append(prep.params)
@@ -1015,6 +1027,7 @@ public enum Inkling2PagedAttention {
         args.append(cache.tables); args.append(plan.rowInfo); args.append(cache.writeFence)
         args.append(counters); args.append(states)
         if rowLimited, let liveRows { args.append(liveRows) }
+        if let prefetch { args.append(prefetch.tile) }
         let outputs = launch(args, stream: stream)
         return FusedPrepOutput(
             output: outputs[0], convState: outputs[2], writeFence: outputs[1],
@@ -1203,6 +1216,7 @@ public enum Inkling2PagedAttention {
         var gateOffset: Int = -1
         /// Direct W3 pair-layout output store (`PPACK`) for zero-shuffle `oProj`.
         var prepackOProj: Bool = false
+        var prefetchLines: Int = 0
     }
 
     /// Everything a kernel's source and template depend on.
@@ -1303,6 +1317,7 @@ public enum Inkling2PagedAttention {
                     + "_\(dtypeName(p.qScaleDType))_\(dtypeName(p.rScaleDType))"
                     + (p.gateOffset >= 0 ? "_og\(p.gateOffset)" : "")
                     + (p.prepackOProj ? "_pp" : "")
+                    + (p.prefetchLines > 0 ? "_pf" : "")
                     + (u4Opt != 0 ? "_u\(u4Opt)" : "")
             case .split, .splitItemsFirst, .splitItems, .fused, .sequential, .prefill:
                 return "inkling2_paged_\(pass)_\(dtypeName(dtype))_d\(headDim)_g\(gqa)_q\(qpt)_"
@@ -1361,6 +1376,23 @@ public enum Inkling2PagedAttention {
 
     /// Compiled kernels by name.
     final class KernelCache: @unchecked Sendable {
+        // Append helper planes to z, preserving all attention group coordinates.
+        // Only the original planes may access pages, workspace, counters or fence.
+        private static func withOutputPrefetch(_ source: String) -> String {
+            let attention = Inkling2PagedAttentionMetal.csOnce(
+                source, "const int maxparts = (int)threadgroups_per_grid.z;",
+                "const int maxparts = int(attentionPlanes);")
+            return """
+                const uint attentionPlanes = threadgroups_per_grid.z - uint(PF_PLANES);
+                if (threadgroup_position_in_grid.z >= attentionPlanes) {
+                    const uint pfPlane = threadgroup_position_in_grid.z - attentionPlanes;
+                    const uint pfPlanes = uint(PF_PLANES);
+                    \(Inkling2ProjectionPrefetch.walk)
+                }
+
+                """ + attention
+        }
+
         private let lock = OSAllocatedUnfairLock()
         private var kernels: [String: MLXFast.MLXFastKernel] = [:]
 
@@ -1377,17 +1409,20 @@ public enum Inkling2PagedAttention {
                 case .fusedPrep:
                     let binding = storageBinding(variant.storageBindings, mapped: false)
                     let pageInputs = binding.names.filter { $0 != "segoff" }
-                    let extra = ["counters", "work"] + (variant.rowLimited ? ["liveRows"] : [])
+                    let prefetch = (variant.prep?.prefetchLines ?? 0) > 0
+                    var extra = ["counters", "work"] + (variant.rowLimited ? ["liveRows"] : [])
+                    if prefetch { extra.append("pfTile") }
+                    let body = Inkling2PagedAttentionMetal.fusedPrepBodyCS(bits: variant.u4Opt >> 8)
+                        .replacingOccurrences(of: "PAGES_DECL", with: binding.declaration)
+                        .replacingOccurrences(
+                            of: "LIVE_CAP_EXPR",
+                            with: variant.rowLimited ? "max(1, int(liveRows[0]))" : "(1 << 20)")
                     made = MLXFast.metalKernel(
                         name: name,
                         inputNames: ["proj", "prod", "qs", "rsc", "kw", "vw", "convPrev", "prm"]
                             + binding.names + ["tables", "rowinfo", "wfence"] + extra,
-                        outputNames: ["out", "fence", "cn"],
-                        source: Inkling2PagedAttentionMetal.fusedPrepBodyCS(bits: variant.u4Opt >> 8)
-                            .replacingOccurrences(of: "PAGES_DECL", with: binding.declaration)
-                            .replacingOccurrences(
-                                of: "LIVE_CAP_EXPR",
-                                with: variant.rowLimited ? "max(1, int(liveRows[0]))" : "(1 << 20)"),
+                        outputNames: ["out", "fence", "cn"] + (prefetch ? ["pfSums"] : []),
+                        source: prefetch ? Self.withOutputPrefetch(body) : body,
                         header: Inkling2PagedAttentionMetal.header + Inkling2PagedAttentionMetal.fusedPrepHeader,
                         mutableInputs: (variant.write ? pageInputs : []) + ["counters", "work"])
                 case .split, .splitItemsFirst, .splitItems, .fused, .sequential, .prefill:
