@@ -4035,8 +4035,49 @@ inline void ink2e_mxp6_dot_r1(
 
     private static let directDownEnabled =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SC5_DIRECT_DOWN"] != "0"
+    private static let fusedDownPostMxEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FUSED_DOWN_POST_MX"] != "0"
     private static let fusedDownPostSc5Kernel = makeFusedDownPostSc5Kernel(direct: false)
     private static let directDownPostSc5Kernel = makeFusedDownPostSc5Kernel(direct: true)
+    private static let fusedDownPostMxSc3Kernel: MLXFast.MLXFastKernel = {
+        var source = fusedDownPostSc5Source
+        guard let start = source.range(of: "                const int sgPairs ="),
+            let end = source.range(of: "            }\n            threadgroup_barrier(mem_flags::mem_threadgroup);", range: start.upperBound ..< source.endIndex)
+        else { preconditionFailure("fusedDownPostSc5Source anchor missing") }
+        source.replaceSubrange(start.lowerBound ..< end.lowerBound, with: """
+                const auto ink2_list = ink2e_make_pair_list<PACK_PLAN, ROWS == 4>(order, ink2_pw, ink2_off);
+                const int sub = int(tid) % SK;
+                const int nl = int(tid) / SK;
+                const int n = int(threadgroup_position_in_grid.x) * (int(nt) / SK) + nl;
+                const bool valid = n < N;
+                const uint row = valid ? uint(n) : 0u;
+                const size_t r0 = size_t(expert) * uint(N) + row;
+                const device uint* tileBase = sc3 + (size_t(expert) * uint(N / 4) + (row >> 2)) * 32u;
+                const ink2e_mxsc3_regs scRegs = ink2e_mxsc3_preload<MODE>(tileBase, row & 3u, uint(sub));
+                for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
+                    const int nb = SINGLE ? pairs : min(MAXP, pairs - first);
+                    float acc[MAXP];
+                    ink2e_group_mxfp8_sc3_r1<T, WT, K, SK, MAXP, 1, PF1, ALL_FIT, MXOPT, MX_U4>(
+                        x, ink2_list + first, nb, w + r0 * ink2_row_stride<2, K>(),
+                        sc + r0 * ink2_scale_stride<2, K>(), scRegs, sub, acc, 1);
+                    #pragma unroll
+                    for (int p = 0; p < MAXP; p++) {
+                        if (p >= nb) break;
+                        const float v = ink2e_chain_total<SK>(acc[p]);
+                        if (valid && sub == 0) {
+                            ysh[ink2_list[first + p]][nl] = static_cast<T>(v);
+                        }
+                    }
+                }
+
+""")
+        return MLXFast.metalKernel(
+            name: "inkling2_experts_down_post_mxsc3",
+            inputNames: ["x", "items", "order", "w", "sc3", "sc", "liveRows",
+                         "idx", "wts", "mp", "cw", "res", "an", "sibFlag"],
+            outputNames: ["out", "rt", "sn"],
+            source: source, header: expertsGemvHeader, ensureRowContiguous: false)
+    }()
 
     private static func makeFusedDownPostSc5Kernel(direct: Bool) -> MLXFast.MLXFastKernel {
         var source = fusedDownPostSc5Source
@@ -5130,6 +5171,40 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                             outputDTypes: [x.dtype, x.dtype, x.dtype])
                     }
                     let outs = fusedLaunch(
+                        [activated] + groupRouting + pIn
+                            + [req.indices, req.routeWeights, req.postMLPPrev, req.convFlat, req.residual,
+                               req.postAttnState, req.sibling])
+                    req.result = outs
+                    return outs[0]
+                } else if isMx, p6 == nil, fusedDownPostMxEnabled, Inkling2RowSkip.enabled,
+                    let req = fusedPostRequest, req.rows == rows, groupRouting.count == 2,
+                    rows <= 3, slots * downThreads <= 1024, downThreads == 32, downPerTile == 4,
+                    hidden % downPerTile == 0
+                {
+                    let parTailShuf = fusedDownPostParallelRows && fusedDownPostParTailShuf
+                        && downPerTile * rows <= 32
+                    let fusedMxKey = LaunchKey(
+                        kernel: 185 + flags, dtype: x.dtype, weightType: down.weight.dtype,
+                        a: downKey.a, b: hidden, c: intermediate, d: experts, e: topK,
+                        f: rows + 100 * slots + 10_000 * (req.writeRT ? 1 : 0) + 20_000 * (req.referenceRounding ? 1 : 0)
+                            + 40_000 * (fusedDownPostParallelRows ? 1 : 0)
+                            + 80_000 * (parTailShuf ? 1 : 0))
+                    let fusedMxLaunch = localLaunches.launch(fusedMxKey) {
+                        let extra: [(String, any KernelTemplateArg)] =
+                            [("MAXP", maxPairs), ("SINGLE", singleBlock), ("MODE", ps.mode), ("PF1", pf),
+                             ("ALL_FIT", ps.allFit), ("PACK_PLAN", packedPlan),
+                             ("MXOPT", mpOpt), ("MX_U4", moeBit4),
+                             ("DT", downThreads), ("PT", downPerTile), ("H", hidden),
+                             ("RR", req.referenceRounding), ("WRITE_RT", req.writeRT),
+                             ("PARTAIL", fusedDownPostParallelRows), ("PARTAIL_SHUF", parTailShuf)]
+                        return fusedDownPostMxSc3Kernel.prepare(
+                            template: template(down, n: hidden, k: intermediate, pf: 1, shared: true) + extra,
+                            grid: (hidden / downPerTile * slots * downThreads, 1, 1),
+                            threadGroup: (slots * downThreads, 1, 1),
+                            outputShapes: [[rows, hidden], req.writeRT ? [rows, hidden] : [1], [rows, 3, 2 * hidden]],
+                            outputDTypes: [x.dtype, x.dtype, x.dtype])
+                    }
+                    let outs = fusedMxLaunch(
                         [activated] + groupRouting + pIn
                             + [req.indices, req.routeWeights, req.postMLPPrev, req.convFlat, req.residual,
                                req.postAttnState, req.sibling])
