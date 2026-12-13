@@ -1264,6 +1264,25 @@ final class CBv2MTPRoundDriver {
         }
     }
 
+    var usesPreparedWidth: Bool {
+        config.maxDraftTokens == 7 && config.fixedDraftTokens == 7
+            && drafter is any CBv2MTPPreparedLimitProvider
+    }
+
+    func preparedDepth(for id: CBv2RequestID) -> Int? {
+        guard let state = assistantStates[id],
+              let provider = drafter as? any CBv2MTPPreparedLimitProvider,
+              let limit = provider.preparedVerificationRowLimit(for: state)
+        else { return nil }
+        let rows = Int(limit.item(Int32.self))
+        CBv2CoreInstrumentation.recordHostSync()
+        guard (1...8).contains(rows) else { return nil }
+        // Keep the three-row fast path for one or two live positions.
+        let depth = max(2, rows - 1)
+        provider.confirmedPreparedWidth(depth, limit: limit, for: state)
+        return depth
+    }
+
     func takeAssistantState(for id: CBv2RequestID) -> (any CBv2MTPRequestState)? {
         assistantStates.removeValue(forKey: id)
     }

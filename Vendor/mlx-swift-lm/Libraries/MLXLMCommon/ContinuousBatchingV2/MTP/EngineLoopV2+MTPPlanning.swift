@@ -234,6 +234,19 @@ extension EngineLoopV2 {
                 if recordSkips { mtp.recordSkip("max_tokens") }
                 return .none
             }
+            // Select the physical width before reservation. The already
+            // queued seven proposals are cropped when the drafter is adopted.
+            if depth == 7, mtp.usesPreparedWidth, nativeShutdownState == nil,
+                scheduler.running.count == 1, mtp.planDepthLimitForTesting == nil,
+                mtp.config.acceptance == .exact,
+                mtp.config.verificationMode == .rectangular
+                    || mtp.config.verificationMode == .rectangularExact,
+                rec.request.sampling.temperature < LogitsPipelineV2.greedyEpsilon,
+                rec.request.tokenConstraint == nil, rec.request.stopStrings.isEmpty,
+                rec.request.sampling.topLogprobs == 0
+            {
+                return .round(k: mtp.preparedDepth(for: rec.id) ?? depth)
+            }
             let extK = Self.mtpLookupExtendK
             if extK > depth,
                 Self.mtpPromptLookupEnabled,

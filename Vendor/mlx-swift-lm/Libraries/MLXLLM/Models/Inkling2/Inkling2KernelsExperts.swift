@@ -3687,47 +3687,25 @@ inline void ink2e_mxp6_dot_r1(
                 ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, TOPK, (MODE == 6 ? 1 : MODE), PF1, MPOPT, ALL_FIT, SPLIT, NP4_OPT, WTILE, DEC_UNPACK, DEC_BITREV, SW_SHIFT, NARROW_MUL, UP_PLANE3>(
                     x, ink2_list + first, nb, wBase,
                     sc + r0 * ink2_scale_stride<1, K>(), scRegs, sub, acc, 1, row % (K == 2304 ? 8u : 4u), firstWeight);
-                if constexpr (PACK_PLAN && SINGLE && ACT_TABLE && SK == 8 && MAXP == 3) {
-                    // The p-th ordered dot lands on sublane p in both halves.
-                    float mine = ink2e_chain_total<SK>(acc[0]);
-                    #pragma unroll
-                    for (int p = 1; p < MAXP; ++p) {
-                        if (p >= nb) break;
-                        const float dot = ink2e_chain_total<SK>(acc[p]);
-                        const float placed = simd_shuffle_up(dot, ushort(p));
-                        if (sub == p) mine = placed;
+                #pragma unroll
+                for (int p = 0; p < MAXP; p++) {
+                    if (p >= nb) {
+                        break;
                     }
-                    const bool live = valid && sub < nb;
-                    float factor = 0.0f;
-                    if (live) {
-                        const T value = static_cast<T>(mine * inv);
-                        factor = caps[(uint(hsel) << 16u) + uint(as_type<ushort>(value))];
-                    }
-                    const float up = simd_shuffle_down(factor, ushort(SK));
-                    if (live && hsel == 0) {
-                        out[size_t(ink2_list[first + sub]) * (N / 2) + i] = static_cast<T>(factor * up);
-                    }
-                } else {
-                    #pragma unroll
-                    for (int p = 0; p < MAXP; p++) {
-                        if (p >= nb) {
-                            break;
-                        }
-                        float g = ink2e_chain_total<SK>(acc[p]);
-                        float u = simd_shuffle_down(g, ushort(SK));
-                        if (valid && sub == 0 && hsel == 0) {
-                            const T gT = static_cast<T>(g * inv), uT = static_cast<T>(u * inv);
-                            if constexpr (ACT_TABLE) {
-                                out[size_t(ink2_list[first + p]) * (N / 2) + i] = static_cast<T>(
-                                    caps[as_type<ushort>(gT)] * caps[65536u + as_type<ushort>(uT)]);
-                            } else {
-                                g = float(gT);
-                                u = float(uT);
-                                const float gated = (metal::precise::tanh(g / caps[0]) * caps[0])
-                                    * (1.0f / (1.0f + metal::precise::exp(-g)));
-                                const float a = gated * (metal::precise::tanh(u / caps[1]) * caps[1]);
-                                out[size_t(ink2_list[first + p]) * (N / 2) + i] = static_cast<T>(a);
-                            }
+                    float g = ink2e_chain_total<SK>(acc[p]);
+                    float u = simd_shuffle_down(g, ushort(SK));
+                    if (valid && sub == 0 && hsel == 0) {
+                        const T gT = static_cast<T>(g * inv), uT = static_cast<T>(u * inv);
+                        if constexpr (ACT_TABLE) {
+                            out[size_t(ink2_list[first + p]) * (N / 2) + i] = static_cast<T>(
+                                caps[as_type<ushort>(gT)] * caps[65536u + as_type<ushort>(uT)]);
+                        } else {
+                            g = float(gT);
+                            u = float(uT);
+                            const float gated = (metal::precise::tanh(g / caps[0]) * caps[0])
+                                * (1.0f / (1.0f + metal::precise::exp(-g)));
+                            const float a = gated * (metal::precise::tanh(u / caps[1]) * caps[1]);
+                            out[size_t(ink2_list[first + p]) * (N / 2) + i] = static_cast<T>(a);
                         }
                     }
                 }
@@ -3784,7 +3762,12 @@ inline void ink2e_mxp6_dot_r1(
     /// outputs to threadgroup memory instead of `y`. After one barrier, `PT` threads run the capture
     /// post-MLP for their element exactly as `inkling2_post_mlp_cap1d` (same sorted combine order,
     /// same conv, residual and captures). Removes one dependent launch and the `y` round-trip per visit.
-    private static let fusedDownPostSc5Source = """
+    private static let fusedDownPostSc5Kernel = MLXFast.metalKernel(
+        name: "inkling2_experts_down_post_sc5",
+        inputNames: ["x", "items", "order", "w", "sc5", "sc", "gs", "liveRows",
+                     "idx", "wts", "mp", "cw", "res", "an", "sibFlag"],
+        outputNames: ["out", "rt", "sn"],
+        source: """
             const uint gtid = thread_index_in_threadgroup;
             const uint tid = gtid % uint(DT);
             const uint nt = uint(DT);
@@ -3797,10 +3780,8 @@ inline void ink2e_mxp6_dot_r1(
             if constexpr (PACK_PLAN) {
                 (void)idx;
                 (void)order;
-                if constexpr (!(PARTAIL && PARTAIL_SHUF && PT * ROWS <= 32 && sizeof(T) == 2)) {
-                    if (int(gtid) < live * TOPK) {
-                        wl_ord[int(gtid) / TOPK][int(gtid) % TOPK] = wts[gtid];
-                    }
+                if (int(gtid) < live * TOPK) {
+                    wl_ord[int(gtid) / TOPK][int(gtid) % TOPK] = wts[gtid];
                 }
             } else {
                 // Ranks of each row's TOPK slots (the 1D kernel's PAR_RANK form: same ranks, same order).
@@ -3830,22 +3811,27 @@ inline void ink2e_mxp6_dot_r1(
                     pairs = items[item * 3 + 2];
                 }
             }
-            // The producer duplicates p0 into spare slots and records the
-            // DT16 pair width in bits 24..25. Real slots are still bounded by pairs.
-            if (expert >= 0) {
-                const int sgPairs = (DT == 16 && PACK_PLAN && SINGLE && ROWS == 3 && TOPK == 8)
-                    ? int(ink2_pw >> 24u) : pairs;
-                const auto ink2_list = ink2e_make_pair_list<PACK_PLAN>(order, ink2_pw, ink2_off);
+            const int sgPairs = (DT < 32 && PACK_PLAN && SINGLE) ? simd_max(pairs) : pairs;
+            const int effExpert = (DT < 32 && PACK_PLAN && SINGLE && expert < 0) ? simd_max(expert) : expert;
+            if (effExpert >= 0) {
+                uint effPw = ink2_pw;
+                if constexpr (DT < 32 && PACK_PLAN && SINGLE) {
+                    const uint s0 = (pairs >= 1) ? ((ink2_pw >> 9u) & 31u) : 0u;
+                    if (pairs == 0) effPw = 0u;
+                    else if (pairs == 1) effPw = (ink2_pw & 0x00003FFFu) | (s0 << 14u) | (s0 << 19u);
+                    else if (pairs == 2) effPw = (ink2_pw & 0x0007FFFFu) | (s0 << 19u);
+                }
+                const auto ink2_list = ink2e_make_pair_list<PACK_PLAN>(order, effPw, ink2_off);
                 const int sub = int(tid) % SK;
                 const int nl = int(tid) / SK;
                 const int n = int(threadgroup_position_in_grid.x) * (int(nt) / SK) + nl;
                 const bool valid = n < N;
                 const uint row = valid ? uint(n) : 0u;
-                const size_t r0 = size_t(expert) * uint(N) + row;
-                const float inv = (gs[expert] / 2688.0f) * (NARROW_MUL ? 128.0f : 1.0f);
+                const size_t r0 = size_t(effExpert) * uint(N) + row;
+                const float inv = (gs[effExpert] / 2688.0f) * (NARROW_MUL ? 128.0f : 1.0f);
                 constexpr uint TILE_STRIDE = (MODE == 2) ? 80u : ((MODE == 1) ? 96u : 48u);
                 const device uint* tileBase = sc5
-                    + (size_t(expert) * uint(N / 4) + (row >> 2)) * TILE_STRIDE;
+                    + (size_t(effExpert) * uint(N / 4) + (row >> 2)) * TILE_STRIDE;
                 const auto wBase = ink2e_sc5_weight_base<K, WTILE>(w, r0, uint(sub));
                 const uint4 firstWeight = WTILE && sub < K / 32
                     ? *((const device uint4*)wBase) : uint4(0);
@@ -3888,8 +3874,7 @@ inline void ink2e_mxp6_dot_r1(
                         #pragma unroll
                         for (int k = 0; k < TOPK; k++) {
                             const int slot = PACK_PLAN ? (t * TOPK + k) : rk_order[t][k];
-                            const float wt = PACK_PLAN ? wts[slot] : wl_ord[t][k];
-                            sum += float(ysh[slot][j]) * wt;
+                            sum += float(ysh[slot][j]) * wl_ord[t][k];
                         }
                         h3 = static_cast<T>(sum);
                     }
@@ -4017,69 +4002,9 @@ inline void ink2e_mxp6_dot_r1(
                 h0 = h1; h1 = h2; h2 = h3;
                 if (sib && t == 0) { sh0 = h0; sh1 = h1; sh2 = h2; }
             }
-            """
-
-    private static let directDownEnabled =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SC5_DIRECT_DOWN"] != "0"
-    private static let fusedDownPostSc5Kernel = makeFusedDownPostSc5Kernel(direct: false)
-    private static let directDownPostSc5Kernel = makeFusedDownPostSc5Kernel(direct: true)
-
-    private static func makeFusedDownPostSc5Kernel(direct: Bool) -> MLXFast.MLXFastKernel {
-        var source = fusedDownPostSc5Source
-        var header = expertsGemvHeader
-        if direct {
-            func scaleBlock(_ lines: String) -> String {
-                lines.replacingOccurrences(of: "\n", with: "\n" + String(repeating: " ", count: 20))
-            }
-            // Mode 3 stores the low four base bits in even lanes and the high two in odd lanes.
-            guard let base = header.range(of: "const uint my = (w0 >> 30)"),
-                let endBase = header.range(of: "r.sw0 = w0;", range: base.upperBound ..< header.endIndex)
-            else { return fusedDownPostSc5Kernel }
-            header.replaceSubrange(base.lowerBound ..< endBase.lowerBound, with: scaleBlock("""
-                const uint part = (sub & 1u) ? ((w0 >> 30) << 4) : ((w0 >> 30) | ((w1 >> 28) & 12u));
-                const uint baseCode = part | simd_shuffle_xor(part, 1u);
-
-                """))
-            // Two disjoint copies of the ten bits at offsets 7 and 18. Neither half can carry.
-            guard let pair = header.range(of: scaleBlock("""
-                sw >>= 10u;
-                return half2(
-                    as_type<half>(ushort((baseP184 + (pair & 31u)) << 7)),
-                    as_type<half>(ushort((baseP184 + ((pair >> 5) & 31u)) << 7)));
-                """))
-            else { return fusedDownPostSc5Kernel }
-            header.replaceSubrange(pair, with: scaleBlock("""
-                sw >>= 10u;
-                const uint spread = ((pair & 1023u) * 0x40080u) & 0x0F800F80u;
-                return as_type<half2>(baseP184 * 0x800080u + spread);
-                """))
-
-            // Two consecutive DT16 groups cover one four-row scale and weight tile.
-            guard let start = source.range(of: "    const int sub = int(tid) % SK;"),
-                let end = source.range(of: "    const uint4 firstWeight", range: start.upperBound ..< source.endIndex)
-            else { return fusedDownPostSc5Kernel }
-            source.replaceSubrange(start.lowerBound ..< end.lowerBound, with: """
-                    const uint sub = tid & 7u, nl = tid >> 3u;
-                    const uint group = threadgroup_position_in_grid.x;
-                    const uint row = (group << 1) + nl;
-                    const bool valid = true;
-                    const uint tile = uint(expert) * uint(N / 4) + (group >> 1);
-                    const uint lane32 = (group & 1u) * nt + tid;
-                    const uint r0 = tile * 4u + (lane32 >> 3);
-                    const float inv = (gs[expert] / 2688.0f) * (NARROW_MUL ? 128.0f : 1.0f);
-                    const device uint* tileBase = sc5 + tile * 48u;
-                    const device WT* wBase = w + (tile * uint(4 * (K / 8)) + lane32 * 4u);
-
-                """)
-            source = source.replacingOccurrences(of: "active && (e < H)", with: "active")
-        }
-        return MLXFast.metalKernel(
-            name: direct ? "inkling2_experts_down_post_sc5_direct" : "inkling2_experts_down_post_sc5",
-            inputNames: ["x", "items", "order", "w", "sc5", "sc", "gs", "liveRows",
-                         "idx", "wts", "mp", "cw", "res", "an", "sibFlag"],
-            outputNames: ["out", "rt", "sn"],
-            source: source, header: header, ensureRowContiguous: false)
-    }
+            """,
+        header: expertsGemvHeader,
+        ensureRowContiguous: false)
 
     /// The capture post-MLP's inputs for one verify layer visit. When bound, the NVFP4 sc5 down
     /// launch of `expertsUpDown` runs `fusedDownPostSc5Kernel` instead and stores its three
@@ -5076,10 +5001,7 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                              ("DT", fusedDT), ("PT", fusedPT), ("H", hidden),
                              ("RR", req.referenceRounding), ("WRITE_RT", req.writeRT),
                              ("PARTAIL", fusedDownPostParallelRows), ("PARTAIL_SHUF", parTailShuf)]
-                        let direct = directDownEnabled && useDT16 && useWTile && ps.mode == 3
-                            && hidden == 2304 && intermediate == 1152 && experts == 128 && topK == 8
-                        let kernel = direct ? directDownPostSc5Kernel : fusedDownPostSc5Kernel
-                        return kernel.prepare(
+                        return fusedDownPostSc5Kernel.prepare(
                             template: template(down, n: hidden, k: intermediate, pf: 1, shared: true) + extra,
                             grid: (hidden / fusedPT * slots * fusedDT, 1, 1),
                             threadGroup: (slots * fusedDT, 1, 1),

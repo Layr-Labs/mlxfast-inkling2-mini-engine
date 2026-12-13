@@ -20,6 +20,8 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
     private let identity: ObjectIdentifier
     private let draftLimit: Int
     private let rowSkipParameters: MLXArray?
+    private let sevenRowParameters: MLXArray?
+    private static let scoreFrom = 2
     private let verificationMode: CBv2MTPVerificationMode?
     private let perRowCommit: Bool
     private let speculativeBatch: Int?
@@ -179,6 +181,23 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             rowSkipParameters = params
         } else { rowSkipParameters = nil }
         self.rowSkipParameters = rowSkipParameters
+        let sevenRowParameters: MLXArray?
+        if rowSkipParameters != nil && (maximumDraftTokens ?? model.configuration.draftTokens) >= 7 {
+            // The seven thresholds price incremental target work at 5 ms
+            // per token. Row four crosses the three-row kernel boundary.
+            // The first parameter is the original soft cap for the logits.
+            let seven: [Float] = [
+                model.configuration.finalLogitSoftcapping,
+                0.4003642083, 0.3284482583, 0.549986475, 0.3192166667,
+                0.2775882167, 0.2596555417, 0.2338701167,
+            ]
+            let prices = MLXArray(seven)
+            eval(prices)
+            sevenRowParameters = prices
+        } else {
+            sevenRowParameters = nil
+        }
+        self.sevenRowParameters = sevenRowParameters
         var folded = head ?? model.foldHead(unembedding: target.dsparkUnembedWeight)
         if folded.certified == nil, Self.certifiedUnembedEnabled,
             let certified = target.dsparkCertifiedHead(),
@@ -245,6 +264,26 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                 }
                 if model.dtype == .bfloat16 {
                     let wf = MLXArray.zeros([1, c.hiddenSize], dtype: .bfloat16)
+                    // The seven-step selector specializes STEP and SEVEN, with no
+                    // prefix append or dead-step gate. Use only synthetic zero inputs.
+                    let warmSeven = CBv2PrewarmAll.enabled && c.draftTokens >= 7 && sevenRowParameters != nil
+                    if warmSeven, let sevenRowParameters {
+                        let plan = model.markovPlan(
+                            rows: MLXArray.zeros([1, 7, c.hiddenSize], dtype: .bfloat16),
+                            markovFeatures: wf, head: folded, terminal: Inkling2DSparkModel.terminalContextEnabled)
+                        var outputs: [MLXArray] = [plan.context]
+                        var ids: [MLXArray] = []
+                        for step in 0 ..< 7 {
+                            let selected = model.draftWithRowSkip(
+                                plan: plan, step: step, latent: latent, head: folded,
+                                previousProbability: Inkling2RowSkip.one,
+                                previousRowCount: Inkling2RowSkip.oneRow, parameters: sevenRowParameters)
+                            ids.append(selected.ids)
+                            outputs.append(contentsOf: [selected.probability, selected.rowCount])
+                        }
+                        outputs.append(stacked(ids, axis: 1))
+                        eval(outputs)
+                    }
                     let wi = model.initBlockNorm(anchors: wf)
                     let wc = model.markovContext(rows: MLXArray.zeros([1, 2, c.hiddenSize], dtype: .bfloat16), markovFeatures: wf)
                     let wc3 = model.markovContext(rows: MLXArray.zeros([1, 3, c.hiddenSize], dtype: .bfloat16), markovFeatures: wf)
@@ -325,7 +364,8 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                             let ctxs = (0 ..< c.numHiddenLayers).map { _ in
                                 (keys: kDummy, values: kDummy, startSlot: 0, ctxLen: warmCtx)
                             }
-                            for dWarm in [2, 3, 4] where dWarm <= c.draftTokens {
+                            let blockDepths = warmSeven ? [2, 3, 4, 7] : [2, 3, 4]
+                            for dWarm in blockDepths where dWarm <= c.draftTokens {
                                 eval(model.blockHiddenContiguous(
                                     anchor: wf, position: warmCtx, contexts: ctxs, activeDepth: dWarm))
                             }
@@ -335,7 +375,10 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                             let wv = (0 ..< 3).map { _ in MLXArray.zeros([1, c.numKeyValueHeads, 16, c.headDim], dtype: .bfloat16) }
                             eval(wk + wv)
                             let ep = target.dsparkEmbeddingParameters
-                            for kWarm in [2, 3, 4] where kWarm <= c.draftTokens {
+                            // A full seven-step proposal may be verified at any
+                            // shorter depth. The confirmation kernels specialize K and N = K + 1.
+                            let verifyDepths = warmSeven ? [2, 3, 4, 5, 6, 7] : [2, 3, 4]
+                            for kWarm in verifyDepths where kWarm <= c.draftTokens {
                                 let fs = model.fusedSpecPreambleAndContextKV(
                                     targets: MLXArray.zeros([1, kWarm + 1], dtype: .int32),
                                     drafts: MLXArray.zeros([1, kWarm], dtype: .int32),
@@ -635,6 +678,10 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
 
     final class State: CBv2MTPRequestState {
         let owner: ObjectIdentifier
+        // Updated on confirmation, after issuing the next prelaunch. Never shared by requests.
+        var twoHitMask = 0
+        var twoHitSamples = 0
+        var preferShort = false
         /// Next round's draft built behind the in-flight verify (`speculateNextRound`);
         /// usable once `confirmedAccepted` is set.
         var speculation: Speculation?
@@ -656,6 +703,9 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             /// Built behind a lookup verify under `CBv2MTPLookupSpeculation`: a drafter
             /// round of the same depth may take it; a lookup round never adopts it.
             var afterLookup = false
+            // The first two scores are unconditional. Unlock later slots only
+            // from a matching, confirmed prepared-width result.
+            var readyDepth: Int = 7
         }
         var paged: PagedState?
         var contiguous: ContiguousState?
@@ -1014,7 +1064,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         let states = batch == 1 ? [singleState!] : requestStates.map { state($0) }
         if batch == 1, selection == nil, !benchmarkNullDrafts,
             let s = singleState, let spec = s.speculation, let accepted = spec.confirmedAccepted,
-            spec.blockDepth >= depth, !spec.afterLookup || spec.blockDepth == depth,
+            spec.readyDepth >= depth, spec.blockDepth >= depth, !spec.afterLookup || spec.blockDepth == depth,
             s.stagedInputCount == 0,
             !s.seedWritten, s.restored == nil, s.pendingRows == accepted
         {
@@ -1048,7 +1098,11 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                 CBv2StepProfiler.record("v2.mtp.draft.chained", seconds: 0)
                 let drafted = spec.blockDepth == depth ? spec.ids : spec.ids[0..., 0 ..< depth]
                 s.stagedInputCount = depth
-                if spec.blockDepth == 3, depth == 2, !spec.afterLookup, let limit = spec.rowCount {
+                if spec.blockDepth == 7, !spec.afterLookup {
+                    // A prepared linear chain can use a shorter physical verification window.
+                    // Preserve the actual count even when the minimum physical width is three.
+                    s.rowCount = spec.rowCount
+                } else if spec.blockDepth == 3, depth == 2, !spec.afterLookup, let limit = spec.rowCount {
                     // A shorter linear prefix keeps the device mask. It never
                     // inherits a sibling flag from a three-draft chain.
                     s.rowCount = MLX.minimum(limit, Inkling2RowSkip.three)
@@ -1187,7 +1241,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             }
             result = stacked(drafts, axis: 1)
             coupledRoundCountForTesting += 1
-        } else if Self.compiledChainEnabled, !(batch == 1 && (depth == 2 || depth == 3 || depth == 4) && rowSkipParameters != nil),
+        } else if Self.compiledChainEnabled, !(batch == 1 && (depth == 2 || depth == 3 || depth == 4 || depth == 7) && rowSkipParameters != nil),
             let base = plan.listedLogits ?? plan.baseLogits
         {
             let chainArgs =
@@ -1202,9 +1256,9 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             var fusedResult: MLXArray? = nil
             var probability: MLXArray?
             var sibState: MLXArray?
-            let useRowSkip = (batch == 1 && (depth == 2 || depth == 3 || depth == 4) && rowSkipParameters != nil)
+            let useRowSkip = batch == 1 && ((2...4).contains(depth) || depth == 7) && rowSkipParameters != nil
             for step in 0 ..< depth {
-                let gStep = (useRowSkip && Inkling2RowSkip.gateDeadSteps && step > 0) ? step : 0
+                let gStep = (depth != 7 && useRowSkip && Inkling2RowSkip.gateDeadSteps && step > 0) ? step : 0
                 let next = model.markovStep(
                     state: markov ?? previous, previous: previous,
                     context: plan.context[0..., step ..< (step + 1), 0...].squeezed(axis: 1),
@@ -1213,7 +1267,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                     needNextState: step < depth - 1)
                 markov = next.state
                 let isFinalAppend = (step == depth - 1 && (depth == 2 || depth == 3 || depth == 4))
-                if useRowSkip, let rowSkipParameters {
+                if useRowSkip, let rowSkipParameters = (depth == 7 ? self.sevenRowParameters : self.rowSkipParameters) {
                     let selected = model.draftWithRowSkip(
                         plan: plan, step: step, latent: next.latent, head: head,
                         previousProbability: probability ?? Inkling2RowSkip.one,
@@ -1430,7 +1484,19 @@ extension Inkling2DSparkDrafter: CBv2MTPEarlyProjecting {
             targetHidden.dim(1) == n
             ? targetHidden.reshaped(n, c.featureWidth)
             : targetHidden.squeezed(axis: 0)[0 ..< n, 0...]
-        let depth = min(max(draftDepth, 1), draftLimit)
+        let offered = min(max(draftDepth, 1), draftLimit)
+        // A short prelaunch still uses the D7 thresholds and both intermediate states.
+        let shortChain = offered == 7 && sevenRowParameters != nil && rowSkipParameters != nil
+            && !CBv2MTPLookupSpeculation.exactAfterLookup
+            && s.preferShort
+        let depth = shortChain ? 3 : offered
+        let linear = depth == 7 || shortChain
+        // First two slots can be physically verified even after a rejection.
+        // Keep all recurrent steps. Only the paired rank and reduce operations
+        // can retire when a linear prefix cannot be extended any further.
+        let firstScoreGate = depth == 7 && !CBv2MTPLookupSpeculation.exactAfterLookup
+            && (2...6).contains(Self.scoreFrom) && sevenRowParameters?.dim(0) == 8
+            ? Self.scoreFrom : 7
 
         var nextRowCount: MLXArray?
         var nextSiblingFlag: MLXArray?
@@ -1443,9 +1509,9 @@ extension Inkling2DSparkDrafter: CBv2MTPEarlyProjecting {
             proposals.reserveCapacity(depth)
             var probability: MLXArray?
             var sibState: MLXArray?
-            let useRowSkip = ((depth == 2 || depth == 3 || depth == 4) && rowSkipParameters != nil)
+            let useRowSkip = ((2...4).contains(depth) || depth == 7) && rowSkipParameters != nil
             for step in 0 ..< depth {
-                let gStep = (useRowSkip && Inkling2RowSkip.gateDeadSteps && step > 0) ? step : 0
+                let gStep = (!linear && useRowSkip && Inkling2RowSkip.gateDeadSteps && step > 0) ? step : 0
                 let next = model.markovStep(
                     state: markov ?? previous, previous: previous,
                     context: plan.context[0..., step ..< (step + 1), 0...].squeezed(axis: 1),
@@ -1453,14 +1519,15 @@ extension Inkling2DSparkDrafter: CBv2MTPEarlyProjecting {
                     previousProbability: probability, rowSkipParameters: rowSkipParameters,
                     needNextState: step < depth - 1)
                 markov = next.state
-                let isFinalAppend = (step == depth - 1 && (depth == 2 || depth == 3 || depth == 4))
-                if useRowSkip, let rowSkipParameters {
+                let isFinalAppend = !linear && (step == depth - 1 && (depth == 2 || depth == 3 || depth == 4))
+                if useRowSkip, let rowSkipParameters = (linear ? self.sevenRowParameters : self.rowSkipParameters) {
                     let selected = model.draftWithRowSkip(
                         plan: plan, step: step, latent: next.latent, head: head,
                         previousProbability: probability ?? Inkling2RowSkip.one,
                         previousRowCount: nextRowCount ?? Inkling2RowSkip.oneRow,
                         parameters: rowSkipParameters,
-                        appendPrev: isFinalAppend ? proposals : [], gateStep: gStep,
+                        appendPrev: isFinalAppend ? proposals : [],
+                        gateStep: step >= firstScoreGate ? step : gStep,
                         previousSiblingState: depth == 2 ? sibState : nil)
                     previous = selected.ids
                     probability = selected.probability
@@ -1557,7 +1624,8 @@ extension Inkling2DSparkDrafter: CBv2MTPEarlyProjecting {
             s.speculation = State.Speculation(
                 verifyDepth: k, blockDepth: depth, startWritten: start, ids: ids, rowCount: nextRowCount,
                 siblingFlag: nextSiblingFlag, sibAware: false,
-                projectedKV: nil, nextContiguousKeys: nextKeys, nextContiguousValues: nextValues)
+                projectedKV: nil, nextContiguousKeys: nextKeys, nextContiguousValues: nextValues,
+                readyDepth: firstScoreGate < 7 ? 2 : depth)
             var roots: [MLXArray] = [ids]
             roots.append(contentsOf: nextKeys)
             roots.append(contentsOf: nextValues)
@@ -1603,7 +1671,8 @@ extension Inkling2DSparkDrafter: CBv2MTPEarlyProjecting {
         s.speculation = State.Speculation(
             verifyDepth: k, blockDepth: depth, startWritten: start, ids: ids, rowCount: nextRowCount,
             siblingFlag: nextSiblingFlag, sibAware: false,
-            projectedKV: projectedKV, nextContiguousKeys: nil, nextContiguousValues: nil)
+            projectedKV: projectedKV, nextContiguousKeys: nil, nextContiguousValues: nil,
+            readyDepth: firstScoreGate < 7 ? 2 : depth)
         var roots: [MLXArray] = [ids]
         for kv in projectedKV { roots.append(contentsOf: [kv.keys, kv.values]) }
         if let nextRowCount { roots.append(nextRowCount) }
@@ -1695,6 +1764,16 @@ extension Inkling2DSparkDrafter: CBv2MTPEarlyProjecting {
             dropSpeculation(requestState: requestState)
             return
         }
+        if sevenRowParameters != nil, !spec.afterLookup,
+           spec.blockDepth == 7 || spec.blockDepth == 3 || spec.blockDepth == 2 {
+            s.twoHitMask = ((s.twoHitMask << 1) | (acceptedDrafts >= 2 ? 1 : 0)) & 4095
+            s.twoHitSamples = min(12, s.twoHitSamples + 1)
+            if s.twoHitSamples == 12 {
+                let hits = s.twoHitMask.nonzeroBitCount
+                if hits <= 3 { s.preferShort = true }
+                if hits >= 6 { s.preferShort = false }
+            }
+        }
         spec.confirmedAccepted = acceptedDrafts
         s.speculation = spec
     }
@@ -1713,7 +1792,7 @@ extension Inkling2DSparkDrafter: CBv2MTPEarlyProjecting {
         guard !benchmarkNullDrafts,
             let s = requestState as? State, s.owner == ObjectIdentifier(self), !s.released,
             let spec = s.speculation, let accepted = spec.confirmedAccepted,
-            spec.blockDepth >= depth, !spec.afterLookup || spec.blockDepth == depth,
+            spec.readyDepth >= depth, spec.blockDepth >= depth, !spec.afterLookup || spec.blockDepth == depth,
             s.stagedInputCount == 0,
             !s.seedWritten, s.restored == nil, s.pendingRows == accepted,
             let contiguous = s.contiguous, contiguous.written == spec.startWritten,
@@ -1723,6 +1802,41 @@ extension Inkling2DSparkDrafter: CBv2MTPEarlyProjecting {
     }
 }
 
+extension Inkling2DSparkDrafter: CBv2MTPPreparedLimitProvider {
+    public func confirmedPreparedWidth(
+        _ depth: Int, limit: MLXArray, for requestState: any CBv2MTPRequestState
+    ) {
+        guard (2...7).contains(depth),
+            let s = requestState as? State, s.owner == ObjectIdentifier(self), !s.released,
+            let spec = s.speculation, spec.blockDepth == 7, !spec.afterLookup,
+            spec.confirmedAccepted != nil, spec.rowCount === limit
+        else { return }
+        s.speculation?.readyDepth = depth
+    }
+
+    public func preparedVerificationRowLimit(for requestState: any CBv2MTPRequestState) -> MLXArray? {
+        guard !benchmarkNullDrafts, sevenRowParameters != nil,
+            let s = requestState as? State, s.owner == ObjectIdentifier(self), !s.released,
+            let spec = s.speculation, !spec.afterLookup,
+            spec.blockDepth == 7 || spec.blockDepth == 3,
+            let accepted = spec.confirmedAccepted, let limit = spec.rowCount,
+            s.stagedInputCount == 0, !s.seedWritten, s.restored == nil, s.pendingRows == accepted
+        else { return nil }
+        if let contiguous = s.contiguous, contiguous.written == spec.startWritten,
+            spec.nextContiguousKeys != nil, spec.nextContiguousValues != nil
+        {
+            // This initialized constant plans a two-proposal target without reading
+            // any in-flight GPU result. Adoption still uses the live device mask.
+            return spec.blockDepth == 3 ? Inkling2RowSkip.three : limit
+        }
+        if let paged = s.paged, paged.written == spec.startWritten, spec.projectedKV != nil {
+            // This initialized constant plans a two-proposal target without reading
+            // any in-flight GPU result. Adoption still uses the live device mask.
+            return spec.blockDepth == 3 ? Inkling2RowSkip.three : limit
+        }
+        return nil
+    }
+}
 
 extension Inkling2DSparkDrafter: CBv2MTPVerificationRowLimitProvider {
     public func verificationRowLimit(for requestState: any CBv2MTPRequestState) -> MLXArray? {

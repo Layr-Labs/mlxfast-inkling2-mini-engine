@@ -1159,7 +1159,7 @@ extension EngineLoopV2 {
         var skippedDrafter = false
         var externalBypassRefused = false
         var lookupProposal: [Int]?
-        if batch == 1, mtp.drafter is any CBv2MTPBatchedBlockDrafter,
+        if !mtp.usesPreparedWidth, batch == 1, mtp.drafter is any CBv2MTPBatchedBlockDrafter,
             mtp.config.acceptance == .exact,
             verifyRows[0].rec.request.sampling.temperature < LogitsPipelineV2.greedyEpsilon,
             let carry = verifyRows[0].carry
@@ -1513,8 +1513,14 @@ extension EngineLoopV2 {
         else { return }
         var requestedDepths: [Int] = []
         if Self.mtpWarmVerifyEnabled || (extK > baseDepth && mtp.drafter is any CBv2MTPExternalDraftBypassing) {
-            if mtp.usesBurstDepth { requestedDepths.append(2) }
-            requestedDepths.append(baseDepth)
+            if mtp.usesPreparedWidth && Self.mtpWarmVerifyEnabled {
+                // A single prepared seven-proposal block can use any physical
+                // width from three rows up to the full verification window.
+                requestedDepths.append(contentsOf: 2...baseDepth)
+            } else {
+                if mtp.usesBurstDepth { requestedDepths.append(2) }
+                requestedDepths.append(baseDepth)
+            }
         }
         if extK > baseDepth, mtp.drafter is any CBv2MTPExternalDraftBypassing {
             requestedDepths.append(extK)

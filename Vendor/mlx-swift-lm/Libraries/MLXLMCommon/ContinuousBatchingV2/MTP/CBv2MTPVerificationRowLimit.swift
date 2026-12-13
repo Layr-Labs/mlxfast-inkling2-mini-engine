@@ -1,5 +1,17 @@
 import MLX
 
+/// A row count for a draft already queued after the previous verification.
+public protocol CBv2MTPPreparedLimitProvider {
+    func preparedVerificationRowLimit(for requestState: any CBv2MTPRequestState) -> MLXArray?
+    func confirmedPreparedWidth(_ depth: Int, limit: MLXArray, for requestState: any CBv2MTPRequestState)
+}
+
+extension CBv2MTPPreparedLimitProvider {
+    public func confirmedPreparedWidth(
+        _ depth: Int, limit: MLXArray, for requestState: any CBv2MTPRequestState
+    ) {}
+}
+
 /// Optional, request-owned device limit for a fixed-width exact verify graph.
 public protocol CBv2MTPVerificationRowLimitProvider {
     func verificationRowLimit(for state: any CBv2MTPRequestState) -> MLXArray?
