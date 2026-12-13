@@ -110,6 +110,7 @@ extension EngineLoopV2 {
         mtp.drafter is any CBv2MTPBatchedBlockDrafter && backend is PagedKVBackend
     }
 
+    static let mtpPrebuildEnabled: Bool = mtpEarlyEmitEnabled
     static let mtpPostVerifySpeculationEnabled: Bool = {
         guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_MTP_POST_VERIFY_SPEC"]
         else { return true }
@@ -627,6 +628,61 @@ extension EngineLoopV2 {
                                 committedRows: [id],
                                 committedTokenCount: confirmed)
                         }
+                    }
+                    if Self.mtpPrebuildEnabled && !mtp.usesMarginalPolicy {
+                        // Emit now, audit strictly first. Non-blocking accounting
+                        // joins the deferred tail after verify r+1 submits.
+                        mtp.recordRound(
+                            drafted: k, accepted: observedAccepted, emitted: confirmed,
+                            audit: CBv2MTPRoundAuditRecord(
+                                requestID: id.raw, drafted: k,
+                                accepted: naturalAccepted, committed: confirmed))
+                        streamRef?.reserveEmission()
+                        enqueueDetokenization(owner: detokRef) {
+                            let text =
+                                emittedTokens.isEmpty ? "" : (detokRef?.push(emittedTokens) ?? "")
+                            streamRef?.emit(
+                                .delta(text: text, tokens: emittedTokens, logprobs: nil),
+                                consumingReservation: true)
+                        }
+                        let deferredStep: AnyObject? = Self.deferRecurrentDropEnabled ? step : nil
+                        pendingMTPPostFinalize = { [self, deferredRecurrentDrops, deferredStep] in
+                            _ = deferredRecurrentDrops
+                            _ = deferredStep
+                            let claimedSeedCost = mtp.claimPendingSeedCost(
+                                decodeRowBucket: decodeRowBucket,
+                                finalizedVerifyIDs: [id],
+                                measurement: stepMeasurement)
+                            mtp.recordStepAcceptance(
+                                drafted: k, accepted: observedAccepted,
+                                observedDrafts: observedDrafts,
+                                decodeRowBucket: decodeRowBucket,
+                                measurement: stepMeasurement)
+                            if let stepMeasurement {
+                                mtp.recordStepCost(
+                                    stepMeasurement,
+                                    wallTimeNanos: completedAtNanos &- wallStarted,
+                                    finalizedPlainWork: false,
+                                    finalizedSeedIDs: [],
+                                    finalizedVerification: true,
+                                    claimedSeedCostNanos: claimedSeedCost,
+                                    completedAtNanos: completedAtNanos,
+                                    committedRows: [id],
+                                    committedTokenCount: confirmed)
+                            }
+                            forwardShapes?.complete(
+                                wallNanos: readbackDone >= wallStarted
+                                    ? readbackDone - wallStarted : nil)
+                            releaseMTPHistoryEvents(historyArrays)
+                            refreshProgressLease(
+                                id: id,
+                                promptTokens: promptTokens,
+                                computedTokens: confirmedComputed,
+                                generatedTokens: confirmedGenerated,
+                                now: config.clock.now())
+                        }
+                        deferredPostFinalize = true
+                        return true
                     }
                     if Self.mtpEarlyEmitEnabled {
                         // Hand the committed tokens to the stream now; only bookkeeping

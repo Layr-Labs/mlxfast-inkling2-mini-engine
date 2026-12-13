@@ -289,6 +289,7 @@ extension Inkling2Kernels {
     /// The work item of a planned grouped GEMV: one (expert, first pair, count)
     /// row of `items`; `ink2_list` lists the expert's pairs in ascending order
     /// (`auto`: MLX binds a pair list of fewer than eight entries as `constant`).
+    /// `PACK_W4` (packed `W=4` plans): 3-bit count at bits 7..9, pairs from bit 10.
     private static let plannedGroupPreamble = """
         const uint tid = thread_index_in_threadgroup;
         const uint nt = threads_per_threadgroup.x;
@@ -298,7 +299,11 @@ extension Inkling2Kernels {
         if constexpr (PACK_PLAN) {
             (void)order;
             ink2_pw = uint(items[ink2_iy]);
-            pairs = int((ink2_pw >> 7u) & 3u);
+            if constexpr (PACK_W4) {
+                pairs = int((ink2_pw >> 7u) & 7u);
+            } else {
+                pairs = int((ink2_pw >> 7u) & 3u);
+            }
             if (pairs == 0) {
                 return;
             }
@@ -311,7 +316,7 @@ extension Inkling2Kernels {
             ink2_off = items[ink2_iy * 3 + 1];
             pairs = items[ink2_iy * 3 + 2];
         }
-        const auto ink2_list = ink2e_make_pair_list<PACK_PLAN>(order, ink2_pw, ink2_off);
+        const auto ink2_list = ink2e_make_pair_list<PACK_PLAN, PACK_W4>(order, ink2_pw, ink2_off);
         """
 
     /// One simdgroup's MMA product of a work item's tile with RB blocks of
@@ -1771,16 +1776,16 @@ extension Inkling2Kernels {
             }
 
             // Compact pair list: when PACK_PLAN is true, unpacks 3 x 5-bit pairs directly
-            // from one 32-bit expert descriptor word (bits 9..23) with zero `order` loads;
-            // otherwise indexes `order[off + i]` identically to the baseline plan.
-            template <bool PACK_PLAN, typename OrdT>
+            // from one 32-bit expert descriptor word (bits 9..23; W4: 4 x 5-bit, bits 10..29)
+            // with zero `order` loads; otherwise indexes `order[off + i]` identically to the baseline plan.
+            template <bool PACK_PLAN, typename OrdT, bool W4 = false>
             struct ink2e_pair_list {
                 const device OrdT* ord;
                 uint word;
                 int off;
                 __attribute__((always_inline)) inline int operator[](int i) const {
                     if constexpr (PACK_PLAN) {
-                        return int((word >> uint(9 + (off + i) * 5)) & 31u);
+                        return int((word >> uint((W4 ? 10 : 9) + (off + i) * 5)) & 31u);
                     } else {
                         return int(ord[off + i]);
                     }
@@ -1789,14 +1794,14 @@ extension Inkling2Kernels {
                     return { ord, word, off + d };
                 }
             };
-            template <bool PACK_PLAN, typename OrdT>
+            template <bool PACK_PLAN, typename OrdT, bool W4 = false>
             struct ink2e_pair_list_const {
                 const constant OrdT* ord;
                 uint word;
                 int off;
                 __attribute__((always_inline)) inline int operator[](int i) const {
                     if constexpr (PACK_PLAN) {
-                        return int((word >> uint(9 + (off + i) * 5)) & 31u);
+                        return int((word >> uint((W4 ? 10 : 9) + (off + i) * 5)) & 31u);
                     } else {
                         return int(ord[off + i]);
                     }
@@ -1805,14 +1810,14 @@ extension Inkling2Kernels {
                     return { ord, word, off + d };
                 }
             };
-            template <bool PACK_PLAN, typename OrdT>
-            __attribute__((always_inline)) inline ink2e_pair_list<PACK_PLAN, OrdT> ink2e_make_pair_list(
+            template <bool PACK_PLAN, bool W4 = false, typename OrdT>
+            __attribute__((always_inline)) inline ink2e_pair_list<PACK_PLAN, OrdT, W4> ink2e_make_pair_list(
                 const device OrdT* ord, uint word, int off
             ) {
                 return { ord, word, off };
             }
-            template <bool PACK_PLAN, typename OrdT>
-            __attribute__((always_inline)) inline ink2e_pair_list_const<PACK_PLAN, OrdT> ink2e_make_pair_list(
+            template <bool PACK_PLAN, bool W4 = false, typename OrdT>
+            __attribute__((always_inline)) inline ink2e_pair_list_const<PACK_PLAN, OrdT, W4> ink2e_make_pair_list(
                 const constant OrdT* ord, uint word, int off
             ) {
                 return { ord, word, off };
@@ -3821,7 +3826,11 @@ inline void ink2e_mxp6_dot_r1(
             int expert = -1, pairs = 0, ink2_off = 0;
             if constexpr (PACK_PLAN) {
                 ink2_pw = uint(items[item]);
-                pairs = int((ink2_pw >> 7u) & 3u);
+                if constexpr (ROWS == 4) {
+                    pairs = int((ink2_pw >> 7u) & 7u);
+                } else {
+                    pairs = int((ink2_pw >> 7u) & 3u);
+                }
                 expert = (pairs > 0) ? int(ink2_pw & 127u) : -1;
             } else {
                 expert = items[item * 3];
@@ -3831,11 +3840,16 @@ inline void ink2e_mxp6_dot_r1(
                 }
             }
             // The producer duplicates p0 into spare slots and records the
-            // DT16 pair width in bits 24..25. Real slots are still bounded by pairs.
+            // DT16 pair width in bits 24..25 (W4: width - 1 in bits 30..31). Real slots are still
+            // bounded by pairs. W4 widens to np == 4 only where np 1..4 run the same per-pair FMA
+            // sequence (NP4_OPT + MPOPT >= 1 + NARROW_MUL h8 decode); otherwise each item keeps pairs.
             if (expert >= 0) {
                 const int sgPairs = (DT == 16 && PACK_PLAN && SINGLE && ROWS == 3 && TOPK == 8)
-                    ? int(ink2_pw >> 24u) : pairs;
-                const auto ink2_list = ink2e_make_pair_list<PACK_PLAN>(order, ink2_pw, ink2_off);
+                    ? int(ink2_pw >> 24u)
+                    : ((DT == 16 && PACK_PLAN && SINGLE && ROWS == 4 && TOPK == 8 && NP4_OPT && MPOPT >= 1
+                        && NARROW_MUL && (DEC_UNPACK >= 1 || DEC_BITREV))
+                        ? (int(ink2_pw >> 30u) + 1) : pairs);
+                const auto ink2_list = ink2e_make_pair_list<PACK_PLAN, ROWS == 4>(order, ink2_pw, ink2_off);
                 const int sub = int(tid) % SK;
                 const int nl = int(tid) / SK;
                 const int n = int(threadgroup_position_in_grid.x) * (int(nt) / SK) + nl;
@@ -4109,7 +4123,7 @@ inline void ink2e_mxp6_dot_r1(
     static let fusedDownPostParallelRows =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FUSED_DOWN_POST_PAR_ROWS"] != "0"
     /// `DARKBLOOM_INKLING2_FUSED_DOWN_DT16=0` disables `Halb-Kachel` (`DT=16, PT=2, TG=384, PF1=1`)
-    /// on `W=3` packed-plan `fusedDownPostSc5` (default ON; `0-ULP`, halves TG size `768 -> 384` for
+    /// on `W=3` (and, with `W12_ROWS4_FAST`, `W=4`: `TG=512`) packed-plan `fusedDownPostSc5` (default ON; `0-ULP`, halves TG size `768 -> 384` for
     /// `2` concurrent TGs/core and `1,152` TGs with zero-divergence `simd_max(pairs)` pairing).
     static let fusedDownPostDT16Enabled =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FUSED_DOWN_DT16"] != "0"
@@ -4117,6 +4131,7 @@ inline void ink2e_mxp6_dot_r1(
     /// across SIMD group 0 via `simd_shuffle` inside `PARTAIL` when `PT * ROWS <= 32` (default ON; 0-ULP).
     static let fusedDownPostParTailShuf =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PARTAIL_SHUF"] != "0"
+    static let w12Rows4FastEnabled = true
     /// `DARKBLOOM_INKLING2_PACK_PLAN`: packs each `W<=3` expert plan item into one 32-bit word
     /// (`7-bit expert | 2-bit count | 3 x 5-bit pair`, with `pair = 8*row + ascendingExpertRank`),
     /// scatters exact score-normalized FP32 weights into `pair` order, and removes `order` loads
@@ -4132,7 +4147,7 @@ inline void ink2e_mxp6_dot_r1(
         gateUp: Inkling2ExpertWeights, down: Inkling2ExpertWeights
     ) -> Bool {
         guard packPlanEnabled, Inkling2Diagnostics.section == nil,
-            (2 ... 3).contains(rows), experts == 128, topK == 8,
+            (2 ... 3).contains(rows) || (rows == 4 && w12Rows4FastEnabled), experts == 128, topK == 8,
             expertGroupGemv, expertGroupPlanned, narrowOperands,
             gemvSite("up"), gemvSite("down")
         else { return false }
@@ -4149,12 +4164,36 @@ inline void ink2e_mxp6_dot_r1(
     /// MXFP8 planned grouped gate/up using preloaded 3-bit warp-coalesced scales (0 K-loop scale loads).
     private static let plannedGateUpGroupBlocksMxSc3Kernel = makePlannedGateUpMxSc3Kernel(withTouch: false)
     private static let plannedGateUpGroupBlocksMxSc3TouchKernel = makePlannedGateUpMxSc3Kernel(withTouch: true)
-    private static func makePlannedGateUpMxSc3Kernel(withTouch: Bool) -> MLXFast.MLXFastKernel {
-        rowLimitedKernel(
-            name: withTouch ? "inkling2_experts_gate_up_group_blocks_mxsc3_touch" : "inkling2_experts_gate_up_group_blocks_mxsc3",
+    private static let plannedGateUpGroupBlocksMxSc3SublaneKernel = makePlannedGateUpMxSc3Kernel(withTouch: false, sublane: true)
+    private static let plannedGateUpGroupBlocksMxSc3SublaneTouchKernel = makePlannedGateUpMxSc3Kernel(withTouch: true, sublane: true)
+    static let mxActSublaneEnabled = true
+    private static let mxSc3SublaneEpilogue = """
+    if constexpr (PACK_PLAN && SINGLE && ACT_TABLE && SK == 8 && MAXP == 3) {
+        float mine = ink2e_chain_total<SK>(acc[0]);
+        #pragma unroll
+        for (int p = 1; p < MAXP; ++p) {
+            if (p >= nb) break;
+            const float placed = simd_shuffle_up(ink2e_chain_total<SK>(acc[p]), ushort(p));
+            if (sub == p) mine = placed;
+        }
+        const bool live = valid && sub < nb;
+        float factor = 0.0f;
+        if (live) factor = caps[(uint(hsel) << 16u) + uint(as_type<ushort>(static_cast<T>(mine)))];
+        const float up = simd_shuffle_down(factor, ushort(SK));
+        if (live && hsel == 0) out[size_t(ink2_list[first + sub]) * (N / 2) + i] = static_cast<T>(factor * up);
+        continue;
+    }
+
+"""
+    private static func makePlannedGateUpMxSc3Kernel(withTouch: Bool, sublane: Bool = false) -> MLXFast.MLXFastKernel {
+        let baseName = withTouch ? "inkling2_experts_gate_up_group_blocks_mxsc3_touch" : "inkling2_experts_gate_up_group_blocks_mxsc3"
+        let lead: String = (withTouch ? "(void)slcDep;\n" : "") + plannedGroupPreamble
+        let epilogue: String = sublane ? mxSc3SublaneEpilogue : ""
+        return rowLimitedKernel(
+            name: sublane ? baseName + "_sl" : baseName,
             inputNames: (withTouch ? ["slcDep"] : []) + ["x", "items", "order", "w", "sc3", "sc", "caps"],
             outputNames: ["out"],
-            source: (withTouch ? "(void)slcDep;\n" : "") + plannedGroupPreamble + """
+            source: lead + """
 
 const int sub = int(tid) % SK, local = int(tid) / SK, hsel = local % 2, perTile = int(nt) / SK / 2;
 const int i = int(threadgroup_position_in_grid.x) * perTile + local / 2;
@@ -4169,6 +4208,8 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
     ink2e_group_mxfp8_sc3_r1<T, WT, K, SK, MAXP, TOPK, PF1, ALL_FIT, MXOPT, MX_U4>(
         x, ink2_list + first, nb, w + r0 * ink2_row_stride<2, K>(),
         sc + r0 * ink2_scale_stride<2, K>(), scRegs, sub, acc, 1);
+
+""" + epilogue + """
     #pragma unroll
     for (int p = 0; p < MAXP; p++) {
         if (p >= nb) break;
@@ -4908,6 +4949,8 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                     groupRouting = planLaunch(expertRoutingInputs([idx]))
                 }
             }
+            // Packed `W=4` plans use the 30-bit layout (count bits 7..9, pairs from bit 10).
+            let packW4 = packedPlan && rows == 4
             let singleBlock = block > 0 && tileAt == 0 && rows <= maxPairs
             func packedScaleBank(_ bank: Inkling2ExpertWeights, n: Int, k: Int, needGru1: Bool)
                 -> Inkling2NVFP4Scales5Bank?
@@ -4951,7 +4994,7 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                 let upLaunch = launches.launch(upKey) {
                     var extra: [(String, any KernelTemplateArg)] =
                         [("MAXP", maxPairs), ("SINGLE", singleBlock), ("MODE", ps.mode), ("PF1", pf), ("ALL_FIT", ps.allFit),
-                         ("ACT_TABLE", actTable), ("PACK_PLAN", packedPlan)]
+                         ("ACT_TABLE", actTable), ("PACK_PLAN", packedPlan), ("PACK_W4", packW4)]
                         + (isMx
                             ? [("MXOPT", mpOpt), ("MX_U4", moeBit4)]
                             : [("MPOPT", mpOpt), ("SPLIT", expertSc5Split), ("NP4_OPT", moeBit4), ("WTILE", useWTile),
@@ -4961,7 +5004,9 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                     let kern = p6 != nil
                         ? (hasTouch ? plannedGateUpGroupBlocksMxP6TouchKernel : plannedGateUpGroupBlocksMxP6Kernel)
                         : (isMx
-                            ? (hasTouch ? plannedGateUpGroupBlocksMxSc3TouchKernel : plannedGateUpGroupBlocksMxSc3Kernel)
+                            ? (mxActSublaneEnabled
+                                ? (hasTouch ? plannedGateUpGroupBlocksMxSc3SublaneTouchKernel : plannedGateUpGroupBlocksMxSc3SublaneKernel)
+                                : (hasTouch ? plannedGateUpGroupBlocksMxSc3TouchKernel : plannedGateUpGroupBlocksMxSc3Kernel))
                             : (hasTouch ? plannedGateUpGroupBlocksSc5TouchKernel : plannedGateUpGroupBlocksSc5Kernel))
                     return kern.prepare(template: template(gateUp, n: gateUp.outputs, k: hidden, pf: 1, shared: true) + extra,
                         grid: ((intermediate + upPerTile - 1) / upPerTile * upThreads, slots, 1),
@@ -4995,7 +5040,7 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                                 + [("RU", gru), ("MAXP", maxPairs)]
                                 + (block > 0 ? [("SINGLE", singleBlock)] : [])
                                 + (tileAt > 0 ? [("TILEAT", tileAt), ("TPT", upPerTile / 4)] : [])
-                                + (groupPlanned ? [("PACK_PLAN", packedPlan)] : []),
+                                + (groupPlanned ? [("PACK_PLAN", packedPlan), ("PACK_W4", packW4)] : []),
                             grid: ((intermediate + upPerTile - 1) / upPerTile * upThreads, slots, 1),
                             threadGroup: (upThreads, 1, 1),
                             outputShapes: [[pairs, intermediate]], outputDTypes: [x.dtype])
@@ -5030,7 +5075,7 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                 let downLaunch = launches.launch(downKey) {
                     var extra: [(String, any KernelTemplateArg)] =
                         [("MAXP", maxPairs), ("SINGLE", singleBlock), ("MODE", ps.mode), ("PF1", pf), ("ALL_FIT", ps.allFit),
-                         ("PACK_PLAN", packedPlan)]
+                         ("PACK_PLAN", packedPlan), ("PACK_W4", packW4)]
                         + (isMx
                             ? [("MXOPT", mpOpt), ("MX_U4", moeBit4)]
                             : [("MPOPT", mpOpt), ("SPLIT", expertSc5Split), ("NP4_OPT", moeBit4), ("WTILE", useWTile),
@@ -5050,7 +5095,8 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                     req.rows == rows, groupRouting.count == 2, slots * downThreads <= 1024,
                     downThreads % 32 == 0, hidden % downPerTile == 0
                 {
-                    let useDT16 = fusedDownPostDT16Enabled && rows == 3 && packedPlan && singleBlock
+                    let useDT16 = fusedDownPostDT16Enabled && (rows == 3 || (rows == 4 && w12Rows4FastEnabled))
+                        && packedPlan && singleBlock
                         && downThreads == 32 && downPerTile == 4 && hidden % 2 == 0
                     let fusedDT = useDT16 ? 16 : downThreads
                     let fusedPT = useDT16 ? 2 : downPerTile
@@ -5113,7 +5159,7 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                             + [("MAXP", maxPairs)]
                             + (block > 0 ? [("SINGLE", singleBlock)] : [])
                             + (tileAt > 0 ? [("TILEAT", tileAt), ("TPT", downPerTile / 8)] : [])
-                            + (groupPlanned ? [("PACK_PLAN", packedPlan)] : []),
+                            + (groupPlanned ? [("PACK_PLAN", packedPlan), ("PACK_W4", packW4)] : []),
                         grid: ((hidden + downPerTile - 1) / downPerTile * downThreads, slots, 1),
                         threadGroup: (downThreads, 1, 1),
                         outputShapes: [[pairs, hidden]], outputDTypes: [x.dtype])
