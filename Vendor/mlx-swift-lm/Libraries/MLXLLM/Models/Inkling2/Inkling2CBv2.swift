@@ -104,7 +104,12 @@ enum Inkling2EarlySubmit {
     }
     private static let d74Enabled =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_D7_4"] != "0"
-    static let verifyStride = max(0, env("DARKBLOOM_INKLING2_LAYER_SUBMIT") ?? (d74Enabled ? 6 : 4))
+    private static let explicitLayerSubmit = env("DARKBLOOM_INKLING2_LAYER_SUBMIT")
+    static let verifyStride = max(0, explicitLayerSubmit ?? (d74Enabled ? 6 : 4))
+    static let verifyLateStride: Int = {
+        if let v = env("DARKBLOOM_INKLING2_LAYER_SUBMIT_LATE") { return max(0, v) }
+        return (explicitLayerSubmit == nil && d74Enabled) ? 8 : verifyStride
+    }()
     static let prefillStride = max(0, env("DARKBLOOM_INKLING2_LAYER_SUBMIT_PREFILL") ?? verifyStride)
     static let serialStride = max(0, env("DARKBLOOM_INKLING2_LAYER_SUBMIT_SERIAL") ?? 0)
     static let firstFlush: Int? = {
@@ -113,13 +118,17 @@ enum Inkling2EarlySubmit {
     }()
     @TaskLocal static var strideOverride: Int? = nil
 
-    static func plan(length: Int, prefill: Bool, rowExact: Bool) -> (first: Int, stride: Int)? {
+    static func plan(length: Int, prefill: Bool, rowExact: Bool) -> (first: Int, stride: Int, lateStride: Int)? {
         let s: Int
-        if let o = strideOverride { s = max(0, o) }
-        else if prefill { guard length > 16 else { return nil }; s = prefillStride }
-        else if rowExact { s = length >= 2 ? verifyStride : serialStride }
+        let late: Int
+        if let o = strideOverride { s = max(0, o); late = s }
+        else if prefill { guard length > 16 else { return nil }; s = prefillStride; late = s }
+        else if rowExact {
+            if length >= 2 { s = verifyStride; late = verifyLateStride > 0 ? verifyLateStride : s }
+            else { s = serialStride; late = s }
+        }
         else { return nil }
-        return s > 0 ? (prefill ? s : (firstFlush ?? s), s) : nil
+        return s > 0 ? (prefill ? s : (firstFlush ?? s), s, late) : nil
     }
 }
 
