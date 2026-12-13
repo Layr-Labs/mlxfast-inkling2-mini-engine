@@ -3413,6 +3413,13 @@ extension Inkling2PagedAttentionMetal {
         // QPT = 2 and L = 2...4 give one or two groups per KV head.
         var b = csOnce(source, "const int b = (int)threadgroup_position_in_grid.y;", "constexpr int b = 0;")
         b = csOnce(b, "const int nrows = (int)threadgroups_per_grid.y;", "constexpr int nrows = 1;")
+        // directPrefix requires base == 0 and qstart + L <= window (or no window).
+        // Every live row therefore has lowest_key == 0, including sibling rows.
+        // Keep the per-query upper bound and the live-row predicates intact.
+        b = csOnce(b, "const int qstart = info[0], base = info[1], tlen = info[2], window = info[3];", """
+            const int qstart = info[0], tlen = info[2];
+                constexpr int base = 0, window = 0;
+            """)
         b = csOnce(b, """
             const int kvh = (int)threadgroup_position_in_grid.x / groups;
             const int g = (int)threadgroup_position_in_grid.x % groups;
