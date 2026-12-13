@@ -3586,9 +3586,10 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         eval(packed, stats)
         let st = stats.asArray(UInt32.self)
         guard st[0] == 0 else { return nil }
+        let planes = isMx ? Inkling2MXPlane.build(packed, k: k, prompt: true) : nil
         return RegNaxBank(
             format: bank.format, experts: e, outputs: n, inputs: k, isW13: isW13,
-            chunks: packed, allFit: st[1] == 0, rawGroups: st[1], bitrev: useBitrev)
+            chunks: planes ?? packed, allFit: st[1] == 0, rawGroups: st[1], bitrev: useBitrev)
     }
 
     private static var regNaxUsesAdapt: Bool { regNaxMode == 0 }
@@ -3805,6 +3806,8 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         }
 
         let compactGrid = gridTiles < maxTiles
+        let mxPlane = isMx && pack.chunks.ndim == 2 && pack.chunks.dim(1) == Inkling2MXPlane.promptWords
+        let mxLayoutFlag = mxPlane ? 1 << 48 : 0
         let kind = (isMx ? 40 : 32) + (up ? 1 : 0) + (table ? 2 : 0) + (allFit ? 4 : 0)
             + (gridXY ? 64 : 0) + (fastDeq ? 128 : 0)
             + (interleave ? 256 : 0) + (inlineRaw ? 512 : 0)
@@ -3813,7 +3816,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
             + (effUseACT ? 32768 : 0) + (effTight << 16) + (registerUnpack ? 1 << 20 : 0)
             + (nvUnpack12Op ? 1 << 21 : 0) + (nvNarrowMul ? 1 << 22 : 0)
             + (compactGrid ? 1 << 23 : 0) + (nvUnpackBitrev ? 1 << 24 : 0) + (banded ? 1 << 25 : 0)
-            + (colBand << 26)
+            + (colBand << 26) + mxLayoutFlag
         let tileDepth = effGatherBK > 0 ? effGatherBK : ((isMx && !mxBK64) ? 32 : 64)
         let key = Key(
             kind: kind, format: effLmode * 32 + effSgN * 4 + (compactGrid ? (gridTiles << 8) : 0),
@@ -3831,7 +3834,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                         ("TOPK", topK), ("LMODE", effLmode), ("SGN", effSgN),
                         ("UP", up), ("TABLE", table), ("ALL_FIT", allFit), ("GRIDXY", gridXY),
                         ("FAST_DEQ", fastDeq), ("INTERLEAVE_FLAG", interleave),
-                        ("INLINE_RAW", inlineRaw), ("BK64", mxBK64),
+                        ("INLINE_RAW", inlineRaw), ("BK64", mxBK64), ("MX_PLANE", mxPlane),
                         ("GATHER_BK", effGatherBK), ("USE_ACT", effUseACT), ("TIGHT", effTight),
                         ("COMPACT_GRID", compactGrid), ("COL_BAND", colBand),
                     ],
@@ -5552,6 +5555,22 @@ if constexpr (!COMPACT_GRID) {
         header: activationHeader + "\n" + regNaxHeader)
     }
 
+    private static let mxReadHeader =
+        Inkling2MXPlane.header + #"""
+
+            template <bool PLANE>
+            __attribute__((always_inline))
+            inline void ink2mx_prompt(const device uint4* chunk, uint step, uint lane,
+                                      thread uint4& lo, thread uint4& hi) {
+                if constexpr (PLANE) {
+                    ink2mx::load<2304u>(reinterpret_cast<const device uint*>(chunk + 8u), step, lane, lo, hi);
+                } else {
+                    const uint offset = 8u + step * 64u + lane * 2u;
+                    lo = chunk[offset]; hi = chunk[offset + 1u];
+                }
+            }
+            """#
+
     // Runtime Register-to-NAX cap64 1-dispatch MXFP8-UE3 + HW FP8 kernel (0 B TG, 0 barriers, zero-IPF)
     private static let regNaxMXFP8Kernel = MLXFast.metalKernel(
         name: "inkling2_regnax_mxfp8",
@@ -5588,6 +5607,7 @@ const bool hi_y = (((lane >> 3u) & 1u) != 0u), hi_1 = ((lane & 1u) != 0u);
 const uint n_base = ((lane >> 1u) & 3u) | ((lane >> 2u) & 4u);
 const uint k_slot = (lane & 1u) | (((lane >> 3u) & 1u) << 1u);
 constexpr uint N_CHUNKS = uint(K / 288);
+constexpr ulong CH_STRIDE = MX_PLANE ? 592ul : 584ul;
 const ulong nt_ch_base = (ulong(expert) * uint(N >> 5) + nt) * N_CHUNKS;
 
 auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
@@ -5633,10 +5653,10 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
             }
 
             auto run_mx_act = [&](thread auto& cT1_ref) __attribute__((always_inline)) {
-            ulong ch_off = nt_ch_base * 584ul;
+            ulong ch_off = nt_ch_base * CH_STRIDE;
             uint sc_cur = reinterpret_cast<const device uint*>(chunk_buf + ch_off)[lane];
-            uint4 w0_cur = chunk_buf[ch_off + 8ul + lane * 2u + 0u];
-            uint4 w1_cur = chunk_buf[ch_off + 8ul + lane * 2u + 1u];
+            uint4 w0_cur, w1_cur;
+            ink2mx_prompt<MX_PLANE>(chunk_buf + ch_off, 0u, lane, w0_cur, w1_cur);
 
             for (uint ch = 0u; ch < N_CHUNKS; ++ch) {
                 const uint bcode = sc_cur >> 27u, sbase = 96u + bcode;
@@ -5649,14 +5669,11 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                     if constexpr (TIGHT == 0 || GATHER_BK == 32) {
                         w0 = w0_cur; w1 = w1_cur;
                         if (r + 1u < 9u) {
-                            const ulong wbn = ch_off + 8ul + ulong(r + 1u) * 64ul;
-                            w0_cur = chunk_buf[wbn + lane * 2u + 0u];
-                            w1_cur = chunk_buf[wbn + lane * 2u + 1u];
+                            ink2mx_prompt<MX_PLANE>(chunk_buf + ch_off, r + 1u, lane, w0_cur, w1_cur);
                         } else if (ch + 1u < N_CHUNKS) {
-                            const ulong nco = ch_off + 584ul;
+                            const ulong nco = ch_off + CH_STRIDE;
                             sc_cur = reinterpret_cast<const device uint*>(chunk_buf + nco)[lane];
-                            w0_cur = chunk_buf[nco + 8ul + lane * 2u + 0u];
-                            w1_cur = chunk_buf[nco + 8ul + lane * 2u + 1u];
+                            ink2mx_prompt<MX_PLANE>(chunk_buf + nco, 0u, lane, w0_cur, w1_cur);
                         }
                     }
                     if constexpr (!ALL_FIT) {
@@ -5710,14 +5727,11 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                         uint4 wh = uint4(w0u.y, w0u.w, w1u.y, w1u.w);
                         if constexpr (TIGHT >= 1) {
                             if (r + 1u < 9u) {
-                                const ulong wbn = ch_off + 8ul + ulong(r + 1u) * 64ul;
-                                w0_cur = chunk_buf[wbn + lane * 2u + 0u];
-                                w1_cur = chunk_buf[wbn + lane * 2u + 1u];
+                                ink2mx_prompt<MX_PLANE>(chunk_buf + ch_off, r + 1u, lane, w0_cur, w1_cur);
                             } else if (ch + 1u < N_CHUNKS) {
-                                const ulong nco = ch_off + 584ul;
+                                const ulong nco = ch_off + CH_STRIDE;
                                 sc_cur = reinterpret_cast<const device uint*>(chunk_buf + nco)[lane];
-                                w0_cur = chunk_buf[nco + 8ul + lane * 2u + 0u];
-                                w1_cur = chunk_buf[nco + 8ul + lane * 2u + 1u];
+                                ink2mx_prompt<MX_PLANE>(chunk_buf + nco, 0u, lane, w0_cur, w1_cur);
                             }
                         }
                         if constexpr (DUAL16) {
@@ -5740,7 +5754,7 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                         }
                     }
                 }
-                ch_off += 584ul;
+                ch_off += CH_STRIDE;
             }
             if constexpr (DUAL16) {
                 rnax::store_ct<UP, TABLE, false, N>(cT0, r_lo, r_lo, r_hi, 1u, nt, 1.0f, caps, out);
@@ -5773,10 +5787,10 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
             #pragma clang loop unroll(full)
             for (ushort i = 0; i < cT0.get_capacity(); ++i) if (cT0.is_valid_element(i)) cT0[i] = 0.0f;
 
-            ulong ch_off = nt_ch_base * 584ul;
+            ulong ch_off = nt_ch_base * CH_STRIDE;
             uint sc_cur = reinterpret_cast<const device uint*>(chunk_buf + ch_off)[lane];
-            uint4 w0_cur = chunk_buf[ch_off + 8ul + lane * 2u + 0u];
-            uint4 w1_cur = chunk_buf[ch_off + 8ul + lane * 2u + 1u];
+            uint4 w0_cur, w1_cur;
+            ink2mx_prompt<MX_PLANE>(chunk_buf + ch_off, 0u, lane, w0_cur, w1_cur);
 
             for (uint ch = 0u; ch < N_CHUNKS; ++ch) {
                 const uint bcode = sc_cur >> 27u, sbase = 96u + bcode;
@@ -5789,14 +5803,11 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                     if constexpr (TIGHT == 0 || GATHER_BK == 32) {
                         w0 = w0_cur; w1 = w1_cur;
                         if (r + 1u < 9u) {
-                            const ulong wbn = ch_off + 8ul + ulong(r + 1u) * 64ul;
-                            w0_cur = chunk_buf[wbn + lane * 2u + 0u];
-                            w1_cur = chunk_buf[wbn + lane * 2u + 1u];
+                            ink2mx_prompt<MX_PLANE>(chunk_buf + ch_off, r + 1u, lane, w0_cur, w1_cur);
                         } else if (ch + 1u < N_CHUNKS) {
-                            const ulong nco = ch_off + 584ul;
+                            const ulong nco = ch_off + CH_STRIDE;
                             sc_cur = reinterpret_cast<const device uint*>(chunk_buf + nco)[lane];
-                            w0_cur = chunk_buf[nco + 8ul + lane * 2u + 0u];
-                            w1_cur = chunk_buf[nco + 8ul + lane * 2u + 1u];
+                            ink2mx_prompt<MX_PLANE>(chunk_buf + nco, 0u, lane, w0_cur, w1_cur);
                         }
                     }
                     if constexpr (!ALL_FIT) {
@@ -5840,14 +5851,11 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                         uint4 wh = uint4(w0u.y, w0u.w, w1u.y, w1u.w);
                         if constexpr (TIGHT >= 1) {
                             if (r + 1u < 9u) {
-                                const ulong wbn = ch_off + 8ul + ulong(r + 1u) * 64ul;
-                                w0_cur = chunk_buf[wbn + lane * 2u + 0u];
-                                w1_cur = chunk_buf[wbn + lane * 2u + 1u];
+                                ink2mx_prompt<MX_PLANE>(chunk_buf + ch_off, r + 1u, lane, w0_cur, w1_cur);
                             } else if (ch + 1u < N_CHUNKS) {
-                                const ulong nco = ch_off + 584ul;
+                                const ulong nco = ch_off + CH_STRIDE;
                                 sc_cur = reinterpret_cast<const device uint*>(chunk_buf + nco)[lane];
-                                w0_cur = chunk_buf[nco + 8ul + lane * 2u + 0u];
-                                w1_cur = chunk_buf[nco + 8ul + lane * 2u + 1u];
+                                ink2mx_prompt<MX_PLANE>(chunk_buf + nco, 0u, lane, w0_cur, w1_cur);
                             }
                         }
                         const vec<bfloat, 4> h0 = rnax::hw_e4m3x4_bf(as_type<uchar4>(wh.x)) * bsc0;
@@ -5862,7 +5870,7 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                         op0.run(sa1, wCT, cT0);
                     }
                 }
-                ch_off += 584ul;
+                ch_off += CH_STRIDE;
             }
             rnax::store_ct<UP, TABLE, false, N>(cT0, base_row, r_lo, r_hi, uint(M0 / 16), nt, 1.0f, caps, out);
         }
@@ -5883,10 +5891,10 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
     #pragma clang loop unroll(full)
     for (ushort i = 0; i < cT0.get_capacity(); ++i) if (cT0.is_valid_element(i)) cT0[i] = 0.0f;
 
-    ulong ch_off = nt_ch_base * 584ul;
+    ulong ch_off = nt_ch_base * CH_STRIDE;
     uint sc_cur = reinterpret_cast<const device uint*>(chunk_buf + ch_off)[lane];
-    uint4 w0_cur = chunk_buf[ch_off + 8ul + lane * 2u + 0u];
-    uint4 w1_cur = chunk_buf[ch_off + 8ul + lane * 2u + 1u];
+    uint4 w0_cur, w1_cur;
+    ink2mx_prompt<MX_PLANE>(chunk_buf + ch_off, 0u, lane, w0_cur, w1_cur);
 
     if constexpr (BK64) {
         constexpr uint N_K64 = uint(K / 64);
@@ -5903,18 +5911,15 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                 const uint bc_now = bcode;
                 ++r;
                 if (r < 9u) {
-                    const ulong wbn = ch_off + 8ul + ulong(r) * 64ul;
-                    w0_cur = chunk_buf[wbn + lane * 2u + 0u];
-                    w1_cur = chunk_buf[wbn + lane * 2u + 1u];
+                    ink2mx_prompt<MX_PLANE>(chunk_buf + ch_off, r, lane, w0_cur, w1_cur);
                 } else {
                     r = 0u;
                     ++ch;
-                    ch_off += 584ul;
+                    ch_off += CH_STRIDE;
                     if (ch < N_CHUNKS) {
                         sc_cur = reinterpret_cast<const device uint*>(chunk_buf + ch_off)[lane];
                         bcode = sc_cur >> 27u; sbase = 96u + bcode;
-                        w0_cur = chunk_buf[ch_off + 8ul + lane * 2u + 0u];
-                        w1_cur = chunk_buf[ch_off + 8ul + lane * 2u + 1u];
+                        ink2mx_prompt<MX_PLANE>(chunk_buf + ch_off, 0u, lane, w0_cur, w1_cur);
                     }
                 }
                 if constexpr (!ALL_FIT) {
@@ -5957,14 +5962,11 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                     uint e_u8 = sbase + (sc_cur & 7u);
                     sc_cur >>= 3u;
                     if (r + 1u < 9u) {
-                        const ulong wbn = ch_off + 8ul + ulong(r + 1u) * 64ul;
-                        w0_cur = chunk_buf[wbn + lane * 2u + 0u];
-                        w1_cur = chunk_buf[wbn + lane * 2u + 1u];
+                        ink2mx_prompt<MX_PLANE>(chunk_buf + ch_off, r + 1u, lane, w0_cur, w1_cur);
                     } else if (ch + 1u < N_CHUNKS) {
-                        const ulong nco = ch_off + 584ul;
+                        const ulong nco = ch_off + CH_STRIDE;
                         sc_cur = reinterpret_cast<const device uint*>(chunk_buf + nco)[lane];
-                        w0_cur = chunk_buf[nco + 8ul + lane * 2u + 0u];
-                        w1_cur = chunk_buf[nco + 8ul + lane * 2u + 1u];
+                        ink2mx_prompt<MX_PLANE>(chunk_buf + nco, 0u, lane, w0_cur, w1_cur);
                     }
                     if constexpr (!ALL_FIT) {
                         if (__builtin_expect(bcode >= 31u, 0)) {
@@ -6003,14 +6005,11 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                         uint e_u8 = sbase + (sc_cur & 7u);
                         sc_cur >>= 3u;
                         if (r + 1u < 9u) {
-                            const ulong wbn = ch_off + 8ul + ulong(r + 1u) * 64ul;
-                            w0_cur = chunk_buf[wbn + lane * 2u + 0u];
-                            w1_cur = chunk_buf[wbn + lane * 2u + 1u];
+                            ink2mx_prompt<MX_PLANE>(chunk_buf + ch_off, r + 1u, lane, w0_cur, w1_cur);
                         } else if (ch + 1u < N_CHUNKS) {
-                            const ulong nco = ch_off + 584ul;
+                            const ulong nco = ch_off + CH_STRIDE;
                             sc_cur = reinterpret_cast<const device uint*>(chunk_buf + nco)[lane];
-                            w0_cur = chunk_buf[nco + 8ul + lane * 2u + 0u];
-                            w1_cur = chunk_buf[nco + 8ul + lane * 2u + 1u];
+                            ink2mx_prompt<MX_PLANE>(chunk_buf + nco, 0u, lane, w0_cur, w1_cur);
                         }
                         if constexpr (DO_RAW) {
                             if (bcode >= 31u) {
@@ -6055,14 +6054,11 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                     uint e_u8 = sbase + (sc_cur & 7u);
                     sc_cur >>= 3u;
                     if (r + 1u < 9u) {
-                        const ulong wbn = ch_off + 8ul + ulong(r + 1u) * 64ul;
-                        w0_cur = chunk_buf[wbn + lane * 2u + 0u];
-                        w1_cur = chunk_buf[wbn + lane * 2u + 1u];
+                        ink2mx_prompt<MX_PLANE>(chunk_buf + ch_off, r + 1u, lane, w0_cur, w1_cur);
                     } else if (ch + 1u < N_CHUNKS) {
-                        const ulong nco = ch_off + 584ul;
+                        const ulong nco = ch_off + CH_STRIDE;
                         sc_cur = reinterpret_cast<const device uint*>(chunk_buf + nco)[lane];
-                        w0_cur = chunk_buf[nco + 8ul + lane * 2u + 0u];
-                        w1_cur = chunk_buf[nco + 8ul + lane * 2u + 1u];
+                        ink2mx_prompt<MX_PLANE>(chunk_buf + nco, 0u, lane, w0_cur, w1_cur);
                     }
                     if constexpr (!ALL_FIT) {
                         if (__builtin_expect(bcode >= 31u, 0)) {
@@ -6092,7 +6088,7 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                     op0.run(s0, wCT, cT0);
                 }
             }
-            ch_off += 584ul;
+            ch_off += CH_STRIDE;
         }
     }
     rnax::store_ct<UP, TABLE, false, N>(cT0, base_row, r_lo, r_hi, uint(M0 / 16), nt, 1.0f, caps, out);
@@ -6109,5 +6105,5 @@ if constexpr (!COMPACT_GRID) {
 }
 }
 """#,
-        header: activationHeader + "\n" + regNaxHeader)
+        header: activationHeader + "\n" + regNaxHeader + "\n" + mxReadHeader)
 }
