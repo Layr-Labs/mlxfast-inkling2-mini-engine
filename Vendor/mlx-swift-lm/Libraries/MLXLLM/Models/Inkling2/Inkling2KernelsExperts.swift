@@ -708,6 +708,11 @@ extension Inkling2Kernels {
     private static let expertPlaneStream =
         expertGroupKnob("DARKBLOOM_INKLING2_MOE_PLANE_STREAM", default: 1) != 0
 
+    /// W3 packed SC5 activation loads. Bit 0 shares four gate/up rows within
+    /// a SIMD group, bit 1 shares two down rows within each DT16 item.
+    private static let sc5Broadcast = expertGroupKnob(
+        "DARKBLOOM_INKLING2_SC5_BROADCAST", default: 3)
+
     /// `0-ULP` decode NVFP4 scale-word running right-shift (`INK2_DEC_SW_SHIFT=0|1`, default `1`):
     /// replaces per-iteration `it * 10` variable shifts in `ink2e_sc5_f2` with a running `sw >>= 10` (`8` for mode 2).
     static let expertDecSwShift: Bool = {
@@ -757,6 +762,7 @@ extension Inkling2Kernels {
         "DARKBLOOM_INKLING2_NVFP4_SC5_DN_PF": 0 ... 2,
         "DARKBLOOM_INKLING2_MOE_SC5_OPT": 0 ... 2,
         "DARKBLOOM_INKLING2_MOE_SC5_SPLIT": 0 ... 1,
+        "DARKBLOOM_INKLING2_SC5_BROADCAST": 0 ... 3,
         "DARKBLOOM_INKLING2_MOE_ACT_TABLE": 0 ... 1,
         "DARKBLOOM_INKLING2_MOE_MXFP8_OPT": 0 ... 2,
         "DARKBLOOM_INKLING2_MOE_GROUP_TG": 32 ... 128,
@@ -2321,11 +2327,43 @@ extension Inkling2Kernels {
                 return a;
             }
 
-            template <typename T, bool DEC_BITREV = false>
+            // Read a complete K256 slab once per input and work item. The
+            // original plane reader addresses word 4*q+j of this lane's K32.
+            // Only whole SIMD groups with every scale available enter here.
+            template <int K>
+            struct ink2e_sc5_shared_x {
+                uint4 lo, hi;
+                ushort src;
+
+                __attribute__((always_inline)) inline uint operator[](int i) const {
+                    const ushort q = ushort(i >> 2);
+                    const int j = i & 3;
+                    if constexpr (K == 2304) {
+                        return simd_shuffle(lo[j], ushort(src + q));
+                    } else {
+                        return simd_shuffle((q & 1) ? hi[j] : lo[j], ushort(src + (q >> 1)));
+                    }
+                }
+            };
+
+            template <int K>
+            __attribute__((always_inline))
+            inline ink2e_sc5_shared_x<K> ink2e_sc5_share(const device uint4* packet, uint lane) {
+                const uint sub = lane & 7u;
+                const device uint4* slab = packet - 4u * sub;
+                if constexpr (K == 2304) {
+                    return { slab[lane], uint4(0), ushort(4u * sub) };
+                } else {
+                    // Each DT16 half has its own list and possibly a different expert.
+                    const uint v = 2u * (lane & 15u);
+                    return { slab[v], slab[v + 1u], ushort((lane & 16u) + 2u * sub) };
+                }
+            }
+
+            template <typename T, bool DEC_BITREV, typename X>
             __attribute__((always_inline))
             inline float ink2e_dot_nvfp4_plane_h2(
-                uint4 wv, half2 hab, const device uint4* xp, float a) {
-                const device uint* u0 = (const device uint*)xp;
+                uint4 wv, half2 hab, X u0, float a) {
                 const half2 hsa = half2(hab.x), hsb = half2(hab.y);
                 const ink2e_e2m1_h8 h0 = ink2e_unpack_h8_hscale<DEC_BITREV>(wv.x, hsa);
                 const ink2e_e2m1_h8 h1 = ink2e_unpack_h8_hscale<DEC_BITREV>(wv.y, hsa);
@@ -2364,15 +2402,26 @@ extension Inkling2Kernels {
                 w = ink2e_h8_pair<J>(h3); a0 = ink2e_fma_f2<T>(w, x03, a0); a1 = ink2e_fma_f2<T>(w, x13, a1);
             }
 
-            template <int J, typename T>
+            template <int J, typename T, typename X>
             __attribute__((always_inline))
             inline void ink2e_nvfp4_dot2_plane_nh8(
                 ink2e_e2m1_h8 h0, ink2e_e2m1_h8 h1, ink2e_e2m1_h8 h2, ink2e_e2m1_h8 h3,
-                const device uint* p0, const device uint* p1,
+                X p0, X p1,
                 thread float& a0, thread float& a1) {
                 ink2e_nvfp4_dot2_nh8<J, T>(h0, h1, h2, h3,
                     p0[J], p0[J + 4], p0[J + 8], p0[J + 12],
                     p1[J], p1[J + 4], p1[J + 8], p1[J + 12], a0, a1);
+            }
+
+            template <typename T, typename X>
+            __attribute__((always_inline))
+            inline void ink2e_nvfp4_dot2_planes_nh8(
+                ink2e_e2m1_h8 h0, ink2e_e2m1_h8 h1, ink2e_e2m1_h8 h2, ink2e_e2m1_h8 h3,
+                X u0, X u1, thread float& a0, thread float& a1) {
+                ink2e_nvfp4_dot2_plane_nh8<0, T>(h0, h1, h2, h3, u0, u1, a0, a1);
+                ink2e_nvfp4_dot2_plane_nh8<1, T>(h0, h1, h2, h3, u0, u1, a0, a1);
+                ink2e_nvfp4_dot2_plane_nh8<2, T>(h0, h1, h2, h3, u0, u1, a0, a1);
+                ink2e_nvfp4_dot2_plane_nh8<3, T>(h0, h1, h2, h3, u0, u1, a0, a1);
             }
 
             template <int J, typename T>
@@ -2391,16 +2440,27 @@ extension Inkling2Kernels {
             }
 
             // The narrow-multiply 3-row dot with the activations read a plane at a time (as ink2e_nvfp4_dot3_plane_h8).
-            template <int J, typename T>
+            template <int J, typename T, typename X>
             __attribute__((always_inline))
             inline void ink2e_nvfp4_dot3_plane_nh8(
                 ink2e_e2m1_h8 h0, ink2e_e2m1_h8 h1, ink2e_e2m1_h8 h2, ink2e_e2m1_h8 h3,
-                const device uint* p0, const device uint* p1, const device uint* p2,
+                X p0, X p1, X p2,
                 thread float& a0, thread float& a1, thread float& a2) {
                 ink2e_nvfp4_dot3_nh8<J, T>(h0, h1, h2, h3,
                     p0[J], p0[J + 4], p0[J + 8], p0[J + 12],
                     p1[J], p1[J + 4], p1[J + 8], p1[J + 12],
                     p2[J], p2[J + 4], p2[J + 8], p2[J + 12], a0, a1, a2);
+            }
+
+            template <typename T, typename X>
+            __attribute__((always_inline))
+            inline void ink2e_nvfp4_dot3_planes_nh8(
+                ink2e_e2m1_h8 h0, ink2e_e2m1_h8 h1, ink2e_e2m1_h8 h2, ink2e_e2m1_h8 h3,
+                X u0, X u1, X u2, thread float& a0, thread float& a1, thread float& a2) {
+                ink2e_nvfp4_dot3_plane_nh8<0, T>(h0, h1, h2, h3, u0, u1, u2, a0, a1, a2);
+                ink2e_nvfp4_dot3_plane_nh8<1, T>(h0, h1, h2, h3, u0, u1, u2, a0, a1, a2);
+                ink2e_nvfp4_dot3_plane_nh8<2, T>(h0, h1, h2, h3, u0, u1, u2, a0, a1, a2);
+                ink2e_nvfp4_dot3_plane_nh8<3, T>(h0, h1, h2, h3, u0, u1, u2, a0, a1, a2);
             }
 
             template <int J, typename T>
@@ -2494,11 +2554,11 @@ extension Inkling2Kernels {
             template <
                 typename T, typename WT, int K, int SK, int MAXP, int DIV, int MODE, int PF1,
                 int MPOPT, bool ALL_FIT = false, bool NP4_OPT = false, bool WTILE = false,
-                int DEC_UNPACK = 0, bool DEC_BITREV = false, bool SW_SHIFT = false, bool NARROW_MUL = false, bool UP_PLANE3 = false, typename PL>
+                int DEC_UNPACK = 0, bool DEC_BITREV = false, bool SW_SHIFT = false, bool NARROW_MUL = false, bool UP_PLANE3 = false, bool SHARE_X = false, typename PL>
             __attribute__((always_inline))
             inline void ink2e_group_nvfp4_sc5_loop(
                 const device T* x, PL list, int np, const device WT* row, const device uchar* srow,
-                ink2e_sc5_regs sc, int ks, thread float* acc, int accStride, uint rowInTile, uint4 firstWeight) {
+                ink2e_sc5_regs sc, int ks, thread float* acc, int accStride, uint rowInTile, uint4 firstWeight, uint xLane) {
                 const device uint4* xb = (const device uint4*)x;
                 const device uint4* wq = (const device uint4*)row;
                 #ifdef INK2E_PLANE_STREAM
@@ -2528,8 +2588,14 @@ extension Inkling2Kernels {
                             }
                             if constexpr (NARROW_MUL && (DEC_UNPACK >= 1 || DEC_BITREV)) {
                                 if constexpr (PLANE_ALL) {
-                                    a0 = ink2e_dot_nvfp4_plane_h2<T, DEC_BITREV>(
-                                        qw[0], ink2e_sc5_h2<MODE, ALL_FIT, SW_SHIFT>(sc, sw, srow, s, it), xp0 + s * 4, a0);
+                                    const auto q = qw[0];
+                                    const half2 hab = ink2e_sc5_h2<MODE, ALL_FIT, SW_SHIFT>(sc, sw, srow, s, it);
+                                    const device uint4* packet = xp0 + s * 4;
+                                    if (SHARE_X && xLane < 32u && it < uint(K / 256)) {
+                                        a0 = ink2e_dot_nvfp4_plane_h2<T, DEC_BITREV>(q, hab, ink2e_sc5_share<K>(packet, xLane), a0);
+                                    } else {
+                                        a0 = ink2e_dot_nvfp4_plane_h2<T, DEC_BITREV>(q, hab, (const device uint*)packet, a0);
+                                    }
                                 } else {
                                     a0 = ink2e_dot_nvfp4_u4_h2<T, DEC_BITREV>(
                                         qw[0], ink2e_sc5_h2<MODE, ALL_FIT, SW_SHIFT>(sc, sw, srow, s, it), xp0 + s * 4, a0);
@@ -2551,8 +2617,14 @@ extension Inkling2Kernels {
                         for (int s = ks; s < K / 32; s += SK, it++) {
                             if constexpr (NARROW_MUL && (DEC_UNPACK >= 1 || DEC_BITREV)) {
                                 if constexpr (PLANE_ALL) {
-                                    a0 = ink2e_dot_nvfp4_plane_h2<T, DEC_BITREV>(
-                                        ink2e_sc5_weight<K, WTILE>(wq, s, it, rowInTile), ink2e_sc5_h2<MODE, ALL_FIT, SW_SHIFT>(sc, sw, srow, s, it), xp0 + s * 4, a0);
+                                    const auto q = ink2e_sc5_weight<K, WTILE>(wq, s, it, rowInTile);
+                                    const half2 hab = ink2e_sc5_h2<MODE, ALL_FIT, SW_SHIFT>(sc, sw, srow, s, it);
+                                    const device uint4* packet = xp0 + s * 4;
+                                    if (SHARE_X && xLane < 32u && it < uint(K / 256)) {
+                                        a0 = ink2e_dot_nvfp4_plane_h2<T, DEC_BITREV>(q, hab, ink2e_sc5_share<K>(packet, xLane), a0);
+                                    } else {
+                                        a0 = ink2e_dot_nvfp4_plane_h2<T, DEC_BITREV>(q, hab, (const device uint*)packet, a0);
+                                    }
                                 } else {
                                     a0 = ink2e_dot_nvfp4_u4_h2<T, DEC_BITREV>(
                                         ink2e_sc5_weight<K, WTILE>(wq, s, it, rowInTile), ink2e_sc5_h2<MODE, ALL_FIT, SW_SHIFT>(sc, sw, srow, s, it), xp0 + s * 4, a0);
@@ -2590,12 +2662,13 @@ extension Inkling2Kernels {
                                 const ink2e_e2m1_h8 h0 = ink2e_unpack_h8_hscale<DEC_BITREV>(wv.x, hsa), h1 = ink2e_unpack_h8_hscale<DEC_BITREV>(wv.y, hsa);
                                 const ink2e_e2m1_h8 h2 = ink2e_unpack_h8_hscale<DEC_BITREV>(wv.z, hsb), h3 = ink2e_unpack_h8_hscale<DEC_BITREV>(wv.w, hsb);
                                 if constexpr (PLANE_ALL) {
-                                    const device uint* u0 = (const device uint*)p0;
-                                    const device uint* u1 = (const device uint*)p1;
-                                    ink2e_nvfp4_dot2_plane_nh8<0, T>(h0, h1, h2, h3, u0, u1, a0, a1);
-                                    ink2e_nvfp4_dot2_plane_nh8<1, T>(h0, h1, h2, h3, u0, u1, a0, a1);
-                                    ink2e_nvfp4_dot2_plane_nh8<2, T>(h0, h1, h2, h3, u0, u1, a0, a1);
-                                    ink2e_nvfp4_dot2_plane_nh8<3, T>(h0, h1, h2, h3, u0, u1, a0, a1);
+                                    if (SHARE_X && xLane < 32u && it < uint(K / 256)) {
+                                        ink2e_nvfp4_dot2_planes_nh8<T>(h0, h1, h2, h3,
+                                            ink2e_sc5_share<K>(p0, xLane), ink2e_sc5_share<K>(p1, xLane), a0, a1);
+                                    } else {
+                                        ink2e_nvfp4_dot2_planes_nh8<T>(h0, h1, h2, h3,
+                                            (const device uint*)p0, (const device uint*)p1, a0, a1);
+                                    }
                                 } else {
                                     const uint4 x00 = p0[0], x01 = p0[1], x02 = p0[2], x03 = p0[3];
                                     const uint4 x10 = p1[0], x11 = p1[1], x12 = p1[2], x13 = p1[3];
@@ -2708,13 +2781,13 @@ extension Inkling2Kernels {
                                     const ink2e_e2m1_h8 h2 = ink2e_unpack_h8_hscale<DEC_BITREV>(wv.z, hsb), h3 = ink2e_unpack_h8_hscale<DEC_BITREV>(wv.w, hsb);
                                     if constexpr (UP_PLANE3 || PLANE_ALL) {
                                         // Both: the narrow-multiply arithmetic with the activations read a plane at a time (same values, same order).
-                                        const device uint* u0 = (const device uint*)p0;
-                                        const device uint* u1 = (const device uint*)p1;
-                                        const device uint* u2 = (const device uint*)p2;
-                                        ink2e_nvfp4_dot3_plane_nh8<0, T>(h0, h1, h2, h3, u0, u1, u2, a0, a1, a2);
-                                        ink2e_nvfp4_dot3_plane_nh8<1, T>(h0, h1, h2, h3, u0, u1, u2, a0, a1, a2);
-                                        ink2e_nvfp4_dot3_plane_nh8<2, T>(h0, h1, h2, h3, u0, u1, u2, a0, a1, a2);
-                                        ink2e_nvfp4_dot3_plane_nh8<3, T>(h0, h1, h2, h3, u0, u1, u2, a0, a1, a2);
+                                        if (SHARE_X && xLane < 32u && it < uint(K / 256)) {
+                                            ink2e_nvfp4_dot3_planes_nh8<T>(h0, h1, h2, h3,
+                                                ink2e_sc5_share<K>(p0, xLane), ink2e_sc5_share<K>(p1, xLane), ink2e_sc5_share<K>(p2, xLane), a0, a1, a2);
+                                        } else {
+                                            ink2e_nvfp4_dot3_planes_nh8<T>(h0, h1, h2, h3,
+                                                (const device uint*)p0, (const device uint*)p1, (const device uint*)p2, a0, a1, a2);
+                                        }
                                     } else {
                                         const uint4 x00 = p0[0], x01 = p0[1], x02 = p0[2], x03 = p0[3];
                                         const uint4 x10 = p1[0], x11 = p1[1], x12 = p1[2], x13 = p1[3];
@@ -2892,11 +2965,11 @@ extension Inkling2Kernels {
 template <
     typename T, typename WT, int K, int SK, int MAXP, int DIV, int MODE, int PF1,
     int MPOPT, bool ALL_FIT, bool SPLIT, bool NP4_OPT = false, bool WTILE = false,
-    int DEC_UNPACK = 0, bool DEC_BITREV = false, bool SW_SHIFT = false, bool NARROW_MUL = false, bool UP_PLANE3 = false, typename PL>
+    int DEC_UNPACK = 0, bool DEC_BITREV = false, bool SW_SHIFT = false, bool NARROW_MUL = false, bool UP_PLANE3 = false, bool SHARE_X = false, typename PL>
 __attribute__((always_inline))
 inline void ink2e_group_nvfp4_sc5_r1(
     const device T* x, PL list, int np, const device WT* row, const device uchar* srow,
-    ink2e_sc5_regs sc, int ks, thread float* acc, int accStride, uint rowInTile = 0, uint4 firstWeight = uint4(0)) {
+    ink2e_sc5_regs sc, int ks, thread float* acc, int accStride, uint rowInTile = 0, uint4 firstWeight = uint4(0), uint xLane = 32u) {
     if constexpr (SPLIT && !ALL_FIT) {
         if (__builtin_expect(sc.baseP1072 == 0u, 0)) {
             const device uint4* wq = (const device uint4*)row;
@@ -2919,8 +2992,8 @@ inline void ink2e_group_nvfp4_sc5_r1(
             return;
         }
     }
-    ink2e_group_nvfp4_sc5_loop<T, WT, K, SK, MAXP, DIV, MODE, PF1, MPOPT, ALL_FIT || SPLIT, NP4_OPT, WTILE, DEC_UNPACK, DEC_BITREV, SW_SHIFT, NARROW_MUL, UP_PLANE3>(
-        x, list, np, row, srow, sc, ks, acc, accStride, rowInTile, firstWeight);
+    ink2e_group_nvfp4_sc5_loop<T, WT, K, SK, MAXP, DIV, MODE, PF1, MPOPT, ALL_FIT || SPLIT, NP4_OPT, WTILE, DEC_UNPACK, DEC_BITREV, SW_SHIFT, NARROW_MUL, UP_PLANE3, SHARE_X>(
+        x, list, np, row, srow, sc, ks, acc, accStride, rowInTile, firstWeight, xLane);
 }
 
 // Preloaded 3-bit packed MXFP8 E8M0 scales (0 K-loop scale loads, -55.6% scale DRAM).
@@ -3681,12 +3754,19 @@ inline void ink2e_mxp6_dot_r1(
             const uint4 firstWeight = WTILE && sub < K / 32
                 ? *((const device uint4*)wBase) : uint4(0);
             const ink2e_sc5_regs scRegs = ink2e_sc5_preload<MODE>(tileBase, row & 3u, uint(sub));
+            // Vote before the per-lane raw-scale exit in sc5_r1. The planned
+            // gate/up item and its pair count are uniform across the entire TG.
+            uint xLane = 32u;
+            if constexpr (SHARE_X) {
+                if (threads_per_simdgroup == 32u && (ALL_FIT || simd_all(scRegs.baseP1072 != 0u)))
+                    xLane = thread_index_in_simdgroup;
+            }
             for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
                 const int nb = SINGLE ? pairs : min(MAXP, pairs - first);
                 float acc[MAXP];
-                ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, TOPK, (MODE == 6 ? 1 : MODE), PF1, MPOPT, ALL_FIT, SPLIT, NP4_OPT, WTILE, DEC_UNPACK, DEC_BITREV, SW_SHIFT, NARROW_MUL, UP_PLANE3>(
+                ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, TOPK, (MODE == 6 ? 1 : MODE), PF1, MPOPT, ALL_FIT, SPLIT, NP4_OPT, WTILE, DEC_UNPACK, DEC_BITREV, SW_SHIFT, NARROW_MUL, UP_PLANE3, SHARE_X>(
                     x, ink2_list + first, nb, wBase,
-                    sc + r0 * ink2_scale_stride<1, K>(), scRegs, sub, acc, 1, row % (K == 2304 ? 8u : 4u), firstWeight);
+                    sc + r0 * ink2_scale_stride<1, K>(), scRegs, sub, acc, 1, row % (K == 2304 ? 8u : 4u), firstWeight, xLane);
                 #pragma unroll
                 for (int p = 0; p < MAXP; p++) {
                     if (p >= nb) {
@@ -3836,13 +3916,21 @@ inline void ink2e_mxp6_dot_r1(
                 const uint4 firstWeight = WTILE && sub < K / 32
                     ? *((const device uint4*)wBase) : uint4(0);
                 const ink2e_sc5_regs scRegs = ink2e_sc5_preload<MODE>(tileBase, row & 3u, uint(sub));
+                // Empty items and raw-scale exits cannot supply shuffle inputs.
+                // A partial group or the final K128 uses direct loads.
+                uint xLane = 32u;
+                if constexpr (SHARE_X) {
+                    const uint producers = simd_sum(uint(pairs > 0 && (ALL_FIT || scRegs.baseP1072 != 0u)));
+                    if (threads_per_simdgroup == 32u && producers == 32u)
+                        xLane = thread_index_in_simdgroup;
+                }
                 for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
                     const int nb = SINGLE ? sgPairs : min(MAXP, pairs - first);
                     const int storePairs = SINGLE ? pairs : min(MAXP, pairs - first);
                     float acc[MAXP];
-                    ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, 1, MODE, PF1, MPOPT, ALL_FIT, SPLIT, NP4_OPT, WTILE, DEC_UNPACK, DEC_BITREV, SW_SHIFT, NARROW_MUL>(
+                    ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, 1, MODE, PF1, MPOPT, ALL_FIT, SPLIT, NP4_OPT, WTILE, DEC_UNPACK, DEC_BITREV, SW_SHIFT, NARROW_MUL, false, SHARE_X>(
                         x, ink2_list + first, nb, wBase,
-                        sc + r0 * ink2_scale_stride<1, K>(), scRegs, sub, acc, 1, row % (K == 2304 ? 8u : 4u), firstWeight);
+                        sc + r0 * ink2_scale_stride<1, K>(), scRegs, sub, acc, 1, row % (K == 2304 ? 8u : 4u), firstWeight, xLane);
                     #pragma unroll
                     for (int p = 0; p < MAXP; p++) {
                         if (p >= storePairs) {
@@ -4834,6 +4922,9 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                 }
             }
             let singleBlock = block > 0 && tileAt == 0 && rows <= maxPairs
+            let shareSC5 = rows == 3 && packedPlan && singleBlock && topK == 8
+                && hidden == 2304 && intermediate == 1152 && x.dtype == .bfloat16
+                && expertPlaneStream && planeProbe == nil
             func packedScaleBank(_ bank: Inkling2ExpertWeights, n: Int, k: Int, needGru1: Bool)
                 -> Inkling2NVFP4Scales5Bank?
             {
@@ -4864,6 +4955,7 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                 let usePlane3 = !isMx && rows == 3 && topK == 8 && hidden == 2304
                     && x.dtype == .bfloat16 && packedPlan
                     && (planeProbe?.enabled ?? (ps.plane3Enabled && ps.plane3Weight === gateUp.weight))
+                let shareUp = shareSC5 && useNarrow && mpOpt >= 1 && (sc5Broadcast & 1) != 0
                 let upKey = LaunchKey(
                     kernel: (p6 != nil ? (hasTouch ? 588 : 88) : (isMx ? (hasTouch ? 580 : 80) : (hasTouch ? 578 : 78))) + flags, dtype: x.dtype, weightType: gateUp.weight.dtype,
                     a: ps.mode + 10 * maxPairs + (singleBlock ? 100 : 0) + 1000 * pf + 10_000 * mpOpt
@@ -4872,7 +4964,7 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                         + (useWTile ? 16_000_000_000 : 0) + (usePlane3 ? 32_000_000_000 : 0) + (packedPlan ? 1_000_000_000_000 : 0)
                         + (!isMx ? 4_000_000_000_000 * expertDecUnpack + (useBitrev ? 128_000_000_000_000 : 0)
                             + (useSwShift ? 512_000_000_000_000 : 0) + (useNarrow ? 1_024_000_000_000_000 : 0) : 0),
-                    b: gateUp.outputs, c: hidden, d: experts, e: topK, f: rows)
+                    b: gateUp.outputs, c: hidden, d: experts, e: topK, f: rows + (shareUp ? 2048 : 0))
                 let upLaunch = launches.launch(upKey) {
                     var extra: [(String, any KernelTemplateArg)] =
                         [("MAXP", maxPairs), ("SINGLE", singleBlock), ("MODE", ps.mode), ("PF1", pf), ("ALL_FIT", ps.allFit),
@@ -4881,7 +4973,7 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                             ? [("MXOPT", mpOpt), ("MX_U4", moeBit4)]
                             : [("MPOPT", mpOpt), ("SPLIT", expertSc5Split), ("NP4_OPT", moeBit4), ("WTILE", useWTile),
                                ("DEC_UNPACK", expertDecUnpack), ("DEC_BITREV", useBitrev), ("SW_SHIFT", useSwShift),
-                               ("NARROW_MUL", useNarrow), ("UP_PLANE3", usePlane3)])
+                               ("NARROW_MUL", useNarrow), ("UP_PLANE3", usePlane3), ("SHARE_X", shareUp)])
                     if p6 != nil { extra.append(("P6_MAXB", p6B)) }
                     let kern = p6 != nil
                         ? (hasTouch ? plannedGateUpGroupBlocksMxP6TouchKernel : plannedGateUpGroupBlocksMxP6Kernel)
@@ -4977,6 +5069,8 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                 {
                     let useDT16 = fusedDownPostDT16Enabled && rows == 3 && packedPlan && singleBlock
                         && downThreads == 32 && downPerTile == 4 && hidden % 2 == 0
+                    let shareDown = shareSC5 && useDT16 && useNarrow && fusedDownSc5Opt >= 1
+                        && (sc5Broadcast & 2) != 0
                     let fusedDT = useDT16 ? 16 : downThreads
                     let fusedPT = useDT16 ? 2 : downPerTile
                     let fPf = fusedDownSc5PFOverride ?? (useDT16 ? 1 : 0)
@@ -4990,14 +5084,14 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                         f: rows + 100 * slots + 10_000 * (req.writeRT ? 1 : 0) + 20_000 * (req.referenceRounding ? 1 : 0)
                             + 40_000 * (fusedDownPostParallelRows ? 1 : 0)
                             + 80_000 * (parTailShuf ? 1 : 0)
-                            + 160_000 * (useDT16 ? 1 : 0))
+                            + 160_000 * (useDT16 ? 1 : 0) + (shareDown ? 320_000 : 0))
                     let fusedLaunch = launches.launch(fusedKey) {
                         let extra: [(String, any KernelTemplateArg)] =
                             [("MAXP", maxPairs), ("SINGLE", singleBlock), ("MODE", ps.mode), ("PF1", fPf),
                              ("ALL_FIT", ps.allFit), ("MPOPT", fOpt), ("SPLIT", expertSc5Split),
                              ("NP4_OPT", moeBit4), ("WTILE", useWTile), ("PACK_PLAN", packedPlan),
                              ("DEC_UNPACK", expertDecUnpack), ("DEC_BITREV", useBitrev), ("SW_SHIFT", useSwShift),
-                             ("NARROW_MUL", useNarrow),
+                             ("NARROW_MUL", useNarrow), ("SHARE_X", shareDown),
                              ("DT", fusedDT), ("PT", fusedPT), ("H", hidden),
                              ("RR", req.referenceRounding), ("WRITE_RT", req.writeRT),
                              ("PARTAIL", fusedDownPostParallelRows), ("PARTAIL_SHUF", parTailShuf)]
