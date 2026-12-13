@@ -136,7 +136,10 @@ extension EngineLoopV2 {
                 Self.mtpPostVerifySpeculationEnabled, nativeShutdownState == nil,
                 verify.rows.count == 1, !verify.hasAcceptMask,
                 verify.shortlistIDs == nil, verify.constraintLogits == nil,
-                verify.rows[0].freeSpan == nil, let state = verify.rows[0].assistantState,
+                verify.rows[0].freeSpan == nil,
+                let verifyRec = scheduler.record(for: verify.rows[0].id),
+                verifyRec.request.maxTokens - verifyRec.generatedTokenCount > 2,
+                let state = verify.rows[0].assistantState,
                 let projector = mtp.drafter as? any CBv2MTPEarlyProjecting,
                 let projected = projector.projectVerifyFeatures(
                     verify.lastHidden, depth: verify.k, requestState: state)

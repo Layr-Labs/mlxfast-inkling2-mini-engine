@@ -2039,7 +2039,7 @@ enum Inkling2PagedAttentionMetal {
                     b, kvh, KVH, L, i0, i1, knew, vnew, table, tlen, qstart, pages, tid);
             }
             DEAD_TILE
-            const bool sib = (L == 3) && (info[7] != 0);
+            const bool sib = (L == 3) && SIB_COND_EXPR;
             const int pfirst = ink2::lowest_key(qstart, base, window) / PTOK;
             const int p = pfirst + z;
             const int q0 = qstart + ((sib && i0 == 2) ? 1 : i0), q_max = qstart + i1;
@@ -2886,7 +2886,7 @@ enum Inkling2PagedAttentionMetal {
             const float sc_l2e = as_type<float>(info[4]);
             const device int32_t* table = tables + (size_t)b * maxp;
             const int live_cap = LIVE_CAP_EXPR;
-            const bool sib = (L == 3) && (info[7] != 0);
+            const bool sib = (L == 3) && SIB_COND_EXPR;
 
             if (i0 >= live_cap) {
                 if (z == 0) {
