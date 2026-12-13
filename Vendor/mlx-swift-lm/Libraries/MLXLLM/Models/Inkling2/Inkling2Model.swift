@@ -223,6 +223,7 @@ public final class Inkling2TextModel: Module {
             ? Inkling2EarlySubmit.plan(length: inputs.dim(1), prefill: false, rowExact: true) : nil
         var nextFlush = early?.first ?? 0
         let flushStride = early?.stride ?? 0
+        let lateFlushStride = early?.lateStride ?? 0
         var nextPrefillFlush = isLongPrefill ? Self.prefillEarlyFirst : 0
 
         func run(
@@ -272,7 +273,8 @@ public final class Inkling2TextModel: Module {
             visit += 1
             if nextFlush > 0 && visit == nextFlush && visit < totalVisits {
                 engine?.flushEarly(hidden: next)
-                nextFlush += flushStride
+                // Switch only after an existing flush at or beyond halfway.
+                nextFlush += visit >= totalVisits - visit ? lateFlushStride : flushStride
             } else if nextPrefillFlush > 0 && visit == nextPrefillFlush && visit < totalVisits {
                 Self.withPrefillLimits {
                     if let engine { engine.flushEarly(hidden: next) } else { asyncEval(next) }
