@@ -565,15 +565,16 @@ public final class Inkling2DSparkModel: Module {
     /// (`DARKBLOOM_INKLING2_FUSE_ANQ4_TOUCH=0` disables fused gateUp SLC touch).
     private static let fuseAddNormQ4 =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_FUSE_ADDNORM_Q4"] != "0"
-    private static let fuseAddNormQ4Touch = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_FUSE_ANQ4_TOUCH")
-    private static let fuseAddNormTouch = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_FUSE_AN_TOUCH")
-    private static let fuseAddNormShortlistTouch = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_FUSE_AN_SHORTLIST_TOUCH")
+    private static let fuseAddNormQ4Touch = false
+    private static let fuseAddNormTouch = false
+    private static let fuseAddNormShortlistTouch = false
 
     private static let q2Hoist = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_Q2_HOIST")
     private static let slcTouch = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_SLC_TOUCH")
     private static let slcTouchQKV = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_SLC_TOUCH_QKV")
     /// Fuse `addNorm` + `prepareAffQ4InputKernel` on `M=8` layers (`DARKBLOOM_INKLING2_DSPARK_FUSE_ADDNORM_PREP`, default ON).
     static let fuseAddNormPrepEnabled: Bool = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_FUSE_ADDNORM_PREP")
+    static let dsparkNaxMlpActive: Bool = Inkling2PagedAttention.neuralAcceleratorsAvailable
 
     // MARK: Custom Metal kernels
 
@@ -713,6 +714,357 @@ public final class Inkling2DSparkModel: Module {
             }
         }
         """ + "\n"
+
+    private static let naxMetalHeader = """
+        #include <metal_tensor>
+        #include <metal_cooperative_tensor>
+        #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+        using namespace metal;
+        using namespace mpp::tensor_ops;
+        static inline __attribute__((always_inline)) uint dspark_q5_hi_expand(uint h4) {
+            return ((h4 & 0xFu) * 0x10204080u) & 0x80808080u;
+        }
+        """ + "\n"
+
+    /// Load-time GPU packer: 2-step LS affine int4 packed directly into M5 NAX `matmul2d(8, 32, 64)`
+    /// right-hand cooperative tensor layout (`256` uints + `32` `half2` scales per `(n32, g)` tile).
+    private static let packAffQ4NaxKernel = MLXFast.metalKernel(
+        name: "inkling2_dspark_pack_aff_q4_nax",
+        inputNames: ["w"],
+        outputNames: ["wq", "scales"],
+        source: """
+        constexpr uint NG = uint(K / 64);
+        const uint tgx = threadgroup_position_in_grid.x;
+        const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+        const uint n32 = tgx / NG, g = tgx % NG;
+        if (n32 >= uint(N / 32)) return;
+        threadgroup uchar tgQ[32][64];
+        for (uint rr = 0u; rr < 8u; ++rr) {
+            const uint rLoc = sg * 8u + rr;
+            const uint myR = n32 * 32u + rLoc;
+            const size_t wBase = size_t(myR) * uint(K) + size_t(g) * 64u + size_t(lane) * 2u;
+            const float w0 = float(w[wBase]), w1 = float(w[wBase + 1u]);
+            const float mn = simd_min(min(w0, w1)), mx = simd_max(max(w0, w1));
+            float sc = float(half(max((mx - mn) / 15.0f, 1e-7f))), bi = float(half(mn));
+            const float wm = simd_sum(w0 + w1) * (1.0f / 64.0f);
+            uint q0 = 0u, q1 = 0u;
+            if (mx > mn) {
+                #pragma unroll
+                for (int it = 0; it < 2; it++) {
+                    const float inv = 1.0f / sc;
+                    const float c0 = clamp(rint((w0 - bi) * inv), 0.0f, 15.0f);
+                    const float c1 = clamp(rint((w1 - bi) * inv), 0.0f, 15.0f);
+                    const float qm = simd_sum(c0 + c1) * (1.0f / 64.0f);
+                    const float d0 = c0 - qm, d1 = c1 - qm;
+                    const float den = simd_sum(fma(d0, d0, d1 * d1));
+                    const float num = simd_sum(fma(w0 - wm, d0, (w1 - wm) * d1));
+                    if (den > 1e-12f && num > 0.0f) {
+                        const float ns = float(half(max(num / den, 1e-7f)));
+                        const float nb = float(half(wm - ns * qm));
+                        if (ns > 0.0f && isfinite(ns) && isfinite(nb)) { sc = ns; bi = nb; }
+                    }
+                }
+                const float inv = 1.0f / sc;
+                q0 = uint(clamp(int(rint((w0 - bi) * inv)), 0, 15));
+                q1 = uint(clamp(int(rint((w1 - bi) * inv)), 0, 15));
+            } else { sc = 0.0f; bi = mn; }
+            tgQ[rLoc][lane * 2u] = uchar(q0);
+            tgQ[rLoc][lane * 2u + 1u] = uchar(q1);
+            if (lane == 0u) ((device half2*)scales)[(size_t(n32) * NG + g) * 32u + rLoc] = half2(half(sc), half(bi));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            constexpr auto desc = matmul2d_descriptor(8, 32, 64, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+            matmul2d<desc, execution_simdgroup> op;
+            auto wCT = op.get_right_input_cooperative_tensor<bfloat, half, float>();
+            uint4 q0v = uint4(0u), q1v = uint4(0u);
+            #pragma unroll
+            for (ushort p = 0; p < 4; ++p) {
+                uint e[16];
+                #pragma unroll
+                for (ushort j = 0; j < 16; ++j) {
+                    auto ix = wCT.get_multidimensional_index(ushort(p * 16 + j));
+                    e[j] = uint(tgQ[uint(ix[1])][uint(ix[0])]);
+                }
+                q0v[p] = e[0] | (e[2] << 4) | (e[4] << 8) | (e[6] << 12)
+                       | (e[1] << 16) | (e[3] << 20) | (e[5] << 24) | (e[7] << 28);
+                q1v[p] = e[8] | (e[10] << 4) | (e[12] << 8) | (e[14] << 12)
+                       | (e[9] << 16) | (e[11] << 20) | (e[13] << 24) | (e[15] << 28);
+            }
+            device uint* dst = wq + (size_t(n32) * NG + g) * 256u;
+            ((device uint4*)dst)[lane] = q0v;
+            ((device uint4*)(dst + 128u))[lane] = q1v;
+        }
+        """,
+        header: naxMetalHeader)
+
+    /// M5 NAX `matmul2d(8, 32, 64)` affine int4 GEMM (`bfloat x half -> float`) with fused `SiLU * up`
+    /// epilogue (zero `xPrep`, zero `gSums`, zero `simd_shuffle_xor` on gate/up pairs).
+    private static let naxAffQ4GemmKernel = MLXFast.metalKernel(
+        name: "inkling2_dspark_nax_aff_q4_gemm",
+        inputNames: ["x", "wq", "scales"],
+        outputNames: ["out"],
+        source: """
+        constexpr uint NG = uint(K / 64);
+        const uint blk = threadgroup_position_in_grid.x;
+        const uint sgid = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+        const uint n32 = blk * uint(SG) + sgid;
+        if (n32 >= uint(N / 32)) return;
+        const int m0 = int(threadgroup_position_in_grid.y) * 8;
+        constexpr auto desc = matmul2d_descriptor(8, 32, 64, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+        matmul2d<desc, execution_simdgroup> op;
+        tensor<device bfloat, dextents<int, 2>, tensor_inline> tX(
+            const_cast<device bfloat*>(x + size_t(m0) * uint(K)), dextents<int, 2>(int(K), 8));
+        auto wCT = op.get_right_input_cooperative_tensor<bfloat, half, float>();
+        auto cT = op.get_destination_cooperative_tensor<
+            metal::remove_addrspace_t<decltype(tX)>, metal::remove_addrspace_t<decltype(wCT)>, float>();
+        for (ushort i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cT[i] = 0.0f;
+        const uint rn0 = uint(wCT.get_multidimensional_index(ushort(0))[1]);
+        const uint rn1 = uint(wCT.get_multidimensional_index(ushort(4))[1]);
+        const uint rn2 = uint(wCT.get_multidimensional_index(ushort(8))[1]);
+        const uint rn3 = uint(wCT.get_multidimensional_index(ushort(12))[1]);
+        const device uint* wTile = wq + ulong(n32) * NG * 256u;
+        const device half2* sTile = (const device half2*)scales + ulong(n32) * NG * 32u;
+        uint4 q0C = ((const device uint4*)wTile)[lane];
+        uint4 q1C = ((const device uint4*)(wTile + 128u))[lane];
+        half2 sb0C = sTile[rn0], sb1C = sTile[rn1], sb2C = sTile[rn2], sb3C = sTile[rn3];
+        const half2 b1024 = half2(-1024.0h), sc16 = half2(0.0625h), b64 = half2(-64.0h);
+        #pragma clang loop unroll(disable)
+        for (uint g = 0u; g < NG; ++g) {
+            const uint4 q0 = q0C, q1 = q1C;
+            const half2 sb0 = sb0C, sb1 = sb1C, sb2 = sb2C, sb3 = sb3C;
+            if (g + 1u < NG) {
+                const device uint* gpN = wTile + ulong(g + 1u) * 256u;
+                q0C = ((const device uint4*)gpN)[lane];
+                q1C = ((const device uint4*)(gpN + 128u))[lane];
+                const device half2* spN = sTile + ulong(g + 1u) * 32u;
+                sb0C = spN[rn0]; sb1C = spN[rn1]; sb2C = spN[rn2]; sb3C = spN[rn3];
+            }
+            #define DSPARK_NAX_Q4_PAIR(U, V, SBA, SBB, BASE) { \
+                const half2 a0 = fma(as_type<half2>(((U) & 0x000F000Fu) | 0x64006400u) + b1024, half2((SBA).x), half2((SBA).y)); \
+                const half2 a1 = fma(fma(as_type<half2>(((U) & 0x00F000F0u) | 0x64006400u), sc16, b64), half2((SBA).x), half2((SBA).y)); \
+                const half2 b0 = fma(as_type<half2>(((V) & 0x000F000Fu) | 0x64006400u) + b1024, half2((SBB).x), half2((SBB).y)); \
+                const half2 b1 = fma(fma(as_type<half2>(((V) & 0x00F000F0u) | 0x64006400u), sc16, b64), half2((SBB).x), half2((SBB).y)); \
+                wCT[(BASE) + 0] = a0.x; wCT[(BASE) + 1] = a0.y; wCT[(BASE) + 2] = a1.x; wCT[(BASE) + 3] = a1.y; \
+                wCT[(BASE) + 4] = b0.x; wCT[(BASE) + 5] = b0.y; wCT[(BASE) + 6] = b1.x; wCT[(BASE) + 7] = b1.y; \
+            }
+            DSPARK_NAX_Q4_PAIR(q0.x, q0.x >> 8, sb0, sb1, 0)
+            DSPARK_NAX_Q4_PAIR(q1.x, q1.x >> 8, sb2, sb3, 8)
+            DSPARK_NAX_Q4_PAIR(q0.y, q0.y >> 8, sb0, sb1, 16)
+            DSPARK_NAX_Q4_PAIR(q1.y, q1.y >> 8, sb2, sb3, 24)
+            DSPARK_NAX_Q4_PAIR(q0.z, q0.z >> 8, sb0, sb1, 32)
+            DSPARK_NAX_Q4_PAIR(q1.z, q1.z >> 8, sb2, sb3, 40)
+            DSPARK_NAX_Q4_PAIR(q0.w, q0.w >> 8, sb0, sb1, 48)
+            DSPARK_NAX_Q4_PAIR(q1.w, q1.w >> 8, sb2, sb3, 56)
+            #undef DSPARK_NAX_Q4_PAIR
+            auto sX = tX.slice<64, 8>(int(g * 64u), 0);
+            op.run(sX, wCT, cT);
+        }
+        const auto c0 = cT.get_multidimensional_index(ushort(0));
+        const uint myM = uint(c0[1]), myN0 = uint(c0[0]), myN1 = uint(cT.get_multidimensional_index(ushort(8))[0]);
+        const size_t outRow = size_t(m0 + int(myM));
+        if constexpr (SILU_MUL) {
+            const uint oc0 = (n32 * 32u + myN0) >> 1u, oc1 = (n32 * 32u + myN1) >> 1u;
+            const float g0 = cT[0], u0 = cT[1], g1 = cT[2], u1 = cT[3];
+            const float g2 = cT[8], u2 = cT[9], g3 = cT[10], u3 = cT[11];
+            out[outRow * uint(N / 2) + oc0]      = static_cast<bfloat>((g0 / (1.0f + exp(-g0))) * u0);
+            out[outRow * uint(N / 2) + oc0 + 1u] = static_cast<bfloat>((g1 / (1.0f + exp(-g1))) * u1);
+            out[outRow * uint(N / 2) + oc1]      = static_cast<bfloat>((g2 / (1.0f + exp(-g2))) * u2);
+            out[outRow * uint(N / 2) + oc1 + 1u] = static_cast<bfloat>((g3 / (1.0f + exp(-g3))) * u3);
+        } else {
+            const uint row0 = n32 * 32u;
+            #pragma unroll
+            for (ushort j = 0; j < 4; ++j) {
+                out[outRow * uint(N) + row0 + myN0 + j] = static_cast<bfloat>(cT[j]);
+                out[outRow * uint(N) + row0 + myN1 + j] = static_cast<bfloat>(cT[8 + j]);
+            }
+        }
+        """,
+        header: naxMetalHeader)
+
+    /// Load-time GPU packer: 1-step LS symmetric int5 packed directly into M5 NAX `matmul2d(8, 32, 64)`
+    /// right-hand cooperative tensor layout (`320` uints + `32` `half` scales per `(n32, g)` tile).
+    private static let packSymQ5NaxKernel = MLXFast.metalKernel(
+        name: "inkling2_dspark_pack_sym_q5_nax",
+        inputNames: ["w"],
+        outputNames: ["wq", "scales"],
+        source: """
+        constexpr uint NG = uint(K / 64);
+        const uint tgx = threadgroup_position_in_grid.x;
+        const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+        const uint n32 = tgx / NG, g = tgx % NG;
+        if (n32 >= uint(N / 32)) return;
+        threadgroup char tgQ[32][64];
+        for (uint rr = 0u; rr < 8u; ++rr) {
+            const uint rLoc = sg * 8u + rr;
+            const uint myR = n32 * 32u + rLoc;
+            const size_t wBase = size_t(myR) * uint(K) + size_t(g) * 64u + size_t(lane) * 2u;
+            const float w0 = float(w[wBase]), w1 = float(w[wBase + 1u]);
+            const float amax = simd_max(max(abs(w0), abs(w1)));
+            float sc = 0.0f; int q0 = 0, q1 = 0;
+            if (amax > 0.0f && isfinite(amax)) {
+                float s0 = float(half(max(amax / 15.0f, 1e-7f) * 0.125f)) * 8.0f;
+                float bestSc = s0, inv0 = 1.0f / s0;
+                int c0 = clamp(int(rint(w0 * inv0)), -15, 15), c1 = clamp(int(rint(w1 * inv0)), -15, 15);
+                float d0 = w0 - float(c0) * s0, d1 = w1 - float(c1) * s0;
+                float bestErr = simd_sum(d0 * d0 + d1 * d1);
+                float s1 = float(half(max((amax * 0.90f) / 15.0f, 1e-7f) * 0.125f)) * 8.0f;
+                if (s1 > 0.0f) {
+                    float inv1 = 1.0f / s1;
+                    int a0 = clamp(int(rint(w0 * inv1)), -15, 15), a1 = clamp(int(rint(w1 * inv1)), -15, 15);
+                    float e0 = w0 - float(a0) * s1, e1 = w1 - float(a1) * s1;
+                    float err1 = simd_sum(e0 * e0 + e1 * e1);
+                    if (err1 < bestErr) { bestErr = err1; bestSc = s1; c0 = a0; c1 = a1; }
+                }
+                float num = simd_sum(w0 * float(c0) + w1 * float(c1));
+                float den = simd_sum(float(c0 * c0 + c1 * c1));
+                if (den > 0.0f) {
+                    float sLs = float(half(max(num / den, 1e-7f) * 0.125f)) * 8.0f;
+                    if (sLs > 0.0f) {
+                        float invL = 1.0f / sLs;
+                        int b0 = clamp(int(rint(w0 * invL)), -15, 15), b1 = clamp(int(rint(w1 * invL)), -15, 15);
+                        float f0 = w0 - float(b0) * sLs, f1 = w1 - float(b1) * sLs;
+                        if (simd_sum(f0 * f0 + f1 * f1) < bestErr) { bestSc = sLs; c0 = b0; c1 = b1; }
+                    }
+                }
+                sc = bestSc; q0 = c0; q1 = c1;
+            }
+            tgQ[rLoc][lane * 2u] = char(q0);
+            tgQ[rLoc][lane * 2u + 1u] = char(q1);
+            if (lane == 0u) scales[(size_t(n32) * NG + g) * 32u + rLoc] = half(sc * 0.125f);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            constexpr auto desc = matmul2d_descriptor(8, 32, 64, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+            matmul2d<desc, execution_simdgroup> op;
+            auto wCT = op.get_right_input_cooperative_tensor<bfloat, half, float>();
+            uint4 lo0 = uint4(0u), lo1 = uint4(0u);
+            uint2 hi = uint2(0u);
+            #pragma unroll
+            for (ushort p = 0; p < 4; ++p) {
+                uint l0 = 0u, l1 = 0u, h0 = 0u, h1 = 0u;
+                #pragma unroll
+                for (ushort k = 0; k < 4; ++k) {
+                    auto i0 = wCT.get_multidimensional_index(ushort(p * 16 + 0 + k));
+                    auto i1 = wCT.get_multidimensional_index(ushort(p * 16 + 4 + k));
+                    auto i2 = wCT.get_multidimensional_index(ushort(p * 16 + 8 + k));
+                    auto i3 = wCT.get_multidimensional_index(ushort(p * 16 + 12 + k));
+                    int q0 = int(tgQ[uint(i0[1])][uint(i0[0])]);
+                    int q1 = int(tgQ[uint(i1[1])][uint(i1[0])]);
+                    int q2 = int(tgQ[uint(i2[1])][uint(i2[0])]);
+                    int q3 = int(tgQ[uint(i3[1])][uint(i3[0])]);
+                    l0 |= (uint(q0 & 0xF) | (uint(q1 & 0xF) << 4)) << (uint(k) * 8u);
+                    l1 |= (uint(q2 & 0xF) | (uint(q3 & 0xF) << 4)) << (uint(k) * 8u);
+                    h0 |= (uint((q0 >> 4) & 1) << uint(k)) | (uint((q1 >> 4) & 1) << (4u + uint(k)));
+                    h1 |= (uint((q2 >> 4) & 1) << uint(k)) | (uint((q3 >> 4) & 1) << (4u + uint(k)));
+                }
+                lo0[p] = l0; lo1[p] = l1;
+                hi.x |= h0 << (uint(p) * 8u);
+                hi.y |= h1 << (uint(p) * 8u);
+            }
+            device uint* dst = wq + (size_t(n32) * NG + g) * 320u;
+            ((device uint4*)dst)[lane] = lo0;
+            ((device uint4*)(dst + 128u))[lane] = lo1;
+            ((device uint2*)(dst + 256u))[lane] = hi;
+        }
+        """,
+        header: naxMetalHeader)
+
+    /// M5 NAX `matmul2d(8, 32, 64)` symmetric int5 GEMM (`bfloat x half -> float`, `SK = 4` for `K=9216`).
+    private static let naxSymQ5GemmKernel = MLXFast.metalKernel(
+        name: "inkling2_dspark_nax_sym_q5_gemm",
+        inputNames: ["x", "wq", "scales"],
+        outputNames: ["out"],
+        source: """
+        constexpr uint NG = uint(K / 64);
+        const uint n32 = threadgroup_position_in_grid.x;
+        if (n32 >= uint(N / 32)) return;
+        const uint sgid = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+        const uint tid = thread_index_in_threadgroup;
+        const int m0 = int(threadgroup_position_in_grid.y) * 8;
+        constexpr auto desc = matmul2d_descriptor(8, 32, 64, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+        matmul2d<desc, execution_simdgroup> op;
+        tensor<device bfloat, dextents<int, 2>, tensor_inline> tX(
+            const_cast<device bfloat*>(x + size_t(m0) * uint(K)), dextents<int, 2>(int(K), 8));
+        auto wCT = op.get_right_input_cooperative_tensor<bfloat, half, float>();
+        auto cT = op.get_destination_cooperative_tensor<
+            metal::remove_addrspace_t<decltype(tX)>, metal::remove_addrspace_t<decltype(wCT)>, float>();
+        for (ushort i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cT[i] = 0.0f;
+        if (sgid < NG) {
+            const uint rn0 = uint(wCT.get_multidimensional_index(ushort(0))[1]);
+            const uint rn1 = uint(wCT.get_multidimensional_index(ushort(4))[1]);
+            const uint rn2 = uint(wCT.get_multidimensional_index(ushort(8))[1]);
+            const uint rn3 = uint(wCT.get_multidimensional_index(ushort(12))[1]);
+            const device uint* wTile = wq + ulong(n32) * NG * 320u;
+            const device half* sTile = scales + ulong(n32) * NG * 32u;
+            const device uint* gp0 = wTile + ulong(sgid) * 320u;
+            uint4 lo0C = ((const device uint4*)gp0)[lane];
+            uint4 lo1C = ((const device uint4*)(gp0 + 128u))[lane];
+            uint2 hiC = ((const device uint2*)(gp0 + 256u))[lane];
+            const device half* sp0 = sTile + ulong(sgid) * 32u;
+            half4 scC = half4(sp0[rn0], sp0[rn1], sp0[rn2], sp0[rn3]);
+            #pragma clang loop unroll(disable)
+            for (uint g = sgid; g < NG; g += uint(SK)) {
+                const uint4 lo0 = lo0C, lo1 = lo1C;
+                const uint2 hi = hiC;
+                const half4 sc = scC;
+                const uint gN = g + uint(SK);
+                if (gN < NG) {
+                    const device uint* gpN = wTile + ulong(gN) * 320u;
+                    lo0C = ((const device uint4*)gpN)[lane];
+                    lo1C = ((const device uint4*)(gpN + 128u))[lane];
+                    hiC = ((const device uint2*)(gpN + 256u))[lane];
+                    const device half* spN = sTile + ulong(gN) * 32u;
+                    scC = half4(spN[rn0], spN[rn1], spN[rn2], spN[rn3]);
+                }
+                #define DSPARK_NAX_Q5_PART(L0, L1, H0, H1, BASE) { \
+                    const half4 r0 = half4(as_type<char4>(((L0 << 3) & 0x78787878u) | dspark_q5_hi_expand((H0) & 0xFu))) * sc.x; \
+                    const half4 r1 = half4(as_type<char4>(((L0 >> 1) & 0x78787878u) | dspark_q5_hi_expand(((H0) >> 4) & 0xFu))) * sc.y; \
+                    const half4 r2 = half4(as_type<char4>(((L1 << 3) & 0x78787878u) | dspark_q5_hi_expand((H1) & 0xFu))) * sc.z; \
+                    const half4 r3 = half4(as_type<char4>(((L1 >> 1) & 0x78787878u) | dspark_q5_hi_expand(((H1) >> 4) & 0xFu))) * sc.w; \
+                    wCT[(BASE) + 0] = r0.x; wCT[(BASE) + 1] = r0.y; wCT[(BASE) + 2] = r0.z; wCT[(BASE) + 3] = r0.w; \
+                    wCT[(BASE) + 4] = r1.x; wCT[(BASE) + 5] = r1.y; wCT[(BASE) + 6] = r1.z; wCT[(BASE) + 7] = r1.w; \
+                    wCT[(BASE) + 8] = r2.x; wCT[(BASE) + 9] = r2.y; wCT[(BASE) + 10] = r2.z; wCT[(BASE) + 11] = r2.w; \
+                    wCT[(BASE) + 12] = r3.x; wCT[(BASE) + 13] = r3.y; wCT[(BASE) + 14] = r3.z; wCT[(BASE) + 15] = r3.w; \
+                }
+                DSPARK_NAX_Q5_PART(lo0.x, lo1.x, hi.x,       hi.y,       0)
+                DSPARK_NAX_Q5_PART(lo0.y, lo1.y, hi.x >> 8,  hi.y >> 8,  16)
+                DSPARK_NAX_Q5_PART(lo0.z, lo1.z, hi.x >> 16, hi.y >> 16, 32)
+                DSPARK_NAX_Q5_PART(lo0.w, lo1.w, hi.x >> 24, hi.y >> 24, 48)
+                #undef DSPARK_NAX_Q5_PART
+                auto sX = tX.slice<64, 8>(int(g * 64u), 0);
+                op.run(sX, wCT, cT);
+            }
+        }
+        const auto c0 = cT.get_multidimensional_index(ushort(0));
+        const uint myM = uint(c0[1]), myN0 = uint(c0[0]), myN1 = uint(cT.get_multidimensional_index(ushort(8))[0]);
+        if constexpr (SK == 1) {
+            const size_t outRow = size_t(m0 + int(myM));
+            const uint row0 = n32 * 32u;
+            #pragma unroll
+            for (ushort j = 0; j < 4; ++j) {
+                out[outRow * uint(N) + row0 + myN0 + j] = static_cast<bfloat>(cT[j]);
+                out[outRow * uint(N) + row0 + myN1 + j] = static_cast<bfloat>(cT[8 + j]);
+            }
+        } else {
+            threadgroup float redBuf[SK * 256u];
+            threadgroup float* mine = redBuf + sgid * 256u;
+            #pragma unroll
+            for (ushort j = 0; j < 4; ++j) {
+                mine[myM * 32u + myN0 + j] = cT[j];
+                mine[myM * 32u + myN1 + j] = cT[8 + j];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint e = tid; e < 256u; e += uint(SK) * 32u) {
+                const uint m = e >> 5u, col = e & 31u;
+                float sum = redBuf[e];
+                #pragma unroll
+                for (uint s = 1u; s < uint(SK); ++s) sum += redBuf[s * 256u + e];
+                out[size_t(m0 + int(m)) * uint(N) + n32 * 32u + col] = static_cast<bfloat>(sum);
+            }
+        }
+        """,
+        header: naxMetalHeader)
 
     /// Load-time GPU packer: 2-step LS affine int4 (`0...15`, interleaved `half2(scale, bias)`)
     /// in half2-bit-trick layout, optional 8-row `TILED` coalesced 256B `uint2` MMA burst layout.
@@ -4039,10 +4391,32 @@ public final class Inkling2DSparkModel: Module {
     var eps: Float { configuration.rmsNormEps }
     var dtype: DType { maskEmbedding.dtype }
 
-    private static func quantizeWeight(_ w: MLXArray, bits: Int, tiled: Bool = false) -> QuantizedLinearWeights? {
+    private static func quantizeWeight(
+        _ w: MLXArray, bits: Int, tiled: Bool = false, nax: Bool = false
+    ) -> QuantizedLinearWeights? {
         guard bits == 4 || bits == 5 || bits == 6 || bits == 8, w.ndim == 2, w.dtype == .bfloat16, w.dim(1) % 64 == 0
         else { return nil }
         let n = w.dim(0), k = w.dim(1)
+        if nax, Self.fusedKernelsEnabled, bits == 4, n % 32 == 0 {
+            let ng = k / 64, tiles = (n / 32) * ng
+            let packed = Self.packAffQ4NaxKernel(
+                [w], template: [("K", k), ("N", n)],
+                grid: (tiles * 128, 1, 1), threadGroup: (128, 1, 1),
+                outputShapes: [[n / 32, ng * 256], [n / 32, ng, 64]], outputDTypes: [.uint32, .float16])
+            return QuantizedLinearWeights(
+                weight: packed[0], scales: packed[1], biases: packed[1],
+                outFeatures: n, inFeatures: k, bits: 4, fastKind: 13)
+        }
+        if nax, Self.fusedKernelsEnabled, bits == 5, n % 32 == 0 {
+            let ng = k / 64, tiles = (n / 32) * ng
+            let packed = Self.packSymQ5NaxKernel(
+                [w], template: [("K", k), ("N", n)],
+                grid: (tiles * 128, 1, 1), threadGroup: (128, 1, 1),
+                outputShapes: [[n / 32, ng * 320], [n / 32, ng, 32]], outputDTypes: [.uint32, .float16])
+            return QuantizedLinearWeights(
+                weight: packed[0], scales: packed[1], biases: packed[1],
+                outFeatures: n, inFeatures: k, bits: 5, fastKind: 15)
+        }
         if Self.fusedKernelsEnabled, bits == 4, n % 8 == 0 {
             let totalG = n * (k / 64), tgs = (totalG + 3) / 4
             let packed = Self.packAffQ4Kernel(
@@ -4172,8 +4546,10 @@ public final class Inkling2DSparkModel: Module {
                 // for 100% coalesced 256B MMA bursts; keep L2 `o`, `gateUp`, and (when Q5_OPT>0) `down` row-major for fast M<=4 GEMV.
                 let guW = stacked([layer.mlp.gateProj.weight, layer.mlp.upProj.weight], axis: 1)
                     .reshaped(2 * c.intermediateSize, c.hiddenSize)
-                let guQ = Self.quantizeWeight(guW, bits: guBits, tiled: !isLast)
-                let downQ = Self.quantizeWeight(layer.mlp.downProj.weight, bits: mlpBits, tiled: !isLast)
+                let useNaxQ4 = Self.dsparkNaxMlpActive && !isLast && guBits == 4 && (2 * c.intermediateSize) % 32 == 0
+                let useNaxQ5 = Self.dsparkNaxMlpActive && !isLast && mlpBits == 5 && c.hiddenSize % 32 == 0
+                let guQ = Self.quantizeWeight(guW, bits: guBits, tiled: !isLast, nax: useNaxQ4)
+                let downQ = Self.quantizeWeight(layer.mlp.downProj.weight, bits: mlpBits, tiled: !isLast, nax: useNaxQ5)
                 for q in [qkvQ, qOnlyQ, kvOnlyQ, oQ, guQ, downQ, kvCtxQ].compactMap({ $0 }) {
                     toEval += [q.weight, q.scales, q.biases]
                 }
@@ -4306,7 +4682,35 @@ public final class Inkling2DSparkModel: Module {
         let flat = x.reshaped(m, k)
         let outCols = siluMul ? q.outFeatures / 2 : q.outFeatures
         let outFlat: MLXArray
-        if (q.fastKind == 3 || q.fastKind == 4), flat.dtype == .bfloat16 {
+        if (q.fastKind == 13 || q.fastKind == 15), flat.dtype == .bfloat16 {
+            let xDep = slcDep.map { depends(input: flat, dependencies: [$0]) } ?? flat
+            let rem = m % 8
+            let mPad = rem == 0 ? m : m + (8 - rem)
+            let xIn = rem == 0 ? xDep : concatenated([xDep, MLXArray.zeros([8 - rem, k], dtype: .bfloat16)], axis: 0)
+            let mTiles = mPad / 8
+            let paddedOut: MLXArray
+            if q.fastKind == 13 {
+                let sg = 2, n32 = q.outFeatures / 32
+                let blks = (n32 + sg - 1) / sg, threads = sg * 32
+                let flags = (sg << 2) | (siluMul ? 1 : 0)
+                paddedOut = Self.runCached(401, mPad, k, q.outFeatures, flags, [xIn, q.weight, q.scales]) {
+                    Self.naxAffQ4GemmKernel.prepare(
+                        template: [("K", k), ("N", q.outFeatures), ("SG", sg), ("SILU_MUL", siluMul)],
+                        grid: (blks * threads, mTiles, 1), threadGroup: (threads, 1, 1),
+                        outputShapes: [[mPad, outCols]], outputDTypes: [.bfloat16])
+                }[0]
+            } else {
+                let sk = k >= 4096 ? 4 : (k >= 2048 ? 2 : 1)
+                let blks = q.outFeatures / 32, threads = sk * 32
+                paddedOut = Self.runCached(402, mPad, k, q.outFeatures, sk, [xIn, q.weight, q.scales]) {
+                    Self.naxSymQ5GemmKernel.prepare(
+                        template: [("K", k), ("N", q.outFeatures), ("SK", sk)],
+                        grid: (blks * threads, mTiles, 1), threadGroup: (threads, 1, 1),
+                        outputShapes: [[mPad, outCols]], outputDTypes: [.bfloat16])
+                }[0]
+            }
+            outFlat = rem == 0 ? paddedOut : paddedOut[0 ..< m, 0...]
+        } else if (q.fastKind == 3 || q.fastKind == 4), flat.dtype == .bfloat16 {
             let tiled = (q.fastKind == 3)
             if !tiled {
                 let tgs = (q.outFeatures + 7) / 8

@@ -3371,7 +3371,7 @@ extension Inkling2PagedAttentionMetal {
     /// partition per step, kept rolled (the record's step of two runs the same per-partition merges,
     /// `merge_partition_scalars` then `fma`, in the same order on the same values: same bits, 0.57 KB
     /// less kernel text on g17s).
-    static func fusedPrepBodyCS(bits: Int, directPrefix: Bool = false) -> String {
+    static func fusedPrepBodyCS(bits: Int, directPrefixLength: Int = 0, directSliding: Bool = false) -> String {
         var b = fused8PrepBody
         if bits & 64 != 0 {
             // The final merge takes one partition per step (the record's step of two runs the same
@@ -3406,13 +3406,51 @@ extension Inkling2PagedAttentionMetal {
                 }
                 """)
         }
-        return directPrefix ? directPrefixBody(b) : b
+        guard (2...4).contains(directPrefixLength) else { return b }
+        // attendFusedPrep checks prod.shape[0] == batch * queries. Direct prefix/sliding
+        // requires batch == 1 and QPT == 2, so the grid's groups are known here.
+        let direct = directSliding ? directSlidingBody(b) : directPrefixBody(b)
+        return csOnce(direct, "const int L = prod_shape[0] / nrows;",
+            "constexpr int L = \(directPrefixLength);")
+    }
+
+    private static func directSlidingBody(_ source: String) -> String {
+        // Sliding-window decode (B = 1, QPT = 2, maxparts > 1, base = 0, end > window):
+        // same specialization as directPrefixBody with compile-time ring length TLEN.
+        var b = csOnce(source, "const int b = (int)threadgroup_position_in_grid.y;", "constexpr int b = 0;")
+        b = csOnce(b, "const int nrows = (int)threadgroups_per_grid.y;", "constexpr int nrows = 1;")
+        b = csOnce(b, """
+            const int kvh = (int)threadgroup_position_in_grid.x / groups;
+            const int g = (int)threadgroup_position_in_grid.x % groups;
+            """, """
+            const int kvh = int(threadgroup_position_in_grid.x >> uint(groups - 1));
+                const int g = int(threadgroup_position_in_grid.x & uint(groups - 1));
+            """)
+        b = csOnce(b, "const int qstart = info[0], base = info[1], tlen = info[2], window = info[3];",
+            "const int qstart = info[0]; constexpr int base = 0, tlen = TLEN, window = WIN;")
+        b = b.replacingOccurrences(of: "const bool r_live = r < live_cap;", with: "constexpr bool r_live = true;")
+        b = b.replacingOccurrences(
+            of: "table[(pos / S) % tlen]", with: "table[(uint(pos) / S) % uint(TLEN)]")
+        b = b.replacingOccurrences(of: "maxparts == 1", with: "false")
+        b = csOnce(b, "constexpr int HALF = PTOK / 2;", "")
+        guard let start = b.range(of: "        const int hlo = max(klo,"),
+            let end = b.range(of: "        if (lane == 0)", range: start.upperBound ..< b.endIndex)
+        else { return source }
+        b.replaceSubrange(start.lowerBound ..< end.lowerBound, with: """
+                    my_page_active = (my_kp0 + (S - 1) >= klo) && (my_kp0 <= khi);
+                    const bool is_fast = my_page_active && (my_kp0 + (S - 1) < qstart);
+                    const int pg_entry = (my_page_active && my_kp0 < qstart) ? table[(uint(my_kp0) / S) % uint(TLEN)] : 0;
+
+            """)
+        return b
     }
 
     private static func directPrefixBody(_ source: String) -> String {
         // QPT = 2 and L = 2...4 give one or two groups per KV head.
         var b = csOnce(source, "const int b = (int)threadgroup_position_in_grid.y;", "constexpr int b = 0;")
         b = csOnce(b, "const int nrows = (int)threadgroups_per_grid.y;", "constexpr int nrows = 1;")
+        b = csOnce(b, "const int qstart = info[0], base = info[1], tlen = info[2], window = info[3];",
+            "const int qstart = info[0], tlen = info[2]; constexpr int base = 0, window = 0;")
         b = csOnce(b, """
             const int kvh = (int)threadgroup_position_in_grid.x / groups;
             const int g = (int)threadgroup_position_in_grid.x % groups;
