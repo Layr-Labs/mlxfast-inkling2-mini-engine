@@ -2065,6 +2065,10 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         source: """
         constexpr int NI = K / 256;
         const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+        threadgroup ulong tgVQ[256];
+        const uint tgTid = sg * 32u + lane;
+        for (uint k = tgTid; k < 256u; k += uint(BM) * 32u) tgVQ[k] = INK2_DSVQ[k];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         const uint blk = threadgroup_position_in_grid.x * uint(BM) + sg, base = blk * 4u;
         if (base >= uint(N)) return;
         const device uint2* cBlk = ((const device uint2*)codes) + size_t(blk) * (NI * 32u) + lane;
@@ -2081,7 +2085,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             const uint nhb = (i + 1 < NI) ? uint(hBlk[(i + 1) * 32]) : 0u;
             const uint xIdx = uint(i) * 64u + lane * 2u;
             const uint p0 = cur.x, p1 = cur.y;
-            if constexpr (R_CONST <= 2) {
+            if constexpr (R_CONST <= 5) {
                 half4 x0[R_CONST], x1[R_CONST];
                 #pragma unroll
                 for (int r = 0; r < R_CONST; ++r) {
@@ -2089,8 +2093,9 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                     x1[r] = x4[size_t(r) * (K / 4) + xIdx + 1u];
                 }
                 #define DSVQ_ROW_R(T, I0, I1) { \
-                    const half4 w0 = as_type<half4>(INK2_DSVQ[(I0)]); \
-                    const half4 w1 = as_type<half4>(INK2_DSVQ[(I1)]); \
+                    const uint _i0 = (I0), _i1 = (I1); \
+                    const half4 w0 = as_type<half4>(tgVQ[_i0 & 255u] ^ ((_i0 & 256u) ? 0x8000800080008000ull : 0ull)); \
+                    const half4 w1 = as_type<half4>(tgVQ[_i1 & 255u] ^ ((_i1 & 256u) ? 0x8000800080008000ull : 0ull)); \
                     for (int r = 0; r < R_CONST; ++r) acc[T][r] = fma(w0, x0[r], fma(w1, x1[r], acc[T][r])); \
                 }
                 DSVQ_ROW_R(0, (p0 & 255u) | ((hb & 1u) << 8), ((p0 >> 8) & 255u) | ((hb & 2u) << 7))
@@ -2100,8 +2105,9 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                 #undef DSVQ_ROW_R
             } else {
                 #define DSVQ_ROW_S(T, I0, I1) { \
-                    const half4 w0 = as_type<half4>(INK2_DSVQ[(I0)]); \
-                    const half4 w1 = as_type<half4>(INK2_DSVQ[(I1)]); \
+                    const uint _i0 = (I0), _i1 = (I1); \
+                    const half4 w0 = as_type<half4>(tgVQ[_i0 & 255u] ^ ((_i0 & 256u) ? 0x8000800080008000ull : 0ull)); \
+                    const half4 w1 = as_type<half4>(tgVQ[_i1 & 255u] ^ ((_i1 & 256u) ? 0x8000800080008000ull : 0ull)); \
                     for (int r = 0; r < R_CONST; ++r) { \
                         const half4 x0 = x4[size_t(r) * (K / 4) + xIdx]; \
                         const half4 x1 = x4[size_t(r) * (K / 4) + xIdx + 1u]; \
@@ -3770,15 +3776,18 @@ if constexpr (USE_SIMT) {
     for (ushort i=0;i<cT.get_capacity();++i) if (cT.is_valid_element(i)) cT[i]=0.0f;
     const device uint4* rw=(const device uint4*)pack4d+ulong(n32)*(ulong(nblk)*48ul);
     uint4 idx4=rw[lane]; uint2 sgn2=((const device uint2*)(rw+32u))[lane];
+    uint4 idx4_1=uint4(0u); uint2 sgn2_1=uint2(0u);
+    if (1u<nblk) { const device uint4* r1=rw+48u; idx4_1=r1[lane]; sgn2_1=((const device uint2*)(r1+32u))[lane]; }
     for (uint g=0u;g<nblk;++g) {
-      uint4 ni; uint2 ns; if (g+1u<nblk) { const device uint4* nrg=rw+(g+1u)*48u; ni=nrg[lane]; ns=((const device uint2*)(nrg+32u))[lane]; }
+      uint4 ni=uint4(0u); uint2 ns=uint2(0u);
+      if (g+2u<nblk) { const device uint4* nrg=rw+(g+2u)*48u; ni=nrg[lane]; ns=((const device uint2*)(nrg+32u))[lane]; }
       #define U4D_CT(W,S,B) { half4 h0,h1,h2,h3; ink2_u4d((W),(S),h0,h1,h2,h3); \
         wCT[(B)+0]=h0.x; wCT[(B)+1]=h0.y; wCT[(B)+2]=h0.z; wCT[(B)+3]=h0.w; wCT[(B)+4]=h1.x; wCT[(B)+5]=h1.y; wCT[(B)+6]=h1.z; wCT[(B)+7]=h1.w; \
         wCT[(B)+8]=h2.x; wCT[(B)+9]=h2.y; wCT[(B)+10]=h2.z; wCT[(B)+11]=h2.w; wCT[(B)+12]=h3.x; wCT[(B)+13]=h3.y; wCT[(B)+14]=h3.z; wCT[(B)+15]=h3.w; }
       U4D_CT(idx4.x,sgn2.x,0); U4D_CT(idx4.y,sgn2.x>>16u,16); U4D_CT(idx4.z,sgn2.y,32); U4D_CT(idx4.w,sgn2.y>>16u,48);
       #undef U4D_CT
       auto sX=tX.slice<64,8>(int(g*64u),0); op.run(sX,wCT,cT);
-      if (g+1u<nblk) { idx4=ni; sgn2=ns; }
+      idx4=idx4_1; sgn2=sgn2_1; idx4_1=ni; sgn2_1=ns;
     }
     if (mValid) {
       float4 xq(xMeta[myM*8u],xMeta[myM*8u+1u],xMeta[myM*8u+2u],xMeta[myM*8u+3u]);

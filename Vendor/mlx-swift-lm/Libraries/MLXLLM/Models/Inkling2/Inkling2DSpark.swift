@@ -4546,8 +4546,8 @@ public final class Inkling2DSparkModel: Module {
                 // for 100% coalesced 256B MMA bursts; keep L2 `o`, `gateUp`, and (when Q5_OPT>0) `down` row-major for fast M<=4 GEMV.
                 let guW = stacked([layer.mlp.gateProj.weight, layer.mlp.upProj.weight], axis: 1)
                     .reshaped(2 * c.intermediateSize, c.hiddenSize)
-                let useNaxQ4 = Self.dsparkNaxMlpActive && !isLast && guBits == 4 && (2 * c.intermediateSize) % 32 == 0
-                let useNaxQ5 = Self.dsparkNaxMlpActive && !isLast && mlpBits == 5 && c.hiddenSize % 32 == 0
+                let useNaxQ4 = Self.dsparkNaxMlpActive && guBits == 4 && (2 * c.intermediateSize) % 32 == 0
+                let useNaxQ5 = Self.dsparkNaxMlpActive && mlpBits == 5 && c.hiddenSize % 32 == 0
                 let guQ = Self.quantizeWeight(guW, bits: guBits, tiled: !isLast, nax: useNaxQ4)
                 let downQ = Self.quantizeWeight(layer.mlp.downProj.weight, bits: mlpBits, tiled: !isLast, nax: useNaxQ5)
                 for q in [qkvQ, qOnlyQ, kvOnlyQ, oQ, guQ, downQ, kvCtxQ].compactMap({ $0 }) {
