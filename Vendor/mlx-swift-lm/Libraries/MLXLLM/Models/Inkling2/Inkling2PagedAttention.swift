@@ -377,6 +377,8 @@ public enum Inkling2PagedAttention {
 
     /// Most partitions a row's queries may span for the fused kernel.
     public static let fusedMaximumPartitions = 16
+    /// Most partitions for the 8-simdgroup fused kernel (`fused8Epilogue` maps 1 partition/lane up to 32).
+    public static let fused8MaximumPartitions = 32
     /// Largest batch `.automatic` runs fused: one dispatch saves a launch and
     /// its encoding, which pays at small batches (measured on M5 Max: sliding
     /// B=1 27 vs 36 us GPU per call); larger batches keep the two passes.
@@ -582,7 +584,8 @@ public enum Inkling2PagedAttention {
             let partialsBytes = b * queryHeads * l * plan.maxPartitions * (headDim + 2) * 4
             if l > splitMaximumQueries {
                 pass = .sequential
-            } else if b <= fusedMaximumBatch && plan.maxPartitions <= fusedMaximumPartitions
+            } else if b <= fusedMaximumBatch
+                && plan.maxPartitions <= (useFused8 ? fused8MaximumPartitions : fusedMaximumPartitions)
                 && fusedStates * 4 <= fusedWorkspaceLimit
                 && segmentList.count <= fusedMaximumSegmentBindings
                 && !((fusedQPT * gqa + 7) / 8 > 1
@@ -944,7 +947,7 @@ public enum Inkling2PagedAttention {
         guard b >= 1, b <= fusedMaximumBatch, l >= 1, l <= 4,
             supportedHeadDims.contains(headDim), headDim % 32 == 0,
             kvHeads > 0, queryHeads % kvHeads == 0,
-            plan.maxPartitions <= fusedMaximumPartitions,
+            plan.maxPartitions <= fused8MaximumPartitions,
             pageSize == 16, partitionTokens == 128,
             proj.ndim == 2, (1 ... maximumRelativeDim).contains(proj.dim(0)), proj.dim(1) > 0,
             prep.products.dtype == dtype, prep.products.ndim == 2,
@@ -1267,7 +1270,7 @@ public enum Inkling2PagedAttention {
                 return [
                     ("T", dtype), ("D", headDim), ("S", pageSize), ("GQA", gqa), ("KVH", p.kvHeads),
                     ("QPT", qpt), ("PTOK", partitionTokens), ("REL", extent), ("DREL", relativeWidth),
-                    ("BIAS", 1), ("HAS_WRITE", write), ("FUSED_PARTS", fusedMaximumPartitions),
+                    ("BIAS", 1), ("HAS_WRITE", write), ("FUSED_PARTS", fused8MaximumPartitions),
                     ("NTOT", p.ntot), ("QO", 0), ("RO", p.ro), ("SO", p.so), ("KO", p.ko), ("VO", p.vo),
                     ("KDO", p.kdo), ("VDO", p.vdo), ("FULL", p.isFull), ("RR", p.referenceRounding),
                     ("CAP", p.capture), ("OGATE", p.gateOffset >= 0), ("OGO", max(0, p.gateOffset)),
@@ -1279,7 +1282,9 @@ public enum Inkling2PagedAttention {
                 ("NB", blocks), ("PTOK", partitionTokens), ("REL", extent),
                 ("DREL", relativeWidth), ("BIAS", 1), ("HAS_WRITE", write), ("TM", tokenMajor),
             ]
-            if pass == .fused { template.append(("FUSED_PARTS", fusedMaximumPartitions)) }
+            if pass == .fused {
+                template.append(("FUSED_PARTS", psub == 8 ? fused8MaximumPartitions : fusedMaximumPartitions))
+            }
             if pass != .sequential { template.append(("PSUB", psub)) }
             if psub == 8 && (pass == .fused || pass == .split || pass == .splitItemsFirst || pass == .splitItems) {
                 template.append(("U4_OPT", u4Opt))

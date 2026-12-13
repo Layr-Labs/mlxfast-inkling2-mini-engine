@@ -155,7 +155,8 @@ enum Inkling2PrefillGEMM {
             let benchM = (k < 3 * max512) ? 512 : m
             let candidate: FastConfig? = Inkling2PrefillGEMM.envFastConfig.forced
                 ? Inkling2PrefillGEMM.envFastConfig.config
-                : (Inkling2PrefillGEMM.denseTileEnabled && Inkling2PrefillGEMM.all64Enabled && n == 2304 && k == 3072
+                : (Inkling2PrefillGEMM.denseTileEnabled && Inkling2PrefillGEMM.all64Enabled
+                    && ((n == 2304 && k == 3072) || (n <= 2304 && k == 2304))
                     ? Inkling2PrefillGEMM.pp32x64
                     : (Inkling2PrefillGEMM.all64Enabled
                         ? Inkling2PrefillGEMM.pp64x64
