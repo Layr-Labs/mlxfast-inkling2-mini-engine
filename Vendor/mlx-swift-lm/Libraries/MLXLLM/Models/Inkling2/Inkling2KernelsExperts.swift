@@ -2511,7 +2511,24 @@ extension Inkling2Kernels {
                     float a0 = 0.0f;
                     const device uint4* xp0 = xb + o0;
                     uint sw = sc.sw0;
-                    if constexpr (PF1 > 0) {
+                    if constexpr (K == 2304 && SK == 8 && DIV > 1 && WTILE && PF1 == 1 &&
+                                  PLANE_ALL && ALL_FIT && NARROW_MUL && (DEC_UNPACK >= 1 || DEC_BITREV)) {
+                        // Nine full gate/up steps per lane. Stage each scale with its weight
+                        // before consuming the previous pair; drain without a tenth load.
+                        constexpr uint steps = K / (32 * SK);
+                        uint4 weight = firstWeight;
+                        half2 scale = ink2e_sc5_h2<MODE, true, SW_SHIFT>(sc, sw, srow, ks, 0u);
+                        for (uint it = 1; it < steps; ++it) {
+                            const int next = ks + int(it) * SK;
+                            const uint4 nextWeight = ink2e_sc5_weight<K, true>(wq, next, it, rowInTile);
+                            const half2 nextScale = ink2e_sc5_h2<MODE, true, SW_SHIFT>(sc, sw, srow, next, it);
+                            a0 = ink2e_dot_nvfp4_plane_h2<T, DEC_BITREV>(weight, scale, xp0 + (next - SK) * 4, a0);
+                            weight = nextWeight;
+                            scale = nextScale;
+                        }
+                        a0 = ink2e_dot_nvfp4_plane_h2<T, DEC_BITREV>(
+                            weight, scale, xp0 + (ks + (steps - 1) * SK) * 4, a0);
+                    } else if constexpr (PF1 > 0) {
                         uint4 qw[PF1 + 1];
                         #pragma unroll
                         for (int p = 0; p < PF1; p++) {
