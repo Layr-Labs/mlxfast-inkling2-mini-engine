@@ -688,7 +688,7 @@ public enum Inkling2PagedAttention {
         }
         let hasGateLut = fusedGate != nil && pass == .prefill && dtype == .bfloat16
             && Inkling2PrefillOpt.prefillAttnOgateLut && Inkling2StageFusion.sigmoidLutEnabled
-        let prefillReg8 = pass == .prefill && densePrefill && headDim == 128 && gqa <= 3
+        let prefillReg8 = pass == .prefill && headDim == 128 && gqa <= 3
             && Inkling2PrefillOpt.prefillAttnReg8
         let variant = Variant(
             dtype: dtype, headDim: headDim, gqa: gqa, qpt: qpt, storageBindings: storageBindings,
@@ -700,7 +700,7 @@ public enum Inkling2PagedAttention {
             prefillReg8: prefillReg8,
             combinePrefillValueStages: densePrefill && tokenMajor && dtype == .bfloat16
                 && headDim == 128 && gqa == 3 && densePrefillValueStagesEnabled,
-            prefillGrid: densePrefill && prefillReg8 ? Self.prefillAttnGrid : 0,
+            prefillGrid: densePrefill && prefillReg8 ? Self.prefillAttnGrid : (prefillReg8 ? (Self.prefillAttnGrid & 1) : 0),
             u4Opt: (pass == .fused || pass == .split) && passPSUB == 8 ? (Self.fused8U4Opt & 1) : 0)
         if pass == .fused {
             let (counters, states) = plan.workspace.buffers(

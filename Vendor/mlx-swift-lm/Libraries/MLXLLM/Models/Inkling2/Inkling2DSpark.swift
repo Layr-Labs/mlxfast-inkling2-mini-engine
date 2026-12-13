@@ -3452,6 +3452,11 @@ public final class Inkling2DSparkModel: Module {
                         probability[b] = prevP;
                         rowCount[b] = 3;
                         sibOut[0] = 1; sibOut[1] = 0;
+                    } else if (STEP == 1 && APPEND_PREV == 0 && previousRowCount[b] >= 2 && sibTok >= 0 && sibP2 >= max(sibMinP, sibUpT)) {
+                        token[b] = 0;
+                        probability[b] = prevP;
+                        rowCount[b] = previousRowCount[b];
+                        sibOut[0] = 1; sibOut[1] = sibTok;
                     } else {
                         if constexpr (APPEND_PREV == 0) { token[b] = 0; }
                         else if constexpr (APPEND_PREV == 1) { token[2u * b] = prev0[b]; token[2u * b + 1u] = 0; }
@@ -3526,6 +3531,20 @@ public final class Inkling2DSparkModel: Module {
                             sibOut[0] = 1; sibOut[1] = 0;
                         } else {
                             rowCount[b] = linKeep3 ? 3 : prevRows;
+                            sibOut[0] = 0; sibOut[1] = 0;
+                        }
+                    } else if constexpr (STEP == 1 && APPEND_PREV == 0) {
+                        const float sibMinP = lowP1 ? 0.12f : (rowSkipParams_shape[0] > 10 ? rowSkipParams[10] : 2.0f);
+                        const float sibUpT = min(rowSkipParams[2], lowP1 ? 0.24f : (rowSkipParams_shape[0] > 11 ? rowSkipParams[11] : rowSkipParams[2]));
+                        const float forkBias = lowP1 ? 1.25f : 1.0f;
+                        const int sibTok = sibIn[0];
+                        const float sibP2 = as_type<float>(sibIn[1]);
+                        const bool linKeep3 = (prevRows == 2 && cumP >= rowSkipParams[2] && p >= rowSkipParams[6]);
+                        const float sibThresh = linKeep3 ? sibMinP : max(sibMinP, sibUpT);
+                        rowCount[b] = linKeep3 ? 3 : prevRows;
+                        if (prevRows == 2 && sibTok >= 0 && sibP2 >= sibThresh && sibP2 * forkBias > cumP) {
+                            sibOut[0] = 1; sibOut[1] = sibTok;
+                        } else {
                             sibOut[0] = 0; sibOut[1] = 0;
                         }
                     } else {
@@ -3609,6 +3628,20 @@ public final class Inkling2DSparkModel: Module {
                             sibOut[0] = 1; sibOut[1] = 0;
                         } else {
                             rowCount[b] = linKeep3 ? 3 : prevRows;
+                            sibOut[0] = 0; sibOut[1] = 0;
+                        }
+                    } else if constexpr (STEP == 1 && APPEND_PREV == 0) {
+                        const float sibMinP = lowP1 ? 0.12f : (rowSkipParams_shape[0] > 10 ? rowSkipParams[10] : 2.0f);
+                        const float sibUpT = min(rowSkipParams[2], lowP1 ? 0.24f : (rowSkipParams_shape[0] > 11 ? rowSkipParams[11] : rowSkipParams[2]));
+                        const float forkBias = lowP1 ? 1.25f : 1.0f;
+                        const int sibTok = sibIn[0];
+                        const float sibP2 = as_type<float>(sibIn[1]);
+                        const bool linKeep3 = (prevRows == 2 && cumP >= rowSkipParams[2] && p >= rowSkipParams[6]);
+                        const float sibThresh = linKeep3 ? sibMinP : max(sibMinP, sibUpT);
+                        rowCount[b] = linKeep3 ? 3 : prevRows;
+                        if (prevRows == 2 && sibTok >= 0 && sibP2 >= sibThresh && sibP2 * forkBias > cumP) {
+                            sibOut[0] = 1; sibOut[1] = sibTok;
+                        } else {
                             sibOut[0] = 0; sibOut[1] = 0;
                         }
                     } else {
@@ -3870,6 +3903,34 @@ public final class Inkling2DSparkModel: Module {
         outputNames: ["token"],
         source: makeExactTopKSource(rowSkip: false),
         header: metalHeader)
+
+    private static let burstExit2Kernel: MLXFast.MLXFastKernel = MLXFast.metalKernel(
+        name: "inkling2_dspark_burst_exit2",
+        inputNames: ["ids3", "rowCount3", "sibState"],
+        outputNames: ["ids2", "rowCount2", "sibFlag2"],
+        source: """
+            const int flag = sibState[0];
+            const int sibTok = sibState[1];
+            const bool useSib = (flag != 0 && sibTok >= 0 && sibTok != ids3[0]);
+            ids2[0] = ids3[0];
+            ids2[1] = useSib ? sibTok : ids3[1];
+            rowCount2[0] = useSib ? 3 : min(rowCount3[0], 3);
+            sibFlag2[0] = useSib ? 1 : 0;
+            """)
+
+    private static let burstExit2Launch: MLXFast.MLXFastKernel.Launch = burstExit2Kernel.prepare(
+        template: [],
+        grid: (1, 1, 1),
+        threadGroup: (1, 1, 1),
+        outputShapes: [[1, 2], [1], [1]],
+        outputDTypes: [.int32, .int32, .int32])
+
+    func burstExitToDepth2(
+        ids3: MLXArray, rowCount3: MLXArray, fallbackSiblingState: MLXArray
+    ) -> (ids: MLXArray, rowCount: MLXArray, siblingFlag: MLXArray) {
+        let out = Self.burstExit2Launch([ids3, rowCount3, fallbackSiblingState])
+        return (out[0], out[1], out[2])
+    }
 
     private static let rowSkipTopKKernel: MLXFast.MLXFastKernel = {
         var inputs: [String] = ["partVal", "partIdx", "unembedding", "hiddenRow"]
