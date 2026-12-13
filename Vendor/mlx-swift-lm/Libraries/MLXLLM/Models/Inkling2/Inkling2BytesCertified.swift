@@ -524,6 +524,16 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
 
     // MARK: Kernels
 
+    static let q3InputHeader = """
+        static inline __attribute__((always_inline)) void ink2_u4_f16(
+            uint4 u, thread half4& lo, thread half4& hi) {
+            lo = half4(float4(as_type<float>(u.x << 16), as_type<float>(u.x & 0xFFFF0000u),
+                              as_type<float>(u.y << 16), as_type<float>(u.y & 0xFFFF0000u)));
+            hi = half4(float4(as_type<float>(u.z << 16), as_type<float>(u.z & 0xFFFF0000u),
+                              as_type<float>(u.w << 16), as_type<float>(u.w & 0xFFFF0000u)));
+        }
+        """
+
     /// Shared helpers for certified proxy bounds, ordered-uint atomic tau max, and 4-bit LM16 /
     /// 8-bit proxy weight loads.
     static let certifiedHeader = """
@@ -594,13 +604,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             0xBC002A00u, 0xBC003088u, 0xBC0033B0u, 0xBC003588u, 0xBC003758u, 0xBC0038C0u, 0xBC003A10u, 0xBC003C00u,
             0xBC00AA00u, 0xBC00B088u, 0xBC00B3B0u, 0xBC00B588u, 0xBC00B758u, 0xBC00B8C0u, 0xBC00BA10u, 0xBC00BC00u
         };
-        static inline __attribute__((always_inline)) void ink2_u4_f16(
-            uint4 u, thread half4& lo, thread half4& hi) {
-            lo = half4(float4(as_type<float>(u.x << 16), as_type<float>(u.x & 0xFFFF0000u),
-                              as_type<float>(u.y << 16), as_type<float>(u.y & 0xFFFF0000u)));
-            hi = half4(float4(as_type<float>(u.z << 16), as_type<float>(u.z & 0xFFFF0000u),
-                              as_type<float>(u.w << 16), as_type<float>(u.w & 0xFFFF0000u)));
-        }
+        \(q3InputHeader)
         static inline __attribute__((always_inline)) uint ink2_lm8_idx(float ax) {
             if (ax < 0.4879150390625f) return ax < 0.23260498046875f ? 0u : 1u;
             return ax < 0.812255859375f ? 2u : 3u;
@@ -1942,10 +1946,18 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                 w0 & 0xFFFFFFu, w1 & 0xFFFFFFu, w2 & 0xFFFFFFu,
                 (w0 >> 24) | ((w1 >> 16) & 0xFF00u) | ((w2 >> 8) & 0xFF0000u)
             };
-            if constexpr (R_CONST <= 2) {
+            if constexpr (HALF_INPUT || R_CONST <= 2) {
                 half4 x0[R_CONST], x1[R_CONST];
                 #pragma unroll
-                for (int r = 0; r < R_CONST; r++) ink2_u4_f16(x4[size_t(r) * CW + idx], x0[r], x1[r]);
+                for (int r = 0; r < R_CONST; r++) {
+                    const uint4 v = x4[size_t(r) * CW + idx];
+                    if constexpr (HALF_INPUT) {
+                        x0[r] = as_type<half4>(v.xy);
+                        x1[r] = as_type<half4>(v.zw);
+                    } else {
+                        ink2_u4_f16(v, x0[r], x1[r]);
+                    }
+                }
                 #pragma unroll
                 for (int t = 0; t < 4; t++) {
                     const uint c = cs[t];
@@ -3154,6 +3166,13 @@ if (lane==0u) { if (f>best||(f==best&&j<bIdx)) { best=f; bIdx=j; } fNaN=min(fNaN
 }
 TGB;
 }
+// A bracket on the monotone upper envelope proves the same lower_bound.
+// Zero is outside the ordered domain and requests the full search.
+IA uint ink2_nax_cut(uint bits, float tau, const device float* up) {
+  const uint o=ink2_bf16_to_ord(bits);
+  if (o<=0x007Fu || o>=0xFF80u || !isfinite(tau)) return 0u;
+  return up[bits]>=tau && up[ink2_ord_to_bf16(o-1u)]<tau ? o : 0u;
+}
 IA uint ink2_nax_minhb(float tau, const device float* up, threadgroup uint* tgM, uint tid, uint sg, uint lane) {
 uint o0=0x007Fu+tid*256u, b=simd_min((o0<0xFF81u&&up[ink2_ord_to_bf16(o0)]>=tau)?tid:256u);
 if (lane==0u) tgM[sg]=b; TGB;
@@ -3173,6 +3192,7 @@ float err=(isfinite(xN)&&!any(isnan(rn))&&!any(isinf(rn)))?fma(xf,rsc,dot(float4
 uint lb,hb; ink2_bound_bits(ai,err,isfinite(err)?1.0f:INFINITY,lb,hb);
 uint lo=ink2_bf16_to_ord(lb), ho=ink2_bf16_to_ord(hb); bl=max(bl,lo);
 uint oa=ink2_float_to_ord(ai); if (oa!=0u) bp=max(bp,(ulong(oa)<<32)|ulong(ri));
+// Overflow is sticky. Only qualifying candidates need to read it, just before append.
 if (hs&&ri!=st&&ho>=mh&&atomic_load_explicit(A32(meta+40u+r),MOR)==0u) {
 uint sl=atomic_fetch_add_explicit(A32(meta+32u+r),1u,MOR);
 if (sl<rc1Cap) rowCand1[r*512u+sl]=ri; else atomic_store_explicit(A32(meta+40u+r),1u,MOR);
@@ -3344,19 +3364,28 @@ TGB;
 bool doSeed=false; uint dt=0xFFFFFFFFu;
 if constexpr (HAS_DRAFT) { if (int(r)<kd) { int rawDt=draftTokens[r]; if (rawDt>=0&&uint(rawDt)<uint(N)&&isfinite(xMeta[r*8u+4u])) { dt=uint(rawDt); doSeed=true; } } }
 if (!doSeed) { if (tid==0u) { meta[8u+r]=0x007Fu; meta[40u+r]=1u; } return; }
-threadgroup float buf[SK*64], tgTau[1]; threadgroup uint tgMin[8];
+threadgroup float buf[SK*64], tgTau[1]; threadgroup uint tgMin[8], tgCut[1];
 const int qid=int(lane)/4, fm=(qid&4)+((int(lane)/2)%4), fn=(qid&2)*2+(int(lane)%2)*2;
 if (int(sg)<SK) ink2_nax_mma_row<K,SK>(w+size_t(dt)*K,x+size_t(r)*K,x+size_t(r)*K,buf+int(sg)*64,int(sg),fm,fn,uint(fm&1)*16u);
 TGB;
 if (tid==0u) {
   float v=buf[0]; for (int s=1;s<SK;++s) v+=buf[s*64];
-  float f=table[as_type<ushort>(static_cast<bfloat>(v))];
-  if (!isnan(f)) { const float fn=(f==0.0f)?0.0f:f; const uint ordF=ink2_float_to_ord(fn); meta[r]=ordF; meta[108u+r]=ordF; meta[16u+r]=1u; meta[24u+r]=dt; meta[40u+r]=0u; meta[72u+r]=as_type<uint>(fn); tgTau[0]=fn; }
-  else { meta[8u+r]=0x007Fu; meta[40u+r]=1u; tgTau[0]=NAN; }
+  const uint bits=as_type<ushort>(static_cast<bfloat>(v));
+  float f=table[bits];
+  if (!isnan(f)) {
+    const float fn=(f==0.0f)?0.0f:f;
+    const uint ordF=ink2_float_to_ord(fn);
+    // Keep the original seed (id+1, score, cutoff) immutable during compaction.
+    meta[16u+r]=dt+1u; meta[108u+r]=ordF; meta[r]=ordF;
+    meta[24u+r]=dt; meta[40u+r]=0u; meta[72u+r]=as_type<uint>(fn);
+    tgTau[0]=fn; tgCut[0]=ink2_nax_cut(bits,fn,upper);
+  } else { meta[8u+r]=0x007Fu; meta[40u+r]=1u; tgTau[0]=NAN; tgCut[0]=0u; }
 }
 TGB;
 if (isnan(tgTau[0])) return;
-uint mh=ink2_nax_minhb(tgTau[0],upper,tgMin,tid,sg,lane); if (tid==0u) meta[8u+r]=mh;
+uint mh=tgCut[0];
+if (mh==0u) mh=ink2_nax_minhb(tgTau[0],upper,tgMin,tid,sg,lane);
+if (tid==0u) meta[8u+r]=mh;
 """, header: naxH256Header)
 
     /// Stage 1 `H256 + 4D-SignSym K=256` (`SG=8`, 0 B TG SRAM in K-loop):
@@ -3397,7 +3426,7 @@ if constexpr (USE_SIMT) {
         const float dotVal=(myT==0u)?d0:((myT==1u)?d1:((myT==2u)?d2:d3));
         float4 xq(xMeta[r*8],xMeta[r*8+1],xMeta[r*8+2],xMeta[r*8+3]);
         float xN=xMeta[r*8+4], xS=xMeta[r*8+5], wb=xMeta[r*8+6], xf=xMeta[r*8+7];
-        bool hs=(meta[16u+uint(r)]!=0u)&&(atomic_load_explicit(A32(meta+40u+uint(r)),MOR)==0u);
+        const bool hs=meta[16u+uint(r)]!=0u;
         uint st=meta[24u+uint(r)], mh=meta[8u+uint(r)];
         float ai=fma(dotVal*xS,rsc,wb);
         float err=(isfinite(xN)&&rnOk)?fma(xf,rsc,dot(rnf,xq)):INFINITY;
@@ -3420,7 +3449,7 @@ if constexpr (USE_SIMT) {
       if (n32<totalN32 && (!HAS_LIVE_ROWS||r<lr) && (lane&9u)==0u) {
         float4 xq(xMeta[r*8],xMeta[r*8+1],xMeta[r*8+2],xMeta[r*8+3]);
         float xN=xMeta[r*8+4], xS=xMeta[r*8+5], wb=xMeta[r*8+6], xf=xMeta[r*8+7];
-        bool hs=(meta[16u+uint(r)]!=0u)&&(atomic_load_explicit(A32(meta+40u+uint(r)),MOR)==0u); uint st=meta[24u+uint(r)], mh=meta[8u+uint(r)];
+        const bool hs=meta[16u+uint(r)]!=0u; uint st=meta[24u+uint(r)], mh=meta[8u+uint(r)];
         device ushort* hiR=hi4+size_t(r)*nStride;
         for (uint t=0u;t<4u;++t) { uint ri=row0+wNb+t*8u; if (ri<uint(N)) hiR[ri]=ink2_nax_s1_row(ri,uint(r),acc[t][r],xS,wb,xN,xf,xq,hs,st,mh,rowScale,rn4,meta,rowCand1,bl,bp,uint(RC1_CAP)); }
       }
@@ -3460,7 +3489,7 @@ if constexpr (USE_SIMT) {
     if (mValid) {
       float4 xq(xMeta[myM*8u],xMeta[myM*8u+1u],xMeta[myM*8u+2u],xMeta[myM*8u+3u]);
       float xN=xMeta[myM*8u+4u], xS=xMeta[myM*8u+5u], wb=xMeta[myM*8u+6u], xf=xMeta[myM*8u+7u];
-      bool hs=(meta[16u+myM]!=0u)&&(atomic_load_explicit(A32(meta+40u+myM),MOR)==0u); uint st=meta[24u+myM], mh=meta[8u+myM];
+      const bool hs=meta[16u+myM]!=0u; uint st=meta[24u+myM], mh=meta[8u+myM];
       device ushort* hiR=hi4+size_t(myM)*nStride;
       auto emit4=[&](uint nOff, ushort cOff) {
         uint rB=row0+nOff; ushort hp[4];
@@ -3695,12 +3724,12 @@ const int slot=int(sg)/SK, ks=int(sg)%SK, qid=int(lane)/4;
 const int fm=(qid&4)+((int(lane)/2)%4), fn=(qid&2)*2+(int(lane)%2)*2;
 const uint sh=uint(fm&1)*16u;
 threadgroup float buf[8*64];
-threadgroup uint tgTauOrd[8], tgMinHb[8], tgPreIdx[8], tgPreVal[8];
+threadgroup uint tgTauOrd[8], tgCut[8], tgMinHb[8], tgPreIdx[8], tgPreVal[8];
 for (int rBase=0;rBase<lr;rBase+=PAR_R) {
   const int r=rBase+slot;
   if (r<lr && (am&(1u<<uint(r)))!=0u) {
     const uint jstar=meta[48u+2u*uint(r)], ordA=meta[48u+2u*uint(r)+1u];
-    if (isfinite(xMeta[uint(r)*8u+4u]) && ordA!=0u && jstar<uint(N)) {
+    if (isfinite(xMeta[uint(r)*8u+4u]) && ordA!=0u && jstar<uint(N) && jstar+1u!=meta[16u+uint(r)]) {
       ink2_nax_mma_row<K,SK>(w+size_t(jstar)*K,x+size_t(r)*K,x+size_t(r)*K,buf+int(sg)*64,ks,fm,fn,sh);
     }
   }
@@ -3710,22 +3739,25 @@ for (int rBase=0;rBase<lr;rBase+=PAR_R) {
     if ((am&(1u<<uint(rr)))!=0u) {
       uint baseOrd=meta[rr]|depZ;
       const uint jstar=meta[48u+2u*uint(rr)], ordA=meta[48u+2u*uint(rr)+1u];
-      const bool hadSeed=(meta[16u+uint(rr)]!=0u);
-      uint preIdx=hadSeed?meta[24u+uint(rr)]:0xFFFFFFFFu, preVal=hadSeed?meta[72u+uint(rr)]:0u;
-      if (isfinite(xMeta[uint(rr)*8u+4u]) && ordA!=0u && jstar<uint(N)) {
+      const uint seed=meta[16u+uint(rr)], seedOrd=meta[108u+uint(rr)];
+      uint preIdx=seed!=0u?seed-1u:0xFFFFFFFFu, preVal=seed!=0u?as_type<uint>(ink2_read_tau(seedOrd)):0u;
+      uint cut=(seed!=0u && baseOrd==seedOrd)?meta[8u+uint(rr)]:0u;
+      if (isfinite(xMeta[uint(rr)*8u+4u]) && ordA!=0u && jstar<uint(N) && jstar!=preIdx) {
         float v=buf[int(tid)*SK*64];
         #pragma unroll
         for (int s=1;s<SK;++s) v+=buf[(int(tid)*SK+s)*64];
-        const float f=table[as_type<ushort>(static_cast<bfloat>(v))];
+        const uint bits=as_type<ushort>(static_cast<bfloat>(v));
+        const float f=table[bits];
         if (!isnan(f)) {
           const float fn=(f==0.0f)?0.0f:f;
           const uint ordF=ink2_float_to_ord(fn);
+          if (ordF>baseOrd || (ordF==baseOrd && cut==0u)) cut=ink2_nax_cut(bits,fn,upper);
           baseOrd=max(baseOrd,ordF);
           const float prevF=as_type<float>(preVal);
           if (preIdx==0xFFFFFFFFu || fn>prevF || (fn==prevF && jstar<preIdx)) { preIdx=jstar; preVal=as_type<uint>(fn); }
         }
       }
-      tgTauOrd[rr]=baseOrd; tgPreIdx[rr]=preIdx; tgPreVal[rr]=preVal;
+      tgTauOrd[rr]=baseOrd; tgCut[rr]=cut; tgPreIdx[rr]=preIdx; tgPreVal[rr]=preVal;
     }
   }
   TGB;
@@ -3742,7 +3774,8 @@ if (int(sg)<lr && (am&(1u<<sg))!=0u) {
   const int rr=int(sg);
   const float tau=ink2_read_tau(tgTauOrd[rr]);
   const uint node1=lane+1u, lv=31u-clz(node1);
-  uint lo_o=0x007Fu, hi_o=0xFF81u;
+  const uint cut=tgCut[rr];
+  uint lo_o=cut!=0u?cut:0x007Fu, hi_o=cut!=0u?cut:0xFF81u;
   while (lo_o<hi_o) {
     uint lo=lo_o, hi=hi_o;
     for (uint b=lv;b>0u;--b) {
@@ -3769,8 +3802,8 @@ if (int(sg)<lr && (am&(1u<<sg))!=0u) {
 TGB;
 if (tg==0u) {
   if (int(tid)<lr && (am&(1u<<tid))!=0u) {
-    meta[116u+tid]=tgTauOrd[tid]; meta[8u+tid]=tgMinHb[tid];
-    if (tgPreIdx[tid]!=0xFFFFFFFFu) { meta[16u+tid]=1u; meta[24u+tid]=tgPreIdx[tid]; meta[72u+tid]=tgPreVal[tid]; }
+    meta[116u+tid]=tgTauOrd[tid];
+    if (tgPreIdx[tid]!=0xFFFFFFFFu) { meta[24u+tid]=tgPreIdx[tid]; meta[72u+tid]=tgPreVal[tid]; }
   }
   if (tid==0u) { meta[68u]=uint(lr); tauDep[0]=depZ; }
 }
@@ -3833,7 +3866,7 @@ if (activeTGs==0u) {
   if (tg==0u) {
     if (tid==0u) { countsOut[0]=total; countsOut[1]=0u; }
     for (int r=int(tid);r<R_raw;r+=NT) {
-      if (r<lr) { uint pIdx=meta[16u+uint(r)]!=0u?meta[24u+uint(r)]:0xFFFFFFFFu; token[r]=(pIdx!=0xFFFFFFFFu)?int(pIdx):-1; }
+      if (r<lr) { uint pIdx=meta[24u+uint(r)]; token[r]=(pIdx!=0xFFFFFFFFu)?int(pIdx):-1; }
       else token[r]=0;
       flag[r]=0;
     }
@@ -3845,7 +3878,7 @@ const uint parMask=needMask|fastMask;
 if (tg==0u) {
   for (int r=int(tid);r<R_raw;r+=NT) {
     if (r>=lr) { token[r]=0; flag[r]=0; }
-    else if ((parMask&(1u<<uint(r)))==0u) { uint pIdx=meta[16u+uint(r)]!=0u?meta[24u+uint(r)]:0xFFFFFFFFu; token[r]=(pIdx!=0xFFFFFFFFu)?int(pIdx):-1; flag[r]=0; }
+    else if ((parMask&(1u<<uint(r)))==0u) { uint pIdx=meta[24u+uint(r)]; token[r]=(pIdx!=0xFFFFFFFFu)?int(pIdx):-1; flag[r]=0; }
   }
 }
 const int qid=int(lane)/4, fm=(qid&4)+((int(lane)/2)%4), fn=(qid&2)*2+(int(lane)%2)*2, ks=int(sg);
@@ -3853,7 +3886,7 @@ const uint sh=uint(fm&1)*16u;
 threadgroup float buf[SK*64], tgBest[8], tauF[8];
 threadgroup uint tgRows[8], tgIdx[8], tgNaN[8], s3Buf[16], s3Cnt[1];
 if (int(tid)<8) {
-  bool sd=(int(tid)<lr && meta[16u+tid]!=0u);
+  bool sd=(int(tid)<lr && meta[24u+tid]!=0xFFFFFFFFu);
   tgBest[tid]=sd?as_type<float>(meta[72u+tid]):-INFINITY;
   tgIdx[tid]=sd?meta[24u+tid]:0xFFFFFFFFu;
   tgNaN[tid]=0xFFFFFFFFu;
@@ -5112,13 +5145,15 @@ for (int c=int(tid);c<lr;c+=NT) {
         let blks = (outCols + 3) / 4, p2 = Self.dsparkQ3P2Lut
         let bm = Self.dsparkQ3BM, groups = (blks + bm - 1) / bm, threads = 32 * bm
         let lowReg = Self.dsparkQ3LowReg && (v == 3 || v == 4)
+        let halfInput = inputRows.dtype == .float16
+        let flags = (bm << 3) | (halfInput ? 4 : 0) | (p2 ? 2 : 0) | (lowReg ? 1 : 0)
         return Self.launchCache.launch(
-            LaunchKey(kind: 10, a: v, b: outCols, c: columns, d: (bm << 2) | (p2 ? 2 : 0) | (lowReg ? 1 : 0))
+            LaunchKey(kind: 10, a: v, b: outCols, c: columns, d: flags)
         ) {
             Self.dsparkBaseQ3GemvKernel.prepare(
                 template: [
                     ("K", columns), ("N", outCols), ("BM", bm), ("R_CONST", v),
-                    ("P2_LUT", p2), ("LOWREG", lowReg),
+                    ("P2_LUT", p2), ("LOWREG", lowReg), ("HALF_INPUT", halfInput),
                 ],
                 grid: (groups * threads, 1, 1), threadGroup: (threads, 1, 1),
                 outputShapes: [[v, outCols]], outputDTypes: [.bfloat16])

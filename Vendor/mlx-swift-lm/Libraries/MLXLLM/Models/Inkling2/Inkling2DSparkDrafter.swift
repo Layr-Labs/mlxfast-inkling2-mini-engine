@@ -208,8 +208,18 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                 let latent = MLXArray.zeros([1, c.markovRank], dtype: model.dtype)
                 for count in [1, 2, 3, 4] {
                     let hidden = MLXArray.zeros([count, certified.columns], dtype: .bfloat16)
-                    let listed = certified.approximateBaseLogits(
-                        hidden, bits: Inkling2DSparkModel.dsparkBaseBits, rows: shortlist.rows)
+                    let listed: MLXArray
+                    let z = hidden.reshaped(1, count, certified.columns)
+                    if model.canUseFusedContiguousSDPA, Inkling2DSparkModel.lastLayerTrimEnabled,
+                        let weights = certified.prepareDSparkShortlistQ3(
+                            bits: Inkling2DSparkModel.dsparkBaseBits, list: shortlist.rows),
+                        let pair = model.finalNormQ3(z, residual: z, rows: count)
+                    {
+                        listed = certified.dsparkShortlistQ3Logits(pair.q3, weights: weights)
+                    } else {
+                        listed = certified.approximateBaseLogits(
+                            hidden, bits: Inkling2DSparkModel.dsparkBaseBits, rows: shortlist.rows)
+                    }
                     let tok = model.draftTokens(
                         base: listed[0 ..< 1], latent: latent, head: folded,
                         hiddenRow: hidden[0 ..< 1], shortlist: shortlist)
@@ -1075,6 +1085,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         let seeds = rawSeeds.dtype == .int32 ? rawSeeds : rawSeeds.asType(.int32)
         let anchors = target.dsparkNormedEmbedding(seeds).reshaped(batch, c.hiddenSize)
         let maskRows: MLXArray
+        var q3Input: MLXArray?
         if let s = singleState {
             precondition(
                 s.stagedInputCount == 0 && tokens[0].ndim == 2 && tokens[0].dim(0) == 1
@@ -1086,9 +1097,11 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                     early.append(anchors)
                     asyncEval(early)
                 }
-                maskRows = model.blockHiddenContiguous(
+                let block = model.blockRowsContiguous(
                     anchor: anchors, position: contiguous.written,
                     contexts: contiguous.contextSlices(), activeDepth: depth)
+                maskRows = block.rows
+                q3Input = block.q3
             } else {
                 let paged = s.paged!
                 let contexts = paged.rows.map {
@@ -1150,7 +1163,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         let plan = model.markovPlan(
             rows: maskRows,
             markovFeatures: model.markovFeatures(hiddenFlat),
-            head: head, terminal: Inkling2DSparkModel.terminalContextEnabled)
+            head: head, terminal: Inkling2DSparkModel.terminalContextEnabled, q3Input: q3Input)
         if Self.pipelinedSubmission {
             // The engine's round submission joins these; nothing waits here.
             asyncEval(
@@ -1434,9 +1447,13 @@ extension Inkling2DSparkDrafter: CBv2MTPEarlyProjecting {
 
         var nextRowCount: MLXArray?
         var nextSiblingFlag: MLXArray?
-        func finishDraft(rows: MLXArray, markovFeat: MLXArray, seed: MLXArray) -> MLXArray {
+        func finishDraft(
+            rows: MLXArray, markovFeat: MLXArray, seed: MLXArray, q3Input: MLXArray? = nil
+        ) -> MLXArray {
             // Last proposal's state is discarded (latent-only): TERMINAL plan.
-            let plan = model.markovPlan(rows: rows, markovFeatures: markovFeat, head: head, terminal: Inkling2DSparkModel.terminalContextEnabled)
+            let plan = model.markovPlan(
+                rows: rows, markovFeatures: markovFeat, head: head,
+                terminal: Inkling2DSparkModel.terminalContextEnabled, q3Input: q3Input)
             var markov: MLXArray? = nil
             var previous = seed.reshaped(1)
             var proposals: [MLXArray] = []
@@ -1499,7 +1516,7 @@ extension Inkling2DSparkDrafter: CBv2MTPEarlyProjecting {
                 return exactSpeculationAfterLookup(
                     s, contiguous: contiguous, targets: targets, drafts: drafts,
                     features: features, targetHidden: targetHidden, k: k, depth: depth,
-                    finishDraft: finishDraft, rowCount: { nextRowCount },
+                    finishDraft: { finishDraft(rows: $0, markovFeat: $1, seed: $2) }, rowCount: { nextRowCount },
                     siblingFlag: { nextSiblingFlag })
             }
             if model.canUseFusedSpec3 && c.numHiddenLayers == 3 && features.dtype == .bfloat16 {
@@ -1514,11 +1531,13 @@ extension Inkling2DSparkDrafter: CBv2MTPEarlyProjecting {
                     siblingFlag: curSib, earlyContext: earlyContext)
                 let anchor = fused.blockInit?.residual ?? target.dsparkNormedEmbedding(fused.seedToken).reshaped(1, c.hiddenSize)
                 let contexts = [(kBufs[0], vBufs[0], 0, s0 + 1), (kBufs[1], vBufs[1], 0, s1 + 1), (kBufs[2], vBufs[2], 0, s2 + 1)]
-                let rows = model.blockHiddenContiguous(
+                let block = model.blockRowsContiguous(
                     anchor: anchor, position: start + 1, contexts: contexts, activeDepth: depth,
                     devicePositions: fused.position, contextMetas: fused.metas,
                     preInit: fused.blockInit)
-                let ids = finishDraft(rows: rows, markovFeat: fused.markovFeat, seed: fused.seedToken)
+                let ids = finishDraft(
+                    rows: block.rows, markovFeat: fused.markovFeat, seed: fused.seedToken,
+                    q3Input: block.q3)
                 s.speculation = State.Speculation(
                     verifyDepth: k, blockDepth: depth, startWritten: start, ids: ids,
                     rowCount: nextRowCount, siblingFlag: nextSiblingFlag, sibAware: curSib != nil,
