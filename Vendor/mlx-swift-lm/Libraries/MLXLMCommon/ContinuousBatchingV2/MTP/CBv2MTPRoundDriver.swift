@@ -956,7 +956,7 @@ final class CBv2MTPRoundDriver {
     // this policy, restoring the declared depth or the existing adaptive mode.
     private static let burstThreshold: Int = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_BURST_STREAK"]
-        return raw.flatMap(Int.init) ?? 3
+        return raw.flatMap(Int.init) ?? 1
     }()
 
     var usesBurstDepth: Bool {
@@ -1064,6 +1064,18 @@ final class CBv2MTPRoundDriver {
             preconditionFailure("CBv2 MTP committed observation reached a stateless drafter")
         }
         stateful.observeCommittedTarget(observation, requestState: detachedState)
+    }
+
+    func observeHostTokens(
+        id: CBv2RequestID,
+        tokens: ArraySlice<Int>,
+        detachedState: (any CBv2MTPRequestState)? = nil
+    ) {
+        guard !tokens.isEmpty,
+            let observer = drafter as? any CBv2MTPOffListTokenObserving,
+            let state = detachedState ?? assistantStates[id]
+        else { return }
+        observer.observeHostTokens(tokens, requestState: state)
     }
 
     func marginalDepth(

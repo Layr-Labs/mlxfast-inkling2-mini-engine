@@ -286,6 +286,16 @@ extension EngineLoopV2 {
                 observation: CBv2MTPCommittedTargetObservation(
                     tokens: tokens, hidden: hidden),
                 detachedState: state)
+            if let carry = row.historyCarry {
+                let single = [carry.token]
+                mtp.observeHostTokens(id: row.rec.id, tokens: single[...], detachedState: state)
+            }
+            let hostEnd = min(row.start + row.count, row.rec.tokens.count)
+            if row.start < hostEnd {
+                mtp.observeHostTokens(
+                    id: row.rec.id, tokens: row.rec.tokens[row.start ..< hostEnd],
+                    detachedState: state)
+            }
             retainObservationFence()
             committedObservationRows.append(
                 .init(id: row.rec.id, assistantState: state))

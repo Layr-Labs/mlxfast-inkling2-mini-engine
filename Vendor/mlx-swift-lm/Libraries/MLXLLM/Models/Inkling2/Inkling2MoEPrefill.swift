@@ -152,6 +152,30 @@ enum Inkling2PrefillOpt {
     static let preDnTune: Bool = envInt("DARKBLOOM_INKLING2_PF_DN_TUNE", default: 1) != 0
     /// `DARKBLOOM_INKLING2_PF_DN_TUNE_LOG=1` logs `prepareDownGrid` timing ratios to stderr.
     static let preDnTuneLog: Bool = envInt("DARKBLOOM_INKLING2_PF_DN_TUNE_LOG", default: 0) != 0
+    /// `DARKBLOOM_INKLING2_WIDE_COMPACT_GRID=0` disables `COMPACT_GRID` dynamic tile loop in `wideStripKernel`.
+    static let wideCompactGrid: Bool = envInt("DARKBLOOM_INKLING2_WIDE_COMPACT_GRID", default: 1) != 0
+    /// `DARKBLOOM_INKLING2_WIDE_GRID_TILES` (`1...256`, default `200`): compact tile-row ratio `ceil(maxTiles * val / 256)`
+    /// for `wideStripKernel` (`200/256` -> `140` at `T=512, maxTiles=179`, giving `140*18 = 2520 = 63*40` waves).
+    static let wideGridTiles: Int = {
+        let v = envInt("DARKBLOOM_INKLING2_WIDE_GRID_TILES", default: 200)
+        return (1 ... 256).contains(v) ? v : 0
+    }()
+    /// `DARKBLOOM_INKLING2_WIDE_U4_ALL=0` reverts `R > 3` (49..96-row experts) in `wideStripKernel` to `uint2` loads.
+    static let wideU4All: Bool = envInt("DARKBLOOM_INKLING2_WIDE_U4_ALL", default: 1) != 0
+    /// `DARKBLOOM_INKLING2_WIDE_PAIR_CAST=0` reverts `wideStripKernel` `dec_w_bitf8_narrow` to scalar bf16 casts.
+    static let widePairCast: Bool = envInt("DARKBLOOM_INKLING2_WIDE_PAIR_CAST", default: 1) != 0
+    /// `DARKBLOOM_INKLING2_PF_COMBINE_BT32=0` reverts `combinePostMLPU4` default launch shape from `(BT=32, TG=64)` to `(BT=16, TG=32)`.
+    static let pfCombineBT32: Bool = envInt("DARKBLOOM_INKLING2_PF_COMBINE_BT32", default: 1) != 0
+    /// `DARKBLOOM_INKLING2_MOE_PLAN_TUNE=0` disables boot-time parity+timing gate for `planFastKernel` when `MOE_PLAN_PAR` is unset.
+    static let moePlanTune: Bool =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MOE_PLAN_PAR"] == nil
+        && ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_STARTUP_TRIAL"] != "0"
+        && envInt("DARKBLOOM_INKLING2_MOE_PLAN_TUNE", default: 1) != 0
+    /// `DARKBLOOM_INKLING2_MOE_MX_UP_TUNE=1` enables opt-in boot-time 0-ULP parity+timing gate for MXFP8 UP `MX_BK64` (default `0`).
+    static let moeMxUpTune: Bool =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MOE_GATHER_REG"] == nil
+        && ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_STARTUP_TRIAL"] != "0"
+        && envInt("DARKBLOOM_INKLING2_MOE_MX_UP_TUNE", default: 0) != 0
 }
 
 enum Inkling2MoEPrefill {
@@ -573,7 +597,9 @@ enum Inkling2MoEPrefill {
                 n: hidden, k: b, experts: l, topK: topK, rows: b * l, tile: Tile())
             return launches.launch(key) {
                 let tgEff = u4
-                    ? (ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_MOE_COMBINE_TG"] != nil ? tg : 32)
+                    ? (ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_MOE_COMBINE_TG"] != nil
+                        ? tg
+                        : (Inkling2PrefillOpt.pfCombineBT32 ? 64 : 32))
                     : tg
                 let kernel: MLXFast.MLXFastKernel
                 if u4 && res16 {
@@ -1885,13 +1911,14 @@ for (int n = tid * 8; n < N; n += nt * 8) {
     private static let combineCheckLock = NSLock()
     nonisolated(unsafe) private static var combineChecked = Set<Int>()
 
-    /// A/B hooks for the fused combine + post-MLP launch shape (#368: `BT = 32`, `TG = 32`; #362:
-    /// `BT = 16`, `TG = 64`). `DARKBLOOM_INKLING2_PREFILL_MOE_COMBINE_BT` (1...32, default 32) and
-    /// `DARKBLOOM_INKLING2_PREFILL_MOE_COMBINE_TG` (32, 64, ..., 1024, default 32). Same bits either way.
+    /// A/B hooks for the fused combine + post-MLP launch shape (`BT = 32, TG = 64` default: 2.00 exact 40-core waves,
+    /// 8.8% halo vs 18.2% at `BT = 16`, 0-ULP exact). `DARKBLOOM_INKLING2_PREFILL_MOE_COMBINE_BT` (1...64) and
+    /// `DARKBLOOM_INKLING2_PREFILL_MOE_COMBINE_TG` (32, 64, ..., 1024). Same bits either way.
     static let combineTile: Int = {
+        let fallback = Inkling2PrefillOpt.pfCombineBT32 ? 32 : 16
         let value = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_MOE_COMBINE_BT"]
-            .flatMap(Int.init) ?? 16
-        return (1 ... 32).contains(value) ? value : 16
+            .flatMap(Int.init) ?? fallback
+        return (1 ... 64).contains(value) ? value : fallback
     }()
     static let combineThreads: Int = {
         let value = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_MOE_COMBINE_TG"]
@@ -2721,12 +2748,12 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                 grid: (1024, 1, 1), threadGroup: (1024, 1, 1),
                 outputShapes: [[s.topK * 4], [s.topK], [s.topK]],
                 outputDTypes: [.int32, .int32, .int32])
-            if Inkling2PrefillOpt.moePlanPar == 1, s.up.0.experts <= 128, s.up.0.experts % 32 == 0, s.topK % 4 == 0 {
+            if effectivePlanPar == 1, s.up.0.experts <= 128, s.up.0.experts % 32 == 0, s.topK % 4 == 0 {
                 let pf = runPlan(
                     flatIndices: dummyIdx, rows: 1, pairs: s.topK, experts: s.up.0.experts,
                     topK: s.topK, bm: 64, adaptMode: adaptMode, maximumTiles: s.topK, routerHist: nil)
                 eval(pf[0])
-            } else if Inkling2PrefillOpt.moePlanPar == 2, s.up.0.experts >= 32, s.up.0.experts <= 256, s.up.0.experts % 32 == 0 {
+            } else if effectivePlanPar == 2, s.up.0.experts >= 32, s.up.0.experts <= 256, s.up.0.experts % 32 == 0 {
                 let dBc = MLXArray.zeros([1, s.up.0.experts], dtype: .uint8)
                 let dLr = MLXArray.zeros([1, s.topK], dtype: .uint8)
                 let pp = runPlan(
@@ -2759,6 +2786,8 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                     allFitOverride: af, rankCBOverride: rc, directRankOverride: dr, caps: capsRaw))
             }
         }
+        if let s = sampleNV { preparePlanFast(experts: s.up.0.experts, topK: s.topK, adaptMode: adaptMode) }
+        if let s = sampleMX { prepareMxUpMode(bank: s.up.0, pack: s.up.1, gCap: s.gCap, uCap: s.uCap, topK: s.topK) }
         if let s = sampleNV { warmSample(s, variants: nvVariants) }
         if let s = sampleMX { warmSample(s, variants: mxVariants) }
         prepareGateUpGrid(model)
@@ -2797,6 +2826,124 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
     }
 
     private static let gateUpGridLock = NSLock()
+    nonisolated(unsafe) private static var autoPlanFast: Bool = false
+    nonisolated(unsafe) private static var autoMxUpBK64: Bool = false
+
+    private static var effectivePlanPar: Int {
+        Inkling2PrefillOpt.moePlanPar != 0 ? Inkling2PrefillOpt.moePlanPar : (autoPlanFast ? 1 : 0)
+    }
+
+    private static func preparePlanFast(experts: Int, topK: Int, adaptMode: Int) {
+        guard Inkling2PrefillOpt.moePlanTune, Device.defaultDevice().deviceType == .gpu,
+            experts <= 128, experts % 32 == 0, topK % 4 == 0
+        else { return }
+        let rows = 512, pairs = rows * topK
+        guard pairs % 4 == 0, pairs <= 8192 else { return }
+        var state: UInt32 = 919
+        func draw(_ bound: Int) -> Int {
+            state = state &* 1664525 &+ 1013904223
+            return Int((UInt64(state) * UInt64(bound)) >> 32)
+        }
+        var ids = [UInt32]()
+        ids.reserveCapacity(pairs)
+        for _ in 0 ..< rows {
+            var seen = Set<Int>()
+            while seen.count < topK {
+                let e = draw(draw(4) < 2 ? experts / 4 : experts)
+                if seen.insert(e).inserted { ids.append(UInt32(e)) }
+            }
+        }
+        let flatIdx = MLXArray(ids)
+        let iota = MLXArray(Array(0 ..< Int32(pairs)))
+        eval(flatIdx, iota)
+        func runOne(_ fast: Bool, bm: Int, adapt: Int) -> [MLXArray] {
+            let maxT = adapt > 0 ? (pairs / 32 + min(experts, pairs)) : (pairs / bm + min(experts, pairs))
+            if fast {
+                let nsg = 16, nt = nsg * 32, maxU4 = max(1, (pairs + nt * 4 - 1) / (nt * 4))
+                return planFastKernel(
+                    [flatIdx], template: [("E", experts), ("BM", bm), ("ADAPT", adapt), ("NSG", nsg), ("MAX_U4", maxU4)],
+                    grid: (nt, 1, 1), threadGroup: (nt, 1, 1),
+                    outputShapes: [[maxT * 4], [pairs], [pairs]], outputDTypes: [.int32, .int32, .int32])
+            }
+            return planKernel(
+                [flatIdx], template: [("E", experts), ("BM", bm), ("ADAPT", adapt)],
+                grid: (1024, 1, 1), threadGroup: (1024, 1, 1),
+                outputShapes: [[maxT * 4], [pairs], [pairs]], outputDTypes: [.int32, .int32, .int32])
+        }
+        for (bm, adapt) in [(80, 0), (64, adaptMode)] {
+            let a = runOne(false, bm: bm, adapt: adapt), b = runOne(true, bm: bm, adapt: adapt)
+            let eqT = all(a[0] .== b[0])
+            let eqE = all(take(flatIdx, a[1], axis: 0) .== take(flatIdx, b[1], axis: 0))
+            let eqBi = all(take(b[1], b[2], axis: 0) .== iota)
+            eval(eqT, eqE, eqBi)
+            guard eqT.item(Bool.self), eqE.item(Bool.self), eqBi.item(Bool.self) else { return }
+        }
+        func elapsed(_ fast: Bool) -> Double {
+            var outs = [MLXArray]()
+            for _ in 0 ..< 8 { outs.append(runOne(fast, bm: 80, adapt: 0)[0]) }
+            let t0 = DispatchTime.now().uptimeNanoseconds
+            eval(outs)
+            return Double(DispatchTime.now().uptimeNanoseconds - t0)
+        }
+        _ = elapsed(false); _ = elapsed(true)
+        var ratios = [Double]()
+        for i in 0 ..< 6 {
+            let first = i.isMultiple(of: 2)
+            let a = elapsed(first), b = elapsed(!first)
+            guard a > 0, b > 0 else { return }
+            ratios.append(first ? a / b : b / a)
+        }
+        ratios.sort()
+        let median = (ratios[2] + ratios[3]) * 0.5
+        if median <= 0.96 {
+            gateUpGridLock.withLock { autoPlanFast = true }
+        }
+    }
+
+    private static func prepareMxUpMode(
+        bank: Bank, pack: RegNaxBank, gCap: Float, uCap: Float, topK: Int
+    ) {
+        guard Inkling2PrefillOpt.moeMxUpTune, Device.defaultDevice().deviceType == .gpu,
+            Inkling2PrefillOpt.moeGatherReg == 2, (Inkling2PrefillOpt.moePrefillOpt & 16) != 0,
+            bank.format == .mxfp8, bank.inputs % 64 == 0, bank.inputs % 288 == 0
+        else { return }
+        let sample = gridSample(rows: 512, k: bank.inputs, experts: bank.experts, topK: topK, seed: 521)
+        let useTbl = useActivationFactors && (Inkling2PrefillOpt.moePrefillOpt & 32) == 0
+            && gCap.isFinite && gCap > 0 && uCap.isFinite && uCap > 0
+        let caps = useTbl ? constants.activationFactors(gCap, uCap) : constants.caps(gCap, uCap)
+        func runCand(_ useBK64: Bool) -> MLXArray {
+            let upIn = useBK64
+                ? runGatherX(sample.x, order: sample.order, pairs: sample.pairs, topK: topK)
+                : sample.x
+            return runRegNaxOne(
+                upIn, tiles: sample.tiles, order: sample.order, bank: bank, pack: pack,
+                topK: topK, pairs: sample.pairs, maxTiles: sample.maximumTiles,
+                up: true, table: useTbl, gatherBK: useBK64 ? 0 : 16, useACT: !useBK64, caps: caps)
+        }
+        let ref = runCand(false), alt = runCand(true)
+        let fin = all(isFinite(ref)), eq = all(ref.view(dtype: .uint16) .== alt.view(dtype: .uint16))
+        eval(fin, eq)
+        guard fin.item(Bool.self), eq.item(Bool.self) else { return }
+        func elapsed(_ useBK64: Bool) -> Double {
+            let out = runCand(useBK64)
+            let t0 = DispatchTime.now().uptimeNanoseconds
+            eval(out)
+            return Double(DispatchTime.now().uptimeNanoseconds - t0)
+        }
+        _ = elapsed(false); _ = elapsed(true)
+        var ratios = [Double]()
+        for i in 0 ..< 6 {
+            let first = i.isMultiple(of: 2)
+            let a = elapsed(first), b = elapsed(!first)
+            guard a > 0, b > 0 else { return }
+            ratios.append(first ? a / b : b / a)
+        }
+        ratios.sort()
+        let median = (ratios[2] + ratios[3]) * 0.5
+        if median <= 0.97 {
+            gateUpGridLock.withLock { autoMxUpBK64 = true }
+        }
+    }
     /// Boot-time prefill gate/up grid traversal tune (ported from submission `e426eca7`):
     /// `columnsFirst` / `tilesFirst` / `bands16` / `colBand2` visit the same (tile, column-block) items in a
     /// different dispatch order. An alternative is kept only if it is bit-identical (`uint16`) to the
@@ -3443,7 +3590,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
     private static func gatherRegBK(forFormat format: Inkling2ExpertFormat) -> Int {
         switch Inkling2PrefillOpt.moeGatherReg {
         case 1: return 32
-        case 2: return 16
+        case 2: return (format == .mxfp8 && autoMxUpBK64) ? 0 : 16
         case 3: return format == .nvfp4 ? 32 : 0
         case 4: return format == .nvfp4 ? 16 : 0
         default: return 0
@@ -3485,7 +3632,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         bm: Int, adaptMode: Int, maximumTiles: Int,
         routerHist: (blkCnt: MLXArray, locRank: MLXArray)?
     ) -> [MLXArray] {
-        let parMode = Inkling2PrefillOpt.moePlanPar
+        let parMode = effectivePlanPar
         let baseTile = Tile(rows: bm, columns: 64, depth: 64, rowGroups: 4, columnGroups: 2, padding: 16)
         if parMode == 2, let hist = routerHist,
             experts >= 32, experts <= 256, experts % 32 == 0,
@@ -3613,9 +3760,16 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
             : maxTiles
         if let wideScales {
             let groups = bank.outputs / 128
-            let flags = (up ? 1 : 0) | (gridXY ? 4 : 0)
-                | (banded ? 8 : 0) | (colBand << 4)
-            let key = Key(kind: (1 << 37) | flags, format: maxTiles, n: bank.outputs, k: bank.inputs,
+            let wideGridNum = Inkling2PrefillOpt.wideCompactGrid ? Inkling2PrefillOpt.wideGridTiles : 0
+            let wideGridTiles = (wideGridNum > 0 && wideGridNum < 256)
+                ? min(maxTiles, max(1, (maxTiles * wideGridNum + 255) / 256))
+                : maxTiles
+            let wideCompact = wideGridTiles < maxTiles
+            let wideU4All = Inkling2PrefillOpt.wideU4All
+            let widePairCast = Inkling2PrefillOpt.widePairCast
+            let flags = (up ? 1 : 0) | (wideCompact ? 2 : 0) | (gridXY ? 4 : 0)
+                | (banded ? 8 : 0) | (colBand << 4) | (wideU4All ? 512 : 0) | (widePairCast ? 1024 : 0)
+            let key = Key(kind: (1 << 37) | flags, format: wideGridTiles, n: bank.outputs, k: bank.inputs,
                 experts: bank.experts, topK: topK, rows: pairs,
                 tile: Tile(rows: 80, columns: 32, depth: 16, rowGroups: 1, columnGroups: 4, padding: 0))
             let launch = launches.launch(key) {
@@ -3624,8 +3778,10 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                         ("N", bank.outputs), ("K", bank.inputs), ("TOPK", topK),
                         ("UP", up), ("GRIDXY", gridXY),
                         ("BAND_16", banded), ("COL_BAND", colBand),
+                        ("COMPACT_GRID", wideCompact), ("WIDE_U4_ALL", wideU4All),
+                        ("PAIR_CAST", widePairCast),
                     ],
-                    grid: (128 * (gridXY ? groups : maxTiles), gridXY ? maxTiles : groups, 1),
+                    grid: (128 * (gridXY ? groups : wideGridTiles), gridXY ? wideGridTiles : groups, 1),
                     threadGroup: (128, 1, 1),
                     outputShapes: [[up ? pairs + 16 : pairs, up ? bank.outputs / 2 : bank.outputs]],
                     outputDTypes: [.bfloat16])
@@ -4406,28 +4562,32 @@ if constexpr (BAND_16) {
 const uint lane = thread_index_in_simdgroup;
 const uint sgid = simdgroup_index_in_threadgroup;
 const uint group = ((lane >> 1u) & 3u) | ((lane >> 2u) & 4u);
-const int item = item0;
 const device int4* jobs = reinterpret_cast<const device int4*>(tiles);
-{
+const int limit = int(tiles_shape[0]) >> 2;
+if (item0 >= limit || jobs[item0].x < 0) return;
+const int gridStep = int(GRIDXY ? threadgroups_per_grid.y : threadgroups_per_grid.x);
+const uint nt = xblk * 4u + sgid;
+#pragma clang loop unroll(disable)
+for (int item = item0; item < limit; ) {
     const int4 job = jobs[item];
-    if (job.x < 0) return;
+    if (job.x < 0) break;
     uint start = uint(job.y), count = uint(job.z);
     const uint expert = uint(job.x);
-    const uint nt = xblk * 4u + sgid;
+    bool skip = false;
     // The fixed 80-row plan is shared. Down already has consecutive
     // activations, so fold a final 1..16 row descriptor into the preceding
     // sweep. Every other descriptor is independent.
     if constexpr (!UP) {
-        const int limit = int(tiles_shape[0]) >> 2;
         if (count == 80u && item + 1 < limit) {
             const int4 tail = jobs[item + 1];
             if (tail.x == job.x && tail.y == job.y + 80 && tail.z > 0 && tail.z <= 16)
                 count += uint(tail.z);
         } else if (count <= 16u && item > 0) {
             const int4 prev = jobs[item - 1];
-            if (prev.x == job.x && prev.y + 80 == job.y && prev.z == 80) return;
+            if (prev.x == job.x && prev.y + 80 == job.y && prev.z == 80) skip = true;
         }
     }
+    if (!skip) {
     const uint end = start + count;
     const float inv = (gs[expert] / 2688.0f) * 128.0f;
     constexpr uint STEPS = uint(K / 16);
@@ -4490,7 +4650,7 @@ const device int4* jobs = reinterpret_cast<const device int4*>(tiles);
         const uint p9 = UP && R > 4 ? rnax::a_group_off<4u, UP>(a, order, start+64u, end, uint(K), uint(TOPK)) : 0u;
         auto issue = [&](uint k, uint2 ww) __attribute__((always_inline)) {
             const uint sc = sc0[k * 8u];
-            rnax::dec_w_bitf8_narrow<true, true>(rnax::hw_e4m3x4_h128(as_type<uchar4>(sc)), ww.x, ww.y, 0u, w);
+            rnax::dec_w_bitf8_narrow<true, true, PAIR_CAST>(rnax::hw_e4m3x4_h128(as_type<uchar4>(sc)), ww.x, ww.y, 0u, w);
             if constexpr (R >= 1) {
                 if constexpr (UP) rnax::load_act_bk16<16>(a, x + k*16u, p0, p1, 0u, 0u);
                 else read_pair(k*16u + 0u*K);
@@ -4529,6 +4689,16 @@ const device int4* jobs = reinterpret_cast<const device int4*>(tiles);
                 issue(k, words.xy);
                 issue(k + 1u, words.zw);
             }
+        } else if constexpr (WIDE_U4_ALL) {
+            #pragma clang loop unroll(disable)
+            for (uint k = 0u; k < STEPS; k += 2u) {
+                const uint4 words = reinterpret_cast<const device uint4*>(tile)
+                    [(k >> 2u) * 64u + 32u * (k / 24u + 1u) + ((k >> 1u) & 1u)];
+                #pragma clang loop unroll(disable)
+                for (uint sub = 0u; sub < 2u; ++sub) {
+                    issue(k + sub, sub == 0u ? words.xy : words.zw);
+                }
+            }
         } else {
             #pragma clang loop unroll(disable)
             for (uint k = 0u; k < STEPS; ++k) {
@@ -4549,6 +4719,12 @@ const device int4* jobs = reinterpret_cast<const device int4*>(tiles);
     else if (count <= 64u) run_shape(metal::integral_constant<int, 4>{});
     else if (count <= 80u) run_shape(metal::integral_constant<int, 5>{});
     else if constexpr (!UP) run_shape(metal::integral_constant<int, 6>{});
+    }
+    if constexpr (!COMPACT_GRID) {
+        break;
+    } else {
+        item += gridStep;
+    }
 }
 """#, header: activationHeader + "\n" + regNaxHeader)
 

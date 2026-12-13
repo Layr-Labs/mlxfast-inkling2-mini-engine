@@ -108,6 +108,9 @@ public final class Inkling2TextModel: Module {
 
     /// Normed token embeddings in the model dtype.
     public func embed(_ tokens: MLXArray) -> MLXArray {
+        if let fused = Inkling2StageFusion.embedNormCast(embedding, embeddingNorm, tokens) {
+            return fused
+        }
         let raw = embedding(tokens)
         return Inkling2StageFusion.rmsNormCast(embeddingNorm, raw, dtype: raw.dtype)
     }
@@ -171,14 +174,12 @@ public final class Inkling2TextModel: Module {
         }
     }
 
-    /// Enlarged command-buffer limits for prefill submissions (`DARKBLOOM_INKLING2_PREFILL_CB_OPS`:
-    /// 0 keeps MLX defaults, else `(operations: v, megabytes: 1 << 20)`, default 400).
-    static let prefillCommandBufferLimits: GPU.CommandBufferLimits? = {
-        guard let v = envInt("DARKBLOOM_INKLING2_PREFILL_CB_OPS") else {
-            return GPU.CommandBufferLimits(operations: 400, megabytes: 1 << 20)
-        }
-        return v > 0 ? GPU.CommandBufferLimits(operations: v, megabytes: 1 << 20) : nil
-    }()
+    /// Prefill command-buffer limits, unified with `Inkling2Model.prefillCommandBufferLimits`
+    /// (`DARKBLOOM_INKLING2_PREFILL_CB_OPS`: unset/0 keeps MLX defaults `(0, 0)`,
+    /// positive `v` sets `(operations: v, megabytes: 1 << 20)`).
+    static var prefillCommandBufferLimits: GPU.CommandBufferLimits? {
+        Inkling2Model.prefillCommandBufferLimits
+    }
 
     /// Periodic prefill flush cadence: stride (default 12; 0 = single flush at visit 8)
     /// and first visit (default 2 when periodic, 8 when single; 0 disables early flushes).
@@ -189,11 +190,9 @@ public final class Inkling2TextModel: Module {
     }()
 
     static func withPrefillLimits(_ body: () -> Void) {
-        if let limits = prefillCommandBufferLimits {
-            GPU.withCommandBufferLimits(limits, body)
-        } else {
-            body()
-        }
+        let limits = Inkling2Model.prefillCommandBufferLimits
+            ?? GPU.CommandBufferLimits(operations: 0, megabytes: 0)
+        GPU.withCommandBufferLimits(limits, body)
     }
 
     /// `visitOutput` receives each visit's output. When `lastRowOnly` is true,

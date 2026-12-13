@@ -41,6 +41,35 @@ public struct Inkling2DSparkShortlist {
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
     }()
 
+    /// Request-local off-list token tail (`DARKBLOOM_INKLING2_DSPARK_OFFLIST_TAIL=0` disables;
+    /// `DARKBLOOM_INKLING2_DSPARK_OFFLIST_MAX` caps distinct off-list tokens per request, default 256).
+    static let offListTailEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_OFFLIST_TAIL"]?
+            .lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+
+    static let offListTailMax: Int = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_OFFLIST_MAX"],
+            let v = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines)), v > 0
+        else { return 256 }
+        return min(v, 256)
+    }()
+
+    private static let bitmapBytes: [UInt8] = {
+        guard let bitmap = Data(base64Encoded: bitmapBase64) else { return [] }
+        return Array(bitmap)
+    }()
+
+    /// O(1) membership test: true when `id` is covered by the static shortlist.
+    @inline(__always)
+    static func contains(_ id: Int) -> Bool {
+        guard id >= 0, id < vocabularySize else { return false }
+        let byteIndex = id >> 3
+        guard byteIndex < bitmapBytes.count else { return false }
+        return ((bitmapBytes[byteIndex] >> UInt8(id & 7)) & 1) != 0
+    }
+
     /// Listed ids below `limit`, ascending; empty when the bitmap does not decode.
     static func listedTokens(below limit: Int) -> [UInt32] {
         guard let bitmap = Data(base64Encoded: bitmapBase64) else { return [] }

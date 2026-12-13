@@ -561,6 +561,12 @@ public protocol CBv2MTPExternalDraftBypassing: CBv2MTPRequestStatefulDrafter {
     ) -> Bool
 }
 
+/// Optional opt-in for stateful drafters that track request-local host token IDs
+/// (e.g. off-list prompt/committed tokens for shortlist tail recovery) without GPU readback.
+public protocol CBv2MTPOffListTokenObserving: AnyObject {
+    func observeHostTokens(_ tokens: ArraySlice<Int>, requestState: any CBv2MTPRequestState)
+}
+
 /// Coupled proposals for one draft round (`CBv2MTPConfig.coupledProposals`):
 /// given draft index `step`'s draft logits `[rows, vocab]` for the round's
 /// rows in order, each sampled row's proposal is the keyed race the target's

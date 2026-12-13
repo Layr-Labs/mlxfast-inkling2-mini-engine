@@ -411,8 +411,10 @@ final class Inkling2EngineStepState: Inkling2StepState {
                 CBv2StepProfiler.record("v2.inkling2.layer.early_submit", seconds: CFAbsoluteTimeGetCurrent() - t0)
             } else { asyncEval(roots) }
         }
-        if isLongPrefill && Inkling2Model.prefillCommandBufferOperations == nil {
-            GPU.withCommandBufferLimits(GPU.CommandBufferLimits(operations: 0, megabytes: 0), submit)
+        if isLongPrefill {
+            let limits = Inkling2Model.prefillCommandBufferLimits
+                ?? GPU.CommandBufferLimits(operations: 0, megabytes: 0)
+            GPU.withCommandBufferLimits(limits, submit)
         } else {
             submit()
         }
@@ -726,7 +728,10 @@ extension Inkling2Model: CBv2DecodeCommandBufferLimitsProviding {
 
     static let prefillCommandBufferOperationsKey = "DARKBLOOM_INKLING2_PREFILL_CB_OPS"
     static let prefillCommandBufferOperations: Int? = {
-        guard let raw = ProcessInfo.processInfo.environment[prefillCommandBufferOperationsKey], let v = Int(raw) else { return nil }
+        guard let raw = ProcessInfo.processInfo.environment[prefillCommandBufferOperationsKey]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+            let v = Int(raw)
+        else { return nil }
         return v > 0 ? v : nil
     }()
 
@@ -759,6 +764,12 @@ enum Inkling2PrefillReserve {
         let raw = ProcessInfo.processInfo.environment["INKLING2_PREFILL_POOL"]?.lowercased()
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
     }()
+    /// `DARKBLOOM_INKLING2_PREFILL_POOL_REFILL=1` opts into refilling on repeated same-row prefills
+    /// (default off: legacy once-per-rows refill avoids 3 GiB async `malloc+memcpy` contention during timed prefill/decode).
+    static let refillRepeatedEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_POOL_REFILL"]?.lowercased()
+        return raw.map { ["1", "true", "on", "yes"].contains($0) } ?? false
+    }()
     /// Most bytes held.
     static let capacityBytes = 3 << 30
 
@@ -767,6 +778,7 @@ enum Inkling2PrefillReserve {
     private nonisolated(unsafe) static var held: [MLXArray] = []
     private nonisolated(unsafe) static var heldBytes = 0
     private nonisolated(unsafe) static var builtRows = 0
+    private nonisolated(unsafe) static var inFlight = false
 
     /// Byte sizes of every visit's largest intermediates at `rows` prompt rows, visit
     /// by visit up to `budget` bytes: the grouped MoE down and gate/up outputs, the
@@ -800,24 +812,36 @@ enum Inkling2PrefillReserve {
             defer {
                 held = []
                 heldBytes = 0
+                if refillRepeatedEnabled { builtRows = 0 }
             }
             return held
         }
         withExtendedLifetime(dropped) {}
     }
 
-    /// Once per prompt row count: builds the reserve on a background queue, within
-    /// what `capacityBytes` leaves. The queue only appends; only `release()`, on the
-    /// forward's thread, ever hands buffers back to MLX.
+    /// Builds the reserve on a background queue, within what `capacityBytes` leaves.
+    /// The queue only appends; only `release()`, on the forward's thread, ever hands
+    /// buffers back to MLX.
     static func refill(_ c: Inkling2TextConfiguration, rows: Int) {
         let budget: Int? = lock.withLock {
+            if refillRepeatedEnabled {
+                guard !inFlight else { return nil }
+                let rem = capacityBytes - heldBytes
+                guard rem > 0 else { return nil }
+                inFlight = true
+                builtRows = rows
+                return rem
+            }
             guard builtRows != rows else { return nil }
             builtRows = rows
             return capacityBytes - heldBytes
         }
         guard let budget, budget > 0 else { return }
         let sizes = sizes(c, rows: rows, budget: budget)
-        guard let largest = sizes.max() else { return }
+        guard let largest = sizes.max() else {
+            if refillRepeatedEnabled { lock.withLock { inFlight = false } }
+            return
+        }
         let total = sizes.reduce(0, +)
         queue.async {
             let source = [UInt8](repeating: 0, count: largest)
@@ -827,6 +851,7 @@ enum Inkling2PrefillReserve {
             lock.withLock {
                 held.append(contentsOf: made)
                 heldBytes += total
+                inFlight = false
             }
         }
     }

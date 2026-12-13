@@ -202,6 +202,14 @@ final class Inkling2Attention: Module {
             && !isOff(env["DARKBLOOM_INKLING2_PREFILL_FUSED_OG"])
     }()
 
+    /// `DARKBLOOM_INKLING2_WARM_SLIDING_KV=0` skips boot-time prefill GEMM warmup for
+    /// split sliding `keyProjection.weight` (`[1024, 2304]`) used on controlled visits.
+    static let warmSlidingKVEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_WARM_SLIDING_KV"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+
     init(_ c: Inkling2TextConfiguration, layer: Int) {
         isFull = !c.isSliding(layer: layer)
         heads = c.attentionHeads
@@ -368,11 +376,16 @@ final class Inkling2Attention: Module {
             if let shared = buffers.sharedPadded ?? buffers.shared {
                 Inkling2PrefillGEMM.warmFast(weight: shared)
             }
-            if buffers.sharedPadded == nil, let query = buffers.queryPadded ?? buffers.query {
+            if let query = buffers.queryPadded ?? buffers.query {
                 Inkling2PrefillGEMM.warmFast(weight: query)
             }
             if let key = buffers.keyPadded ?? buffers.key {
                 Inkling2PrefillGEMM.warmFast(weight: key)
+            } else if Self.warmSlidingKVEnabled {
+                Inkling2PrefillGEMM.warmFast(weight: keyProjection.weight)
+                if valueProjection.weight.dim(0) != keyProjection.weight.dim(0) {
+                    Inkling2PrefillGEMM.warmFast(weight: valueProjection.weight)
+                }
             }
             Inkling2PrefillGEMM.warmFast(weight: outputProjection.weight)
         }

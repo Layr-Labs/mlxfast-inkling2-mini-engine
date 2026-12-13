@@ -283,6 +283,10 @@ extension EngineLoopV2 {
                         Double($0[index * 2] - $0[index * 2 + 1])
                     },
                     tokensCount: rec.tokens.count, kvOffset: rec.numComputedTokens)
+                if let tok = rec.tokens.last {
+                    let single = [tok]
+                    mtp.observeHostTokens(id: carry.id, tokens: single[...])
+                }
             }
         }
 
@@ -453,6 +457,18 @@ extension EngineLoopV2 {
                         } else {
                             speculator.dropSpeculation(requestState: state)
                         }
+                    }
+                    if let state = metadata.assistantState,
+                        mtp.drafter is any CBv2MTPOffListTokenObserving
+                    {
+                        var committedHost: [Int] = []
+                        committedHost.reserveCapacity(confirmed)
+                        for i in 0 ..< confirmed {
+                            committedHost.append(
+                                Int(host[k + ((siblingBranch2 && i == 1) ? 2 : i)]))
+                        }
+                        mtp.observeHostTokens(
+                            id: id, tokens: committedHost[...], detachedState: state)
                     }
                     let prelaunchedAssistantFinalized =
                         !speculationConfirmed
@@ -1140,6 +1156,9 @@ extension EngineLoopV2 {
             }
             for sequence in metadata.storageRows { sequence.commitSpeculativeWrite() }
             let committedDraftCount = min(accepted, max(0, confirmed - 1))
+            if confirmed > 0, let state = metadata.assistantState {
+                mtp.observeHostTokens(id: id, tokens: kept[...], detachedState: state)
+            }
             if !prelaunchedAssistantFinalized,
                 confirmed > 0, let stateful = mtp.drafter as? any CBv2MTPRequestStatefulDrafter,
                 let state = metadata.assistantState
