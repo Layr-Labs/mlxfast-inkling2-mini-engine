@@ -3775,13 +3775,18 @@ inline void ink2e_mxp6_dot_r1(
             const int live = min(ROWS, max(1, liveRows[0]));
             const bool sib = (ROWS == 3) && (sibFlag[0] != 0);
             threadgroup T ysh[ROWS * TOPK][PT];
+            constexpr bool pack8 = DT == 16 && PT == 2 && ROWS == 3 && TOPK == 8
+                && PACK_PLAN && PARTAIL && PARTAIL_SHUF && sizeof(T) == 2 && sizeof(wts[0]) == 4;
+            threadgroup ushort4 y8[pack8 ? PT * ROWS * 2 : 1];
             threadgroup int rk_order[PACK_PLAN ? 1 : ROWS][PACK_PLAN ? 1 : TOPK];
             threadgroup float wl_ord[ROWS][TOPK];
             if constexpr (PACK_PLAN) {
                 (void)idx;
                 (void)order;
-                if (int(gtid) < live * TOPK) {
-                    wl_ord[int(gtid) / TOPK][int(gtid) % TOPK] = wts[gtid];
+                if constexpr (!(PARTAIL && PARTAIL_SHUF && PT * ROWS <= 32 && sizeof(T) == 2)) {
+                    if (int(gtid) < live * TOPK) {
+                        wl_ord[int(gtid) / TOPK][int(gtid) % TOPK] = wts[gtid];
+                    }
                 }
             } else {
                 // Ranks of each row's TOPK slots (the 1D kernel's PAR_RANK form: same ranks, same order).
@@ -3811,27 +3816,22 @@ inline void ink2e_mxp6_dot_r1(
                     pairs = items[item * 3 + 2];
                 }
             }
-            const int sgPairs = (DT < 32 && PACK_PLAN && SINGLE) ? simd_max(pairs) : pairs;
-            const int effExpert = (DT < 32 && PACK_PLAN && SINGLE && expert < 0) ? simd_max(expert) : expert;
-            if (effExpert >= 0) {
-                uint effPw = ink2_pw;
-                if constexpr (DT < 32 && PACK_PLAN && SINGLE) {
-                    const uint s0 = (pairs >= 1) ? ((ink2_pw >> 9u) & 31u) : 0u;
-                    if (pairs == 0) effPw = 0u;
-                    else if (pairs == 1) effPw = (ink2_pw & 0x00003FFFu) | (s0 << 14u) | (s0 << 19u);
-                    else if (pairs == 2) effPw = (ink2_pw & 0x0007FFFFu) | (s0 << 19u);
-                }
-                const auto ink2_list = ink2e_make_pair_list<PACK_PLAN>(order, effPw, ink2_off);
+            // The producer duplicates p0 into spare slots and records the
+            // DT16 pair width in bits 24..25. Real slots are still bounded by pairs.
+            if (expert >= 0) {
+                const int sgPairs = (DT == 16 && PACK_PLAN && SINGLE && ROWS == 3 && TOPK == 8)
+                    ? int(ink2_pw >> 24u) : pairs;
+                const auto ink2_list = ink2e_make_pair_list<PACK_PLAN>(order, ink2_pw, ink2_off);
                 const int sub = int(tid) % SK;
                 const int nl = int(tid) / SK;
                 const int n = int(threadgroup_position_in_grid.x) * (int(nt) / SK) + nl;
                 const bool valid = n < N;
                 const uint row = valid ? uint(n) : 0u;
-                const size_t r0 = size_t(effExpert) * uint(N) + row;
-                const float inv = (gs[effExpert] / 2688.0f) * (NARROW_MUL ? 128.0f : 1.0f);
+                const size_t r0 = size_t(expert) * uint(N) + row;
+                const float inv = (gs[expert] / 2688.0f) * (NARROW_MUL ? 128.0f : 1.0f);
                 constexpr uint TILE_STRIDE = (MODE == 2) ? 80u : ((MODE == 1) ? 96u : 48u);
                 const device uint* tileBase = sc5
-                    + (size_t(effExpert) * uint(N / 4) + (row >> 2)) * TILE_STRIDE;
+                    + (size_t(expert) * uint(N / 4) + (row >> 2)) * TILE_STRIDE;
                 const auto wBase = ink2e_sc5_weight_base<K, WTILE>(w, r0, uint(sub));
                 const uint4 firstWeight = WTILE && sub < K / 32
                     ? *((const device uint4*)wBase) : uint4(0);
@@ -3850,7 +3850,13 @@ inline void ink2e_mxp6_dot_r1(
                         }
                         const float v = ink2e_chain_total<SK>(acc[p]);
                         if (valid && sub == 0) {
-                            ysh[ink2_list[first + p]][nl] = static_cast<T>(v * inv);
+                            if constexpr (pack8) {
+                                // Each (column, row) owns eight consecutive ranked results.
+                                const int slot = ink2_list[first + p];
+                                ((threadgroup ushort*)y8)[nl * (ROWS * TOPK) + slot] = as_type<ushort>(static_cast<T>(v * inv));
+                            } else {
+                                ysh[ink2_list[first + p]][nl] = static_cast<T>(v * inv);
+                            }
                         }
                     }
                 }
@@ -3871,10 +3877,27 @@ inline void ink2e_mxp6_dot_r1(
                     T h3 = T(0);
                     if (valid_lane) {
                         float sum = 0.0f;
-                        #pragma unroll
-                        for (int k = 0; k < TOPK; k++) {
-                            const int slot = PACK_PLAN ? (t * TOPK + k) : rk_order[t][k];
-                            sum += float(ysh[slot][j]) * wl_ord[t][k];
+                        if constexpr (pack8) {
+                            // The packed plan has eight FP32 routing weights in ascending expert order.
+                            const device float4* w4 = ((const device float4*)wts) + 2 * t;
+                            const float4 lw = w4[0], hw = w4[1];
+                            const int off = 2 * (j * ROWS + t);
+                            const ushort4 lp = y8[off], hp = y8[off + 1];
+                            sum += float(as_type<T>(lp[0])) * lw[0];
+                            sum += float(as_type<T>(lp[1])) * lw[1];
+                            sum += float(as_type<T>(lp[2])) * lw[2];
+                            sum += float(as_type<T>(lp[3])) * lw[3];
+                            sum += float(as_type<T>(hp[0])) * hw[0];
+                            sum += float(as_type<T>(hp[1])) * hw[1];
+                            sum += float(as_type<T>(hp[2])) * hw[2];
+                            sum += float(as_type<T>(hp[3])) * hw[3];
+                        } else {
+                            #pragma unroll
+                            for (int k = 0; k < TOPK; k++) {
+                                const int slot = PACK_PLAN ? (t * TOPK + k) : rk_order[t][k];
+                                const float wt = PACK_PLAN ? wts[slot] : wl_ord[t][k];
+                                sum += float(ysh[slot][j]) * wt;
+                            }
                         }
                         h3 = static_cast<T>(sum);
                     }
