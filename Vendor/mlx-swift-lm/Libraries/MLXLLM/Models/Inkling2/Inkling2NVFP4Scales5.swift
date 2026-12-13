@@ -50,6 +50,12 @@ enum Inkling2ExpertWeightTiles {
     private static let lock = NSLock()
     nonisolated(unsafe) private static var entries: [UInt: Entry] = [:]
 
+    // MXFP8 SC3 and NVFP4 must never see each other's cached layout.
+    private static let mxPlanesEnabled = enabled("MX_PLANES", default: true)
+        && Inkling2Kernels.expertMxPair6MaxB == 0
+    private static let mxPlaneByteLimit = 4_076_863_488
+    nonisolated(unsafe) private static var mxPlanes: [UInt: Entry] = [:]
+
     private static func identity(_ weight: MLXArray) -> UInt? {
         var id: UInt = 0
         var cacheable = false
@@ -109,6 +115,72 @@ enum Inkling2ExpertWeightTiles {
             return packed
         }
     }
+
+    static func lookupMXPlanes(_ weight: MLXArray) -> MLXArray? {
+        guard mxPlanesEnabled, let id = identity(weight) else { return nil }
+        return lock.withLock { mxPlanes[id]?.packed }
+    }
+
+    static func warmMXPlanes(_ weight: MLXArray, k: Int) {
+        guard mxPlanesEnabled, (Inkling2Kernels.expertMoeR2Opt & 4) != 0,
+            Device.defaultDevice().deviceType == .gpu, k == 2304 || k == 1152,
+            weight.dtype == .uint32, weight.shape == [128, 2304, k / 4]
+        else { return }
+        let source = weight.sharingArray()
+        guard let id = identity(source) else { return }
+        lock.withLock {
+            mxPlanes = mxPlanes.filter { key, entry in
+                entry.owner != nil && (entry.owner !== weight || key == id)
+            }
+            guard mxPlanes[id] == nil else { return }
+            let used = mxPlanes.values.reduce(0) { $0 + $1.packed.nbytes }
+            guard source.nbytes <= mxPlaneByteLimit - used else { return }
+
+            let template: [(String, any KernelTemplateArg)] = [
+                ("BLOCKS", k / 32), ("COUNT", source.size / 4),
+            ]
+            let grid = (source.size / 4, 1, 1)
+            let packed = mxPackKernel(
+                [source], template: template, grid: grid, threadGroup: (256, 1, 1),
+                outputShapes: [source.shape], outputDTypes: [.uint32])[0]
+            let errors = mxVerifyKernel(
+                [source, packed], template: template, grid: grid, threadGroup: (256, 1, 1),
+                outputShapes: [[1]], outputDTypes: [.uint32], initValue: 0)[0]
+            guard errors.item(UInt32.self) == 0 else { return }
+            mxPlanes[id] = Entry(
+                owner: weight, source: source, packed: packed, isTiled: true, isBitrev: false)
+        }
+    }
+
+    // Walk the destination in order. Each step has two planes of four rows.
+    // The last K=1152 step occupies 32 vectors instead of 64, with no padding.
+    private static let mxPackKernel = MLXFast.metalKernel(
+        name: "inkling2_mxsc3_planes_pack", inputNames: ["raw"], outputNames: ["packed"],
+        source: """
+            const uint i = thread_position_in_grid.x;
+            if (i >= COUNT) return;
+            const uint tile = i / (8u * BLOCKS), off = i % (8u * BLOCKS);
+            const uint first = (off / 64u) * 8u, width = min(8u, uint(BLOCKS) - first);
+            const uint slot = off % 64u, band = slot / width;
+            const uint row = 4u * tile + (band & 3u), s = first + slot % width;
+            const uint src = (row * BLOCKS + s) * 2u + (band >> 2u);
+            ((device uint4*)packed)[i] = ((const device uint4*)raw)[src];
+            """)
+
+    // Check from the independent row-major direction before publishing the descriptor.
+    private static let mxVerifyKernel = MLXFast.metalKernel(
+        name: "inkling2_mxsc3_planes_verify", inputNames: ["raw", "packed"], outputNames: ["errors"],
+        source: """
+            const uint i = thread_position_in_grid.x;
+            if (i >= COUNT) return;
+            const uint row = i / (2u * BLOCKS), s = (i / 2u) % BLOCKS;
+            const uint s0 = s & ~7u, width = min(8u, uint(BLOCKS) - s0);
+            const uint off = (row / 4u) * (8u * BLOCKS) + 8u * s0
+                + ((i & 1u) * 4u + row % 4u) * width + (s - s0);
+            if (off >= COUNT || any(((const device uint4*)raw)[i] != ((const device uint4*)packed)[off])) {
+                atomic_fetch_or_explicit((device atomic_uint*)errors, 1u, memory_order_relaxed);
+            }
+            """)
 
     // An output-row tile stores groups of eight vectors followed by a compact tail.
     // When BITREV is enabled, each uint32 word (8 E2M1 nibbles) is bijectively bitrev-packed
@@ -323,11 +395,19 @@ enum Inkling2NVFP4Scales5 {
                 }
                 let sc = q.scales.sharingArray()
                 guard let id = scaleIdentity(sc) else { continue }
-                if lock.withLock({ banks[id] != nil }) { continue }
-                let built = encodeAndVerify(sc, k: q.inputDimensions, format: q.format)
-                lock.withLock {
-                    if banks[id] == nil { banks[id] = (sc, built) }
+                let cached = lock.withLock { banks[id] }
+                if cached == nil {
+                    let encoded = encodeAndVerify(sc, k: q.inputDimensions, format: q.format)
+                    lock.withLock {
+                        if banks[id] == nil { banks[id] = (sc, encoded) }
+                    }
                 }
+                // Distinct weight descriptors may share a previously verified scale bank.
+                let built = lookup(sc, format: q.format, k: q.inputDimensions)
+                if q.format == .mxfp8, built != nil {
+                    Inkling2ExpertWeightTiles.warmMXPlanes(q.weight, k: q.inputDimensions)
+                }
+                if cached != nil { continue }
                 if bi == 0, mode6Enabled || logEnabled {
                     // One line per gate/up bank, through the lookup the launch sites use
                     // (mode 0 = no packed bank: decode reads the raw scales).

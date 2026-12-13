@@ -2637,6 +2637,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         let inputs: Int
         let isW13: Bool
         let chunks: MLXArray
+        let vectorPlanes: Bool
         let allFit: Bool
         let rankLut: MLXArray?
         let directRank: Bool
@@ -2647,7 +2648,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
 
         init(
             format: Inkling2ExpertFormat, experts: Int, outputs: Int, inputs: Int,
-            isW13: Bool, chunks: MLXArray, allFit: Bool,
+            isW13: Bool, chunks: MLXArray, vectorPlanes: Bool, allFit: Bool,
             rankLut: MLXArray? = nil, directRank: Bool = false, bitrev: Bool = false,
             gateUpTraversal: GateUpTraversal? = nil, downTraversal: GateUpTraversal? = nil,
             wideScales: MLXArray? = nil
@@ -2658,6 +2659,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
             self.inputs = inputs
             self.isW13 = isW13
             self.chunks = chunks
+            self.vectorPlanes = vectorPlanes
             self.allFit = allFit
             self.rankLut = rankLut
             self.directRank = directRank
@@ -2668,6 +2670,9 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         }
     }
 
+    // Keep the layout on each verified bank, including tuning copies and fallback banks.
+    private static let prefillPlanes =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_WEIGHT_PLANES"] != "0"
     private static let regNaxLock = NSLock()
     nonisolated(unsafe) private static var regNaxBanks: [ObjectIdentifier: (MLXArray, RegNaxBank?)] = [:]
 
@@ -2681,7 +2686,8 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         guard active, regNaxEnabled else { return nil }
         let id = ObjectIdentifier(bank.weight)
         if let hit = regNaxLock.withLock({ regNaxBanks[id] }) { return hit.1 }
-        let built = encodeAndVerifyRegNax(bank, isW13: isW13)
+        let built = encodeAndVerifyRegNax(bank, isW13: isW13, vectorPlanes: prefillPlanes)
+            ?? (prefillPlanes ? encodeAndVerifyRegNax(bank, isW13: isW13, vectorPlanes: false) : nil)
         regNaxLock.withLock { if regNaxBanks[id] == nil { regNaxBanks[id] = (bank.weight, built) } }
         return built
     }
@@ -2869,7 +2875,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                     }
                 } ?? baseline
                 let tuned = RegNaxBank(format: pack.format, experts: pack.experts,
-                    outputs: pack.outputs, inputs: pack.inputs, isW13: true, chunks: pack.chunks,
+                    outputs: pack.outputs, inputs: pack.inputs, isW13: true, chunks: pack.chunks, vectorPlanes: pack.vectorPlanes,
                     allFit: pack.allFit, rankLut: pack.rankLut, directRank: pack.directRank,
                     bitrev: pack.bitrev, gateUpTraversal: selected)
                 regNaxLock.withLock {
@@ -3056,7 +3062,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                 let sel = (q.format == .nvfp4) ? nvSel : ((q.format == .mxfp8) ? mxSel : nil)
                 guard let sel else { continue }
                 let tuned = RegNaxBank(format: pack.format, experts: pack.experts,
-                    outputs: pack.outputs, inputs: pack.inputs, isW13: false, chunks: pack.chunks,
+                    outputs: pack.outputs, inputs: pack.inputs, isW13: false, chunks: pack.chunks, vectorPlanes: pack.vectorPlanes,
                     allFit: pack.allFit, rankLut: pack.rankLut, directRank: pack.directRank,
                     bitrev: pack.bitrev, gateUpTraversal: pack.gateUpTraversal, downTraversal: sel)
                 regNaxLock.withLock {
@@ -3262,7 +3268,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
             }
             func marked(_ p: RegNaxBank, _ scales: MLXArray) -> RegNaxBank {
                 RegNaxBank(format: p.format, experts: p.experts, outputs: p.outputs, inputs: p.inputs,
-                    isW13: p.isW13, chunks: p.chunks, allFit: p.allFit, bitrev: p.bitrev,
+                    isW13: p.isW13, chunks: p.chunks, vectorPlanes: p.vectorPlanes, allFit: p.allFit, bitrev: p.bitrev,
                     gateUpTraversal: p.gateUpTraversal, downTraversal: p.downTraversal, wideScales: scales)
             }
             for layer in model.model.layers {
@@ -3356,7 +3362,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
     }
 
     private static func encodeAndVerifyRegNax(
-        _ bank: Inkling2QuantizedExpertBank, isW13: Bool
+        _ bank: Inkling2QuantizedExpertBank, isW13: Bool, vectorPlanes: Bool
     ) -> RegNaxBank? {
         let e = bank.experts, n = bank.outputDimensions, k = bank.inputDimensions
         guard e >= 1, n % 64 == 0, bank.weight.dtype == .uint32, bank.scales.dtype == .uint8 else {
@@ -3380,12 +3386,12 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
             let prmRank = MLXArray([UInt32(e), UInt32(n), UInt32(k), isW13 ? 1 : 0, direct ? 1 : 0, 0, 0, 0], [8])
             let packed = regNaxPackNVFP4RankKernel(
                 [bank.weight, bank.scales, cb.rankMap, prmRank],
-                template: [("BITREV", useBitrev)],
+                template: [("BITREV", useBitrev), ("W_PLANES", vectorPlanes)],
                 grid: (gx, nTiles, e), threadGroup: (128, 1, 1),
                 outputShapes: [[e, nTiles, nChunks, chunkU4 * 4]], outputDTypes: [.uint32])[0]
             let stats = regNaxVerifyNVFP4RankKernel(
                 [bank.weight, bank.scales, packed, cb.lutByte, prmRank],
-                template: [("BITREV", useBitrev)],
+                template: [("BITREV", useBitrev), ("W_PLANES", vectorPlanes)],
                 grid: (gx, nTiles, e), threadGroup: (128, 1, 1),
                 outputShapes: [[2]], outputDTypes: [.uint32], initValue: 0)[0]
             eval(packed, stats)
@@ -3393,7 +3399,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
             if st[0] == 0 {
                 return RegNaxBank(
                     format: bank.format, experts: e, outputs: n, inputs: k, isW13: isW13,
-                    chunks: packed, allFit: st[1] == 0, rankLut: cb.lutBF16, directRank: direct,
+                    chunks: packed, vectorPlanes: vectorPlanes, allFit: st[1] == 0, rankLut: cb.lutBF16, directRank: direct,
                     bitrev: useBitrev)
             }
         }
@@ -3401,21 +3407,23 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         let packed = isMx
             ? regNaxPackMXFP8Kernel(
                 [bank.weight, bank.scales, prm],
+                template: [("W_PLANES", vectorPlanes)],
                 grid: (gx, nTiles, e), threadGroup: (128, 1, 1),
                 outputShapes: [[e, nTiles, nChunks, chunkU4 * 4]], outputDTypes: [.uint32])[0]
             : regNaxPackNVFP4Kernel(
                 [bank.weight, bank.scales, prm],
-                template: [("BITREV", useBitrev)],
+                template: [("BITREV", useBitrev), ("W_PLANES", vectorPlanes)],
                 grid: (gx, nTiles, e), threadGroup: (128, 1, 1),
                 outputShapes: [[e, nTiles, nChunks, chunkU4 * 4]], outputDTypes: [.uint32])[0]
         let stats = isMx
             ? regNaxVerifyMXFP8Kernel(
                 [bank.weight, bank.scales, packed, prm],
+                template: [("W_PLANES", vectorPlanes)],
                 grid: (gx, nTiles, e), threadGroup: (128, 1, 1),
                 outputShapes: [[2]], outputDTypes: [.uint32], initValue: 0)[0]
             : regNaxVerifyNVFP4Kernel(
                 [bank.weight, bank.scales, packed, prm],
-                template: [("BITREV", useBitrev)],
+                template: [("BITREV", useBitrev), ("W_PLANES", vectorPlanes)],
                 grid: (gx, nTiles, e), threadGroup: (128, 1, 1),
                 outputShapes: [[2]], outputDTypes: [.uint32], initValue: 0)[0]
         eval(packed, stats)
@@ -3423,7 +3431,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         guard st[0] == 0 else { return nil }
         return RegNaxBank(
             format: bank.format, experts: e, outputs: n, inputs: k, isW13: isW13,
-            chunks: packed, allFit: st[1] == 0, bitrev: useBitrev)
+            chunks: packed, vectorPlanes: vectorPlanes, allFit: st[1] == 0, bitrev: useBitrev)
     }
 
     private static var regNaxUsesAdapt: Bool { regNaxMode == 0 }
@@ -3611,16 +3619,18 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         let gridTiles = (gridNum > 0 && gridNum < 256)
             ? min(maxTiles, max(1, (maxTiles * gridNum + 255) / 256))
             : maxTiles
+        let layoutFlag = pack.vectorPlanes ? (1 << 38) : 0
         if let wideScales {
             let groups = bank.outputs / 128
             let flags = (up ? 1 : 0) | (gridXY ? 4 : 0)
                 | (banded ? 8 : 0) | (colBand << 4)
-            let key = Key(kind: (1 << 37) | flags, format: maxTiles, n: bank.outputs, k: bank.inputs,
+            let key = Key(kind: (1 << 37) | flags | layoutFlag, format: maxTiles, n: bank.outputs, k: bank.inputs,
                 experts: bank.experts, topK: topK, rows: pairs,
                 tile: Tile(rows: 80, columns: 32, depth: 16, rowGroups: 1, columnGroups: 4, padding: 0))
             let launch = launches.launch(key) {
                 wideStripKernel.prepare(
                     template: [
+                        ("W_PLANES", pack.vectorPlanes),
                         ("N", bank.outputs), ("K", bank.inputs), ("TOPK", topK),
                         ("UP", up), ("GRIDXY", gridXY),
                         ("BAND_16", banded), ("COL_BAND", colBand),
@@ -3646,7 +3656,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
             + (colBand << 26)
         let tileDepth = effGatherBK > 0 ? effGatherBK : ((isMx && !mxBK64) ? 32 : 64)
         let key = Key(
-            kind: kind, format: effLmode * 32 + effSgN * 4 + (compactGrid ? (gridTiles << 8) : 0),
+            kind: kind | layoutFlag, format: effLmode * 32 + effSgN * 4 + (compactGrid ? (gridTiles << 8) : 0),
             n: bank.outputs, k: bank.inputs, experts: bank.experts, topK: topK, rows: pairs,
             tile: Tile(rows: 64, columns: 32, depth: tileDepth, rowGroups: 2, columnGroups: effSgN, padding: 0))
         let gx = gridXY ? (nGroups * effThreads) : (gridTiles * effThreads)
@@ -3656,6 +3666,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
             if isMx {
                 return regNaxMXFP8Kernel.prepare(
                     template: [
+                        ("W_PLANES", pack.vectorPlanes),
                         ("N", bank.outputs), ("K", bank.inputs), ("E", bank.experts),
                         ("TOPK", topK), ("LMODE", effLmode), ("SGN", effSgN),
                         ("UP", up), ("TABLE", table), ("ALL_FIT", allFit), ("GRIDXY", gridXY),
@@ -3670,6 +3681,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
             } else {
                 return regNaxNVFP4Kernel.prepare(
                     template: [
+                        ("W_PLANES", pack.vectorPlanes),
                         ("N", bank.outputs), ("K", bank.inputs), ("E", bank.experts),
                         ("TOPK", topK), ("LMODE", effLmode), ("SGN", effSgN),
                         ("UP", up), ("TABLE", table), ("ALL_FIT", allFit), ("GRIDXY", gridXY),
@@ -4124,8 +4136,8 @@ for (uint r = 0u; r < 6u; ++r) {
         ww[ki * 2u + 1u] = w1v;
     }
     const ulong wb = ch_off + 32ul + ulong(r) * 64ul;
-    d4[wb + lane * 2u + 0u] = uint4(ww[0], ww[1], ww[2], ww[3]);
-    d4[wb + lane * 2u + 1u] = uint4(ww[4], ww[5], ww[6], ww[7]);
+    d4[wb + (W_PLANES ? lane : lane * 2u + 0u)] = uint4(ww[0], ww[1], ww[2], ww[3]);
+    d4[wb + (W_PLANES ? 32u + lane : lane * 2u + 1u)] = uint4(ww[4], ww[5], ww[6], ww[7]);
 }
 """#, header: regNaxPackHeader)
 
@@ -4160,7 +4172,8 @@ for (uint r = 0u; r < 6u; ++r) {
         if (ba[ni] < 255u && (ba[ni] + ((pa[ni] >> (r * 5u)) & 31u)) != es) ++err;
     }
     const ulong wb = ch_off + 32ul + ulong(r) * 64ul;
-    const uint4 w0 = pk4[wb + lane * 2u + 0u], w1 = pk4[wb + lane * 2u + 1u];
+    const uint col = lane * (W_PLANES ? 1u : 2u);
+    const uint4 w0 = pk4[wb + col], w1 = pk4[wb + col + (W_PLANES ? 32u : 1u)];
     const uint ww[8] = { w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w };
     for (uint ki = 0u; ki < 4u; ++ki) {
         const ulong c = ulong(kt * 64u + ki * 16u + k_base) >> 2u;
@@ -4198,9 +4211,9 @@ reinterpret_cast<device uint*>(d4 + ch_off)[lane] = sc_pk;
 for (uint r = 0u; r < 9u; ++r) {
     const ulong c0 = ulong((ch * 9u + r) * 32u + k_base) >> 2u, c1 = c0 + 4ul;
     const ulong wb = ch_off + 8ul + ulong(r) * 64ul, stride = K >> 2u;
-    d4[wb + lane * 2u + 0u] = uint4(src_w[(er0 + rows[0]) * stride + c0], src_w[(er0 + rows[0]) * stride + c1],
+    d4[wb + (W_PLANES ? lane : lane * 2u + 0u)] = uint4(src_w[(er0 + rows[0]) * stride + c0], src_w[(er0 + rows[0]) * stride + c1],
                                     src_w[(er0 + rows[1]) * stride + c0], src_w[(er0 + rows[1]) * stride + c1]);
-    d4[wb + lane * 2u + 1u] = uint4(src_w[(er0 + rows[2]) * stride + c0], src_w[(er0 + rows[2]) * stride + c1],
+    d4[wb + (W_PLANES ? 32u + lane : lane * 2u + 1u)] = uint4(src_w[(er0 + rows[2]) * stride + c0], src_w[(er0 + rows[2]) * stride + c1],
                                     src_w[(er0 + rows[3]) * stride + c0], src_w[(er0 + rows[3]) * stride + c1]);
 }
 """#, header: regNaxPackHeader)
@@ -4227,7 +4240,8 @@ for (uint r = 0u; r < 9u; ++r) {
     if (bcode < 31u && (96u + bcode + ((sc_pk >> (r * 3u)) & 7u)) != uint(src_s[sr + r])) ++err;
     const ulong c0 = ulong((ch * 9u + r) * 32u + k_base) >> 2u, c1 = c0 + 4ul;
     const ulong wb = ch_off + 8ul + ulong(r) * 64ul;
-    const uint4 w0 = pk4[wb + lane * 2u + 0u], w1 = pk4[wb + lane * 2u + 1u];
+    const uint col = lane * (W_PLANES ? 1u : 2u);
+    const uint4 w0 = pk4[wb + col], w1 = pk4[wb + col + (W_PLANES ? 32u : 1u)];
     if (w0.x != src_w[(er0 + rows[0]) * stride + c0] || w0.y != src_w[(er0 + rows[0]) * stride + c1] ||
         w0.z != src_w[(er0 + rows[1]) * stride + c0] || w0.w != src_w[(er0 + rows[1]) * stride + c1] ||
         w1.x != src_w[(er0 + rows[2]) * stride + c0] || w1.y != src_w[(er0 + rows[2]) * stride + c1] ||
@@ -4327,8 +4341,8 @@ for (uint r = 0u; r < 6u; ++r) {
         ww[ki * 2u + 1u] = w1v;
     }
     const ulong wb = ch_off + 32ul + ulong(r) * 64ul;
-    d4[wb + lane * 2u + 0u] = uint4(ww[0], ww[1], ww[2], ww[3]);
-    d4[wb + lane * 2u + 1u] = uint4(ww[4], ww[5], ww[6], ww[7]);
+    d4[wb + (W_PLANES ? lane : lane * 2u + 0u)] = uint4(ww[0], ww[1], ww[2], ww[3]);
+    d4[wb + (W_PLANES ? 32u + lane : lane * 2u + 1u)] = uint4(ww[4], ww[5], ww[6], ww[7]);
 }
 """#, header: regNaxPackHeader)
 
@@ -4369,7 +4383,8 @@ for (uint r = 0u; r < 6u; ++r) {
         }
     }
     const ulong wb = ch_off + 32ul + ulong(r) * 64ul;
-    const uint4 w0 = pk4[wb + lane * 2u + 0u], w1 = pk4[wb + lane * 2u + 1u];
+    const uint col = lane * (W_PLANES ? 1u : 2u);
+    const uint4 w0 = pk4[wb + col], w1 = pk4[wb + col + (W_PLANES ? 32u : 1u)];
     const uint ww[8] = { w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w };
     for (uint ki = 0u; ki < 4u; ++ki) {
         const ulong c = ulong(kt * 64u + ki * 16u + k_base) >> 2u;
@@ -4433,7 +4448,7 @@ const device int4* jobs = reinterpret_cast<const device int4*>(tiles);
     constexpr uint STEPS = uint(K / 16);
     const uint id = expert * (N / 32u) + nt;
     const device uint2* tile = reinterpret_cast<const device uint2*>(chunks)
-        + id * (STEPS / 24u * 832u) + lane * 4u;
+        + id * (STEPS / 24u * 832u) + lane * (W_PLANES ? 2u : 4u);
     const device uint* sc0 = scaleTiles + id * STEPS * 8u + group;
     if constexpr (UP) {
         // Only the first descriptor initializes the 16 trailing rows.
@@ -4525,14 +4540,15 @@ const device int4* jobs = reinterpret_cast<const device int4*>(tiles);
             #pragma clang loop unroll(disable)
             for (uint k = 0u; k < STEPS; k += 2u) {
                 const uint4 words = reinterpret_cast<const device uint4*>(tile)
-                    [(k >> 2u) * 64u + 32u * (k / 24u + 1u) + ((k >> 1u) & 1u)];
+                    [(k >> 2u) * 64u + 32u * (k / 24u + 1u) + ((k >> 1u) & 1u) * (W_PLANES ? 32u : 1u)];
                 issue(k, words.xy);
                 issue(k + 1u, words.zw);
             }
         } else {
             #pragma clang loop unroll(disable)
             for (uint k = 0u; k < STEPS; ++k) {
-                const uint2 ww = tile[(k >> 2u) * 128u + 64u * (k / 24u + 1u) + (k & 3u)];
+                const uint inLane = W_PLANES ? ((k & 2u) * 32u + (k & 1u)) : (k & 3u);
+                const uint2 ww = tile[(k >> 2u) * 128u + 64u * (k / 24u + 1u) + inLane];
                 issue(k, ww);
             }
         }
@@ -4604,6 +4620,8 @@ uint nt = 0u, m_off = 0u, m_rem = 0u;
 if (cnt > 0u && rnax::assign_tile<LMODE, SGN, N, INTERLEAVE_FLAG>(cnt, flag, simdgroup_index_in_threadgroup, xblk, nt, m_off, m_rem)) {
 const uint lane = thread_index_in_simdgroup;
 const device uint4* chunk_buf = reinterpret_cast<const device uint4*>(chunks);
+const uint wh0 = W_PLANES ? lane : lane * 2u;
+const uint wh1 = wh0 + (W_PLANES ? 32u : 1u);
 const bool hi_y = (((lane >> 3u) & 1u) != 0u), hi_1 = ((lane & 1u) != 0u);
 const uint n_base = ((lane >> 1u) & 3u) | ((lane >> 2u) & 4u);
 const uint k_slot = (lane & 1u) | (((lane >> 3u) & 1u) << 1u), sh_b = k_slot * 2u;
@@ -4658,8 +4676,8 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
             auto run_nv_act = [&](thread auto& cT1_ref) __attribute__((always_inline)) {
             ulong ch_off = nt_ch_base * 416ul;
             uint4 sc_cur = chunk_buf[ch_off + lane];
-            uint4 w0_cur = chunk_buf[ch_off + 32ul + lane * 2u + 0u];
-            uint4 w1_cur = chunk_buf[ch_off + 32ul + lane * 2u + 1u];
+            uint4 w0_cur = chunk_buf[ch_off + 32ul + wh0];
+            uint4 w1_cur = chunk_buf[ch_off + 32ul + wh1];
 
             for (uint ch = 0u; ch < N_CHUNKS; ++ch) {
                 uchar4 b_u4 = uchar4(0u);
@@ -4682,13 +4700,13 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                         w0 = w0_cur; w1 = w1_cur;
                         if (r + 1u < 6u) {
                             const ulong wbn = ch_off + 32ul + ulong(r + 1u) * 64ul;
-                            w0_cur = chunk_buf[wbn + lane * 2u + 0u];
-                            w1_cur = chunk_buf[wbn + lane * 2u + 1u];
+                            w0_cur = chunk_buf[wbn + wh0];
+                            w1_cur = chunk_buf[wbn + wh1];
                         } else if (ch + 1u < N_CHUNKS) {
                             const ulong nco = ch_off + 416ul;
                             sc_cur = chunk_buf[nco + lane];
-                            w0_cur = chunk_buf[nco + 32ul + lane * 2u + 0u];
-                            w1_cur = chunk_buf[nco + 32ul + lane * 2u + 1u];
+                            w0_cur = chunk_buf[nco + 32ul + wh0];
+                            w1_cur = chunk_buf[nco + 32ul + wh1];
                         }
                     }
                     uint2 sc_self;
@@ -4781,13 +4799,13 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                         w1 = w1_cur;
                         if (r + 1u < 6u) {
                             const ulong wbn = ch_off + 32ul + ulong(r + 1u) * 64ul;
-                            w0_cur = chunk_buf[wbn + lane * 2u + 0u];
-                            w1_cur = chunk_buf[wbn + lane * 2u + 1u];
+                            w0_cur = chunk_buf[wbn + wh0];
+                            w1_cur = chunk_buf[wbn + wh1];
                         } else if (ch + 1u < N_CHUNKS) {
                             const ulong nco = ch_off + 416ul;
                             sc_cur = chunk_buf[nco + lane];
-                            w0_cur = chunk_buf[nco + 32ul + lane * 2u + 0u];
-                            w1_cur = chunk_buf[nco + 32ul + lane * 2u + 1u];
+                            w0_cur = chunk_buf[nco + 32ul + wh0];
+                            w1_cur = chunk_buf[nco + 32ul + wh1];
                         }
                     }
                     const uint2 s23b = simd_shuffle_xor(s23a, 1u);
@@ -4855,8 +4873,8 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
 
             ulong ch_off = nt_ch_base * 416ul;
             uint4 sc_cur = chunk_buf[ch_off + lane];
-            uint4 w0_cur = chunk_buf[ch_off + 32ul + lane * 2u + 0u];
-            uint4 w1_cur = chunk_buf[ch_off + 32ul + lane * 2u + 1u];
+            uint4 w0_cur = chunk_buf[ch_off + 32ul + wh0];
+            uint4 w1_cur = chunk_buf[ch_off + 32ul + wh1];
 
             for (uint ch = 0u; ch < N_CHUNKS; ++ch) {
                 uchar4 b_u4 = uchar4(0u);
@@ -4879,13 +4897,13 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                         w0 = w0_cur; w1 = w1_cur;
                         if (r + 1u < 6u) {
                             const ulong wbn = ch_off + 32ul + ulong(r + 1u) * 64ul;
-                            w0_cur = chunk_buf[wbn + lane * 2u + 0u];
-                            w1_cur = chunk_buf[wbn + lane * 2u + 1u];
+                            w0_cur = chunk_buf[wbn + wh0];
+                            w1_cur = chunk_buf[wbn + wh1];
                         } else if (ch + 1u < N_CHUNKS) {
                             const ulong nco = ch_off + 416ul;
                             sc_cur = chunk_buf[nco + lane];
-                            w0_cur = chunk_buf[nco + 32ul + lane * 2u + 0u];
-                            w1_cur = chunk_buf[nco + 32ul + lane * 2u + 1u];
+                            w0_cur = chunk_buf[nco + 32ul + wh0];
+                            w1_cur = chunk_buf[nco + 32ul + wh1];
                         }
                     }
                     uint2 sc_self;
@@ -4947,13 +4965,13 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                         w1 = w1_cur;
                         if (r + 1u < 6u) {
                             const ulong wbn = ch_off + 32ul + ulong(r + 1u) * 64ul;
-                            w0_cur = chunk_buf[wbn + lane * 2u + 0u];
-                            w1_cur = chunk_buf[wbn + lane * 2u + 1u];
+                            w0_cur = chunk_buf[wbn + wh0];
+                            w1_cur = chunk_buf[wbn + wh1];
                         } else if (ch + 1u < N_CHUNKS) {
                             const ulong nco = ch_off + 416ul;
                             sc_cur = chunk_buf[nco + lane];
-                            w0_cur = chunk_buf[nco + 32ul + lane * 2u + 0u];
-                            w1_cur = chunk_buf[nco + 32ul + lane * 2u + 1u];
+                            w0_cur = chunk_buf[nco + 32ul + wh0];
+                            w1_cur = chunk_buf[nco + 32ul + wh1];
                         }
                     }
                     const uint2 s23b = simd_shuffle_xor(s23a, 1u);
@@ -4993,8 +5011,8 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
 
     ulong ch_off = nt_ch_base * 416ul;
     uint4 sc_cur = chunk_buf[ch_off + lane];
-    uint4 w0_cur = chunk_buf[ch_off + 32ul + lane * 2u + 0u];
-    uint4 w1_cur = chunk_buf[ch_off + 32ul + lane * 2u + 1u];
+    uint4 w0_cur = chunk_buf[ch_off + 32ul + wh0];
+    uint4 w1_cur = chunk_buf[ch_off + 32ul + wh1];
 
     for (uint ch = 0u; ch < N_CHUNKS; ++ch) {
         if constexpr (RANK_CB || INLINE_RAW) {
@@ -5016,13 +5034,13 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                 sc_cur >>= 5u;
                 if (r + 1u < 6u) {
                     const ulong wbn = ch_off + 32ul + ulong(r + 1u) * 64ul;
-                    w0_cur = chunk_buf[wbn + lane * 2u + 0u];
-                    w1_cur = chunk_buf[wbn + lane * 2u + 1u];
+                    w0_cur = chunk_buf[wbn + wh0];
+                    w1_cur = chunk_buf[wbn + wh1];
                 } else if (ch + 1u < N_CHUNKS) {
                     const ulong nco = ch_off + 416ul;
                     sc_cur = chunk_buf[nco + lane];
-                    w0_cur = chunk_buf[nco + 32ul + lane * 2u + 0u];
-                    w1_cur = chunk_buf[nco + 32ul + lane * 2u + 1u];
+                    w0_cur = chunk_buf[nco + 32ul + wh0];
+                    w1_cur = chunk_buf[nco + 32ul + wh1];
                 }
                 uint2 sc_self;
                 if constexpr (RANK_CB) {
@@ -5100,13 +5118,13 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                         sc_cur >>= 5u;
                         if (r + 1u < 6u) {
                             const ulong wbn = ch_off + 32ul + ulong(r + 1u) * 64ul;
-                            w0_cur = chunk_buf[wbn + lane * 2u + 0u];
-                            w1_cur = chunk_buf[wbn + lane * 2u + 1u];
+                            w0_cur = chunk_buf[wbn + wh0];
+                            w1_cur = chunk_buf[wbn + wh1];
                         } else if (ch + 1u < N_CHUNKS) {
                             const ulong nco = ch_off + 416ul;
                             sc_cur = chunk_buf[nco + lane];
-                            w0_cur = chunk_buf[nco + 32ul + lane * 2u + 0u];
-                            w1_cur = chunk_buf[nco + 32ul + lane * 2u + 1u];
+                            w0_cur = chunk_buf[nco + 32ul + wh0];
+                            w1_cur = chunk_buf[nco + 32ul + wh1];
                         }
                         if constexpr (DO_RAW) {
                             if (any_raw) {
@@ -5154,13 +5172,13 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                     sc_cur >>= 5u;
                     if (r + 1u < 6u) {
                         const ulong wbn = ch_off + 32ul + ulong(r + 1u) * 64ul;
-                        w0_cur = chunk_buf[wbn + lane * 2u + 0u];
-                        w1_cur = chunk_buf[wbn + lane * 2u + 1u];
+                        w0_cur = chunk_buf[wbn + wh0];
+                        w1_cur = chunk_buf[wbn + wh1];
                     } else if (ch + 1u < N_CHUNKS) {
                         const ulong nco = ch_off + 416ul;
                         sc_cur = chunk_buf[nco + lane];
-                        w0_cur = chunk_buf[nco + 32ul + lane * 2u + 0u];
-                        w1_cur = chunk_buf[nco + 32ul + lane * 2u + 1u];
+                        w0_cur = chunk_buf[nco + 32ul + wh0];
+                        w1_cur = chunk_buf[nco + 32ul + wh1];
                     }
                     if constexpr (!ALL_FIT) {
                         if (__builtin_expect(any_raw, 0)) {
@@ -5242,6 +5260,8 @@ uint nt = 0u, m_off = 0u, m_rem = 0u;
 if (cnt > 0u && rnax::assign_tile<LMODE, SGN, N, INTERLEAVE_FLAG>(cnt, flag, simdgroup_index_in_threadgroup, xblk, nt, m_off, m_rem)) {
 const uint lane = thread_index_in_simdgroup;
 const device uint4* chunk_buf = reinterpret_cast<const device uint4*>(chunks);
+const uint wh0 = W_PLANES ? lane : lane * 2u;
+const uint wh1 = wh0 + (W_PLANES ? 32u : 1u);
 const bool hi_y = (((lane >> 3u) & 1u) != 0u), hi_1 = ((lane & 1u) != 0u);
 const uint n_base = ((lane >> 1u) & 3u) | ((lane >> 2u) & 4u);
 const uint k_slot = (lane & 1u) | (((lane >> 3u) & 1u) << 1u);
@@ -5293,8 +5313,8 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
             auto run_mx_act = [&](thread auto& cT1_ref) __attribute__((always_inline)) {
             ulong ch_off = nt_ch_base * 584ul;
             uint sc_cur = reinterpret_cast<const device uint*>(chunk_buf + ch_off)[lane];
-            uint4 w0_cur = chunk_buf[ch_off + 8ul + lane * 2u + 0u];
-            uint4 w1_cur = chunk_buf[ch_off + 8ul + lane * 2u + 1u];
+            uint4 w0_cur = chunk_buf[ch_off + 8ul + wh0];
+            uint4 w1_cur = chunk_buf[ch_off + 8ul + wh1];
 
             for (uint ch = 0u; ch < N_CHUNKS; ++ch) {
                 const uint bcode = sc_cur >> 27u, sbase = 96u + bcode;
@@ -5308,13 +5328,13 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                         w0 = w0_cur; w1 = w1_cur;
                         if (r + 1u < 9u) {
                             const ulong wbn = ch_off + 8ul + ulong(r + 1u) * 64ul;
-                            w0_cur = chunk_buf[wbn + lane * 2u + 0u];
-                            w1_cur = chunk_buf[wbn + lane * 2u + 1u];
+                            w0_cur = chunk_buf[wbn + wh0];
+                            w1_cur = chunk_buf[wbn + wh1];
                         } else if (ch + 1u < N_CHUNKS) {
                             const ulong nco = ch_off + 584ul;
                             sc_cur = reinterpret_cast<const device uint*>(chunk_buf + nco)[lane];
-                            w0_cur = chunk_buf[nco + 8ul + lane * 2u + 0u];
-                            w1_cur = chunk_buf[nco + 8ul + lane * 2u + 1u];
+                            w0_cur = chunk_buf[nco + 8ul + wh0];
+                            w1_cur = chunk_buf[nco + 8ul + wh1];
                         }
                     }
                     if constexpr (!ALL_FIT) {
@@ -5369,13 +5389,13 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                         if constexpr (TIGHT >= 1) {
                             if (r + 1u < 9u) {
                                 const ulong wbn = ch_off + 8ul + ulong(r + 1u) * 64ul;
-                                w0_cur = chunk_buf[wbn + lane * 2u + 0u];
-                                w1_cur = chunk_buf[wbn + lane * 2u + 1u];
+                                w0_cur = chunk_buf[wbn + wh0];
+                                w1_cur = chunk_buf[wbn + wh1];
                             } else if (ch + 1u < N_CHUNKS) {
                                 const ulong nco = ch_off + 584ul;
                                 sc_cur = reinterpret_cast<const device uint*>(chunk_buf + nco)[lane];
-                                w0_cur = chunk_buf[nco + 8ul + lane * 2u + 0u];
-                                w1_cur = chunk_buf[nco + 8ul + lane * 2u + 1u];
+                                w0_cur = chunk_buf[nco + 8ul + wh0];
+                                w1_cur = chunk_buf[nco + 8ul + wh1];
                             }
                         }
                         if constexpr (DUAL16) {
@@ -5433,8 +5453,8 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
 
             ulong ch_off = nt_ch_base * 584ul;
             uint sc_cur = reinterpret_cast<const device uint*>(chunk_buf + ch_off)[lane];
-            uint4 w0_cur = chunk_buf[ch_off + 8ul + lane * 2u + 0u];
-            uint4 w1_cur = chunk_buf[ch_off + 8ul + lane * 2u + 1u];
+            uint4 w0_cur = chunk_buf[ch_off + 8ul + wh0];
+            uint4 w1_cur = chunk_buf[ch_off + 8ul + wh1];
 
             for (uint ch = 0u; ch < N_CHUNKS; ++ch) {
                 const uint bcode = sc_cur >> 27u, sbase = 96u + bcode;
@@ -5448,13 +5468,13 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                         w0 = w0_cur; w1 = w1_cur;
                         if (r + 1u < 9u) {
                             const ulong wbn = ch_off + 8ul + ulong(r + 1u) * 64ul;
-                            w0_cur = chunk_buf[wbn + lane * 2u + 0u];
-                            w1_cur = chunk_buf[wbn + lane * 2u + 1u];
+                            w0_cur = chunk_buf[wbn + wh0];
+                            w1_cur = chunk_buf[wbn + wh1];
                         } else if (ch + 1u < N_CHUNKS) {
                             const ulong nco = ch_off + 584ul;
                             sc_cur = reinterpret_cast<const device uint*>(chunk_buf + nco)[lane];
-                            w0_cur = chunk_buf[nco + 8ul + lane * 2u + 0u];
-                            w1_cur = chunk_buf[nco + 8ul + lane * 2u + 1u];
+                            w0_cur = chunk_buf[nco + 8ul + wh0];
+                            w1_cur = chunk_buf[nco + 8ul + wh1];
                         }
                     }
                     if constexpr (!ALL_FIT) {
@@ -5499,13 +5519,13 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                         if constexpr (TIGHT >= 1) {
                             if (r + 1u < 9u) {
                                 const ulong wbn = ch_off + 8ul + ulong(r + 1u) * 64ul;
-                                w0_cur = chunk_buf[wbn + lane * 2u + 0u];
-                                w1_cur = chunk_buf[wbn + lane * 2u + 1u];
+                                w0_cur = chunk_buf[wbn + wh0];
+                                w1_cur = chunk_buf[wbn + wh1];
                             } else if (ch + 1u < N_CHUNKS) {
                                 const ulong nco = ch_off + 584ul;
                                 sc_cur = reinterpret_cast<const device uint*>(chunk_buf + nco)[lane];
-                                w0_cur = chunk_buf[nco + 8ul + lane * 2u + 0u];
-                                w1_cur = chunk_buf[nco + 8ul + lane * 2u + 1u];
+                                w0_cur = chunk_buf[nco + 8ul + wh0];
+                                w1_cur = chunk_buf[nco + 8ul + wh1];
                             }
                         }
                         const vec<bfloat, 4> h0 = rnax::hw_e4m3x4_bf(as_type<uchar4>(wh.x)) * bsc0;
@@ -5543,8 +5563,8 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
 
     ulong ch_off = nt_ch_base * 584ul;
     uint sc_cur = reinterpret_cast<const device uint*>(chunk_buf + ch_off)[lane];
-    uint4 w0_cur = chunk_buf[ch_off + 8ul + lane * 2u + 0u];
-    uint4 w1_cur = chunk_buf[ch_off + 8ul + lane * 2u + 1u];
+    uint4 w0_cur = chunk_buf[ch_off + 8ul + wh0];
+    uint4 w1_cur = chunk_buf[ch_off + 8ul + wh1];
 
     if constexpr (BK64) {
         constexpr uint N_K64 = uint(K / 64);
@@ -5562,8 +5582,8 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                 ++r;
                 if (r < 9u) {
                     const ulong wbn = ch_off + 8ul + ulong(r) * 64ul;
-                    w0_cur = chunk_buf[wbn + lane * 2u + 0u];
-                    w1_cur = chunk_buf[wbn + lane * 2u + 1u];
+                    w0_cur = chunk_buf[wbn + wh0];
+                    w1_cur = chunk_buf[wbn + wh1];
                 } else {
                     r = 0u;
                     ++ch;
@@ -5571,8 +5591,8 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                     if (ch < N_CHUNKS) {
                         sc_cur = reinterpret_cast<const device uint*>(chunk_buf + ch_off)[lane];
                         bcode = sc_cur >> 27u; sbase = 96u + bcode;
-                        w0_cur = chunk_buf[ch_off + 8ul + lane * 2u + 0u];
-                        w1_cur = chunk_buf[ch_off + 8ul + lane * 2u + 1u];
+                        w0_cur = chunk_buf[ch_off + 8ul + wh0];
+                        w1_cur = chunk_buf[ch_off + 8ul + wh1];
                     }
                 }
                 if constexpr (!ALL_FIT) {
@@ -5616,13 +5636,13 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                     sc_cur >>= 3u;
                     if (r + 1u < 9u) {
                         const ulong wbn = ch_off + 8ul + ulong(r + 1u) * 64ul;
-                        w0_cur = chunk_buf[wbn + lane * 2u + 0u];
-                        w1_cur = chunk_buf[wbn + lane * 2u + 1u];
+                        w0_cur = chunk_buf[wbn + wh0];
+                        w1_cur = chunk_buf[wbn + wh1];
                     } else if (ch + 1u < N_CHUNKS) {
                         const ulong nco = ch_off + 584ul;
                         sc_cur = reinterpret_cast<const device uint*>(chunk_buf + nco)[lane];
-                        w0_cur = chunk_buf[nco + 8ul + lane * 2u + 0u];
-                        w1_cur = chunk_buf[nco + 8ul + lane * 2u + 1u];
+                        w0_cur = chunk_buf[nco + 8ul + wh0];
+                        w1_cur = chunk_buf[nco + 8ul + wh1];
                     }
                     if constexpr (!ALL_FIT) {
                         if (__builtin_expect(bcode >= 31u, 0)) {
@@ -5662,13 +5682,13 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                         sc_cur >>= 3u;
                         if (r + 1u < 9u) {
                             const ulong wbn = ch_off + 8ul + ulong(r + 1u) * 64ul;
-                            w0_cur = chunk_buf[wbn + lane * 2u + 0u];
-                            w1_cur = chunk_buf[wbn + lane * 2u + 1u];
+                            w0_cur = chunk_buf[wbn + wh0];
+                            w1_cur = chunk_buf[wbn + wh1];
                         } else if (ch + 1u < N_CHUNKS) {
                             const ulong nco = ch_off + 584ul;
                             sc_cur = reinterpret_cast<const device uint*>(chunk_buf + nco)[lane];
-                            w0_cur = chunk_buf[nco + 8ul + lane * 2u + 0u];
-                            w1_cur = chunk_buf[nco + 8ul + lane * 2u + 1u];
+                            w0_cur = chunk_buf[nco + 8ul + wh0];
+                            w1_cur = chunk_buf[nco + 8ul + wh1];
                         }
                         if constexpr (DO_RAW) {
                             if (bcode >= 31u) {
@@ -5714,13 +5734,13 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                     sc_cur >>= 3u;
                     if (r + 1u < 9u) {
                         const ulong wbn = ch_off + 8ul + ulong(r + 1u) * 64ul;
-                        w0_cur = chunk_buf[wbn + lane * 2u + 0u];
-                        w1_cur = chunk_buf[wbn + lane * 2u + 1u];
+                        w0_cur = chunk_buf[wbn + wh0];
+                        w1_cur = chunk_buf[wbn + wh1];
                     } else if (ch + 1u < N_CHUNKS) {
                         const ulong nco = ch_off + 584ul;
                         sc_cur = reinterpret_cast<const device uint*>(chunk_buf + nco)[lane];
-                        w0_cur = chunk_buf[nco + 8ul + lane * 2u + 0u];
-                        w1_cur = chunk_buf[nco + 8ul + lane * 2u + 1u];
+                        w0_cur = chunk_buf[nco + 8ul + wh0];
+                        w1_cur = chunk_buf[nco + 8ul + wh1];
                     }
                     if constexpr (!ALL_FIT) {
                         if (__builtin_expect(bcode >= 31u, 0)) {

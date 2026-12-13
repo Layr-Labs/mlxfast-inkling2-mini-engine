@@ -4600,9 +4600,17 @@ extension Inkling2Kernels {
             postAttnState = fusedPost.convState
             let prediction = moeSlcActive
                 ? prep.predictedExpertIds(slot: slot, preferPrevPass: msg != nil) : nil
-            let moeTouchW = (prediction != nil && prep.gateUp.format == .nvfp4 && Inkling2ExpertWeightTiles.upEnabled)
-                ? (Inkling2ExpertWeightTiles.lookup(prep.gateUp.weight) ?? prep.gateUp.weight)
-                : prep.gateUp.weight
+            let moeTouchW: MLXArray
+            if prediction != nil, prep.gateUp.format == .nvfp4, Inkling2ExpertWeightTiles.upEnabled {
+                moeTouchW = Inkling2ExpertWeightTiles.lookup(prep.gateUp.weight) ?? prep.gateUp.weight
+            } else if prediction != nil, prep.gateUp.format == .mxfp8,
+                let planes = mxGateUpTouchPlanes(
+                    gateUp: prep.gateUp, down: prep.downBank, rows: rows, dtype: dtype)
+            {
+                moeTouchW = planes
+            } else {
+                moeTouchW = prep.gateUp.weight
+            }
             func touch(_ dep: MLXArray, _ startKB: Int, _ spanKB: Int) -> MLXArray? {
                 guard let prediction else { return nil }
                 return Inkling2BytesProjection.slcTouchExpertsRanked(

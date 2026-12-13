@@ -3128,11 +3128,22 @@ inline void ink2e_dot4_mx_half(
     w = float2(float(e3.y), float(o3.y)) * sf; a0 = ink2e_fma_f2<T>(w, x03.y, a0); a1 = ink2e_fma_f2<T>(w, x13.y, a1); a2 = ink2e_fma_f2<T>(w, x23.y, a2); a3 = ink2e_fma_f2<T>(w, x33.y, a3);
 }
 
-template <typename T, typename WT, int K, int SK, int MAXP, int DIV, int PF1, bool ALL_FIT, int MXOPT, bool MX_U4 = false, typename PL>
+// Row-major callers pass one row. Plane callers pass the base of four rows.
+// Keep the two halves separate so each load spans adjacent split-K lanes.
+template <int K, bool PLANES>
+__attribute__((always_inline))
+inline uint4 ink2e_mxsc3_word(const device uint4* wq, uint s, uint tileRow, uint h) {
+    if constexpr (!PLANES) return wq[2u * s + h];
+    const uint s0 = s & ~7u;
+    const uint width = (K / 32 % 8 == 0) ? 8u : min(8u, uint(K / 32) - s0);
+    return wq[8u * s0 + (4u * h + tileRow) * width + (s - s0)];
+}
+
+template <typename T, typename WT, int K, int SK, int MAXP, int DIV, int PF1, bool ALL_FIT, int MXOPT, bool MX_U4 = false, bool PLANES = false, typename PL>
 __attribute__((always_inline))
 inline void ink2e_group_mxfp8_sc3_r1(
     const device T* x, PL list, int np, const device WT* row, const device uchar* srow,
-    ink2e_mxsc3_regs sc, int ks, thread float* acc, int accStride) {
+    ink2e_mxsc3_regs sc, int ks, thread float* acc, int accStride, uint tileRow) {
     const device uint* x1 = (const device uint*)x;
     const device uint4* wq = (const device uint4*)row;
     if constexpr (MX_U4) {
@@ -3143,12 +3154,16 @@ inline void ink2e_group_mxfp8_sc3_r1(
             float a0 = 0.0f; uint sw = sc.sw;
             if constexpr (PF1 > 0) {
                 if (ks < K / 32) {
-                    uint4 c0 = wq[ks * 2], c1 = wq[ks * 2 + 1];
+                    uint4 c0 = ink2e_mxsc3_word<K, PLANES>(wq, ks, tileRow, 0u), c1 = ink2e_mxsc3_word<K, PLANES>(wq, ks, tileRow, 1u);
                     float sf = ink2e_mxsc3_scale<ALL_FIT>(sc, srow, ks, sw); sw >>= 3;
                     for (int s = ks; s < K / 32; s += SK, sw >>= 3) {
                         uint4 n0 = uint4(0), n1 = uint4(0); float nsf = 0.0f;
                         const int ns = s + SK;
-                        if (ns < K / 32) { n0 = wq[ns * 2]; n1 = wq[ns * 2 + 1]; nsf = ink2e_mxsc3_scale<ALL_FIT>(sc, srow, ns, sw); }
+                        if (ns < K / 32) {
+                            n0 = ink2e_mxsc3_word<K, PLANES>(wq, ns, tileRow, 0u);
+                            n1 = ink2e_mxsc3_word<K, PLANES>(wq, ns, tileRow, 1u);
+                            nsf = ink2e_mxsc3_scale<ALL_FIT>(sc, srow, ns, sw);
+                        }
                         a0 = ink2e_dot1_mx_u4<T>(c0, c1, sf, xp0 + s * 4, a0);
                         c0 = n0; c1 = n1; sf = nsf;
                     }
@@ -3156,7 +3171,7 @@ inline void ink2e_group_mxfp8_sc3_r1(
             } else {
                 for (int s = ks; s < K / 32; s += SK, sw >>= 3) {
                     a0 = ink2e_dot1_mx_u4<T>(
-                        wq[s * 2], wq[s * 2 + 1], ink2e_mxsc3_scale<ALL_FIT>(sc, srow, s, sw), xp0 + s * 4, a0);
+                        ink2e_mxsc3_word<K, PLANES>(wq, s, tileRow, 0u), ink2e_mxsc3_word<K, PLANES>(wq, s, tileRow, 1u), ink2e_mxsc3_scale<ALL_FIT>(sc, srow, s, sw), xp0 + s * 4, a0);
                 }
             }
             acc[0] = a0;
@@ -3168,12 +3183,21 @@ inline void ink2e_group_mxfp8_sc3_r1(
             if (MAXP == 2 || np == 2) {
                 float a0 = 0.0f, a1 = 0.0f;
                 uint4 c0 = uint4(0), c1 = uint4(0);
-                if constexpr (MXOPT >= 2) { if (ks < K / 32) { c0 = wq[ks * 2]; c1 = wq[ks * 2 + 1]; } }
+                if constexpr (MXOPT >= 2) { if (ks < K / 32) {
+                    c0 = ink2e_mxsc3_word<K, PLANES>(wq, ks, tileRow, 0u);
+                    c1 = ink2e_mxsc3_word<K, PLANES>(wq, ks, tileRow, 1u);
+                } }
                 uint sw = sc.sw;
                 for (int s = ks; s < K / 32; s += SK, sw >>= 3) {
-                    if constexpr (MXOPT < 2) { c0 = wq[s * 2]; c1 = wq[s * 2 + 1]; }
+                    if constexpr (MXOPT < 2) {
+                        c0 = ink2e_mxsc3_word<K, PLANES>(wq, s, tileRow, 0u);
+                        c1 = ink2e_mxsc3_word<K, PLANES>(wq, s, tileRow, 1u);
+                    }
                     uint4 n0 = uint4(0), n1 = uint4(0);
-                    if constexpr (MXOPT >= 2) { if (s + SK < K / 32) { n0 = wq[(s + SK) * 2]; n1 = wq[(s + SK) * 2 + 1]; } }
+                    if constexpr (MXOPT >= 2) { if (s + SK < K / 32) {
+                        n0 = ink2e_mxsc3_word<K, PLANES>(wq, s + SK, tileRow, 0u);
+                        n1 = ink2e_mxsc3_word<K, PLANES>(wq, s + SK, tileRow, 1u);
+                    } }
                     const float sf = ink2e_mxsc3_scale<ALL_FIT>(sc, srow, s, sw);
                     const device uint4* p0 = xb4 + u0 + s * 4;
                     const device uint4* p1 = xb4 + u1 + s * 4;
@@ -3191,12 +3215,21 @@ inline void ink2e_group_mxfp8_sc3_r1(
                 if (MAXP == 3 || np == 3) {
                     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
                     uint4 c0 = uint4(0), c1 = uint4(0);
-                    if constexpr (MXOPT >= 2) { if (ks < K / 32) { c0 = wq[ks * 2]; c1 = wq[ks * 2 + 1]; } }
+                    if constexpr (MXOPT >= 2) { if (ks < K / 32) {
+                        c0 = ink2e_mxsc3_word<K, PLANES>(wq, ks, tileRow, 0u);
+                        c1 = ink2e_mxsc3_word<K, PLANES>(wq, ks, tileRow, 1u);
+                    } }
                     uint sw = sc.sw;
                     for (int s = ks; s < K / 32; s += SK, sw >>= 3) {
-                        if constexpr (MXOPT < 2) { c0 = wq[s * 2]; c1 = wq[s * 2 + 1]; }
+                        if constexpr (MXOPT < 2) {
+                            c0 = ink2e_mxsc3_word<K, PLANES>(wq, s, tileRow, 0u);
+                            c1 = ink2e_mxsc3_word<K, PLANES>(wq, s, tileRow, 1u);
+                        }
                         uint4 n0 = uint4(0), n1 = uint4(0);
-                        if constexpr (MXOPT >= 2) { if (s + SK < K / 32) { n0 = wq[(s + SK) * 2]; n1 = wq[(s + SK) * 2 + 1]; } }
+                        if constexpr (MXOPT >= 2) { if (s + SK < K / 32) {
+                            n0 = ink2e_mxsc3_word<K, PLANES>(wq, s + SK, tileRow, 0u);
+                            n1 = ink2e_mxsc3_word<K, PLANES>(wq, s + SK, tileRow, 1u);
+                        } }
                         const float sf = ink2e_mxsc3_scale<ALL_FIT>(sc, srow, s, sw);
                         const device uint4* p0 = xb4 + u0 + s * 4;
                         const device uint4* p1 = xb4 + u1 + s * 4;
@@ -3214,13 +3247,16 @@ inline void ink2e_group_mxfp8_sc3_r1(
                 if constexpr (MAXP >= 4) {
                     const uint u3 = (uint(list[3]) / uint(DIV)) * uint(K / 8);
                     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-                    uint4 c0 = (ks < K / 32) ? wq[ks * 2] : uint4(0);
-                    uint4 c1 = (ks < K / 32) ? wq[ks * 2 + 1] : uint4(0);
+                    uint4 c0 = (ks < K / 32) ? ink2e_mxsc3_word<K, PLANES>(wq, ks, tileRow, 0u) : uint4(0);
+                    uint4 c1 = (ks < K / 32) ? ink2e_mxsc3_word<K, PLANES>(wq, ks, tileRow, 1u) : uint4(0);
                     uint sw = sc.sw;
                     #pragma clang loop unroll(disable)
                     for (int s = ks; s < K / 32; s += SK, sw >>= 3) {
                         uint4 n0 = uint4(0), n1 = uint4(0);
-                        if (s + SK < K / 32) { n0 = wq[(s + SK) * 2]; n1 = wq[(s + SK) * 2 + 1]; }
+                        if (s + SK < K / 32) {
+                            n0 = ink2e_mxsc3_word<K, PLANES>(wq, s + SK, tileRow, 0u);
+                            n1 = ink2e_mxsc3_word<K, PLANES>(wq, s + SK, tileRow, 1u);
+                        }
                         const float sf = ink2e_mxsc3_scale<ALL_FIT>(sc, srow, s, sw);
                         const device uint4* p0 = xb4 + u0 + s * 4;
                         const device uint4* p1 = xb4 + u1 + s * 4;
@@ -4071,6 +4107,23 @@ inline void ink2e_mxp6_dot_r1(
         return upOp != .float32 && dnOp != .float32
     }
 
+    // SLC touches precede the route plan. Match the grouped SC3 conditions for rows 2...4.
+    static func mxGateUpTouchPlanes(
+        gateUp: Inkling2ExpertWeights, down: Inkling2ExpertWeights, rows: Int, dtype: DType
+    ) -> MLXArray? {
+        let maxBlock = expertGroupBlockForm == 1 ? 8 : 4
+        guard (expertMoeR2Opt & 4) != 0, expertInOrderDecode, expertGroupGemv, expertGroupPlanned,
+            (1 ... maxBlock).contains(expertGroupBlock), rows >= expertGroupBlockFrom,
+            rows <= max(expertGroupMaxRows, expertGroupBlockRows), expertGroupUpRowsPerLane == 1,
+            expertSK(gateUp.inputs) == 8, expertGroupTileAt < 2 || expertGroupTileAt > rows || expertSK(down.inputs) != 8,
+            gemvSite("up"), gemvSite("down"), dtype == .bfloat16 || dtype == .float16,
+            operandType(x: dtype, weight: gateUp.weight.dtype, dense: false) != .float32,
+            operandType(x: dtype, weight: down.weight.dtype, dense: down.format == .dense) != .float32,
+            let sc = gateUp.scales, Inkling2NVFP4Scales5.lookup(sc, format: .mxfp8, k: gateUp.inputs) != nil
+        else { return nil }
+        return Inkling2ExpertWeightTiles.lookupMXPlanes(gateUp.weight)
+    }
+
     /// MXFP8 planned grouped gate/up using preloaded 3-bit warp-coalesced scales (0 K-loop scale loads).
     private static let plannedGateUpGroupBlocksMxSc3Kernel = makePlannedGateUpMxSc3Kernel(withTouch: false)
     private static let plannedGateUpGroupBlocksMxSc3TouchKernel = makePlannedGateUpMxSc3Kernel(withTouch: true)
@@ -4091,9 +4144,9 @@ const ink2e_mxsc3_regs scRegs = ink2e_mxsc3_preload<MODE>(tileBase, row & 3u, ui
 for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
     const int nb = SINGLE ? pairs : min(MAXP, pairs - first);
     float acc[MAXP];
-    ink2e_group_mxfp8_sc3_r1<T, WT, K, SK, MAXP, TOPK, PF1, ALL_FIT, MXOPT, MX_U4>(
-        x, ink2_list + first, nb, w + r0 * ink2_row_stride<2, K>(),
-        sc + r0 * ink2_scale_stride<2, K>(), scRegs, sub, acc, 1);
+    ink2e_group_mxfp8_sc3_r1<T, WT, K, SK, MAXP, TOPK, PF1, ALL_FIT, MXOPT, MX_U4, MX_PLANES>(
+        x, ink2_list + first, nb, w + (MX_PLANES ? r0 - (row & 3u) : r0) * ink2_row_stride<2, K>(),
+        sc + r0 * ink2_scale_stride<2, K>(), scRegs, sub, acc, 1, row & 3u);
     #pragma unroll
     for (int p = 0; p < MAXP; p++) {
         if (p >= nb) break;
@@ -4130,9 +4183,9 @@ const ink2e_mxsc3_regs scRegs = ink2e_mxsc3_preload<MODE>(tileBase, row & 3u, ui
 for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
     const int nb = SINGLE ? pairs : min(MAXP, pairs - first);
     float acc[MAXP];
-    ink2e_group_mxfp8_sc3_r1<T, WT, K, SK, MAXP, 1, PF1, ALL_FIT, MXOPT, MX_U4>(
-        x, ink2_list + first, nb, w + r0 * ink2_row_stride<2, K>(),
-        sc + r0 * ink2_scale_stride<2, K>(), scRegs, sub, acc, 1);
+    ink2e_group_mxfp8_sc3_r1<T, WT, K, SK, MAXP, 1, PF1, ALL_FIT, MXOPT, MX_U4, MX_PLANES>(
+        x, ink2_list + first, nb, w + (MX_PLANES ? r0 - (row & 3u) : r0) * ink2_row_stride<2, K>(),
+        sc + r0 * ink2_scale_stride<2, K>(), scRegs, sub, acc, 1, row & 3u);
     #pragma unroll
     for (int p = 0; p < MAXP; p++) {
         if (p >= nb) break;
@@ -4167,7 +4220,7 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
     const int nb = SINGLE ? pairs : min(MAXP, pairs - first); float acc[MAXP];
     if (nb == 1) ink2e_mxp6_dot_r1<T, WT, K, SK, 1, \(div), ALL_FIT>(x, ink2_list + first, w + r0 * ink2_row_stride<2, K>(), sc + r0 * ink2_scale_stride<2, K>(), p6, p6Off, esc, lut32, wIdx, scRegs, sub, lane, acc);
     else if (P6_MAXB >= 2 && nb == 2) ink2e_mxp6_dot_r1<T, WT, K, SK, 2, \(div), ALL_FIT>(x, ink2_list + first, w + r0 * ink2_row_stride<2, K>(), sc + r0 * ink2_scale_stride<2, K>(), p6, p6Off, esc, lut32, wIdx, scRegs, sub, lane, acc);
-    else ink2e_group_mxfp8_sc3_r1<T, WT, K, SK, MAXP, \(div), PF1, ALL_FIT, MXOPT>(x, ink2_list + first, nb, w + r0 * ink2_row_stride<2, K>(), sc + r0 * ink2_scale_stride<2, K>(), scRegs, sub, acc, 1);
+    else ink2e_group_mxfp8_sc3_r1<T, WT, K, SK, MAXP, \(div), PF1, ALL_FIT, MXOPT>(x, ink2_list + first, nb, w + r0 * ink2_row_stride<2, K>(), sc + r0 * ink2_scale_stride<2, K>(), scRegs, sub, acc, 1, 0u);
 
 """
     }
@@ -4202,7 +4255,7 @@ const size_t r0 = size_t(expert) * uint(N) + row, wIdx = size_t(expert) * uint(N
 const ink2e_mxsc3_regs scR = ink2e_mxsc3_preload<MODE>(sc3 + wIdx * 32u, row & 3u, uint(sub));
 int pl[1] = {pair}; float acc[1];
 if constexpr (USE_P6) ink2e_mxp6_dot_r1<T, WT, K, SK, 1, TOPK, ALL_FIT>(x, pl, w + r0 * ink2_row_stride<2, K>(), sc + r0 * ink2_scale_stride<2, K>(), p6, p6Off, esc, lut32, wIdx, scR, sub, lane, acc);
-else ink2e_group_mxfp8_sc3_r1<T, WT, K, SK, 1, TOPK, PF1, ALL_FIT, 0>(x, pl, 1, w + r0 * ink2_row_stride<2, K>(), sc + r0 * ink2_scale_stride<2, K>(), scR, sub, acc, 1);
+else ink2e_group_mxfp8_sc3_r1<T, WT, K, SK, 1, TOPK, PF1, ALL_FIT, 0>(x, pl, 1, w + r0 * ink2_row_stride<2, K>(), sc + r0 * ink2_scale_stride<2, K>(), scR, sub, acc, 1, 0u);
 """ + gemv2Epi(up: true, nvfp4: false), header: expertsGemvHeader)
 
     private static let downGemv2MxP6Kernel = rowLimitedKernel(
@@ -4214,7 +4267,7 @@ const size_t r0 = size_t(expert) * uint(N) + row, wIdx = size_t(expert) * uint(N
 const ink2e_mxsc3_regs scR = ink2e_mxsc3_preload<MODE>(sc3 + wIdx * 32u, row & 3u, uint(sub));
 int pl[1] = {pair}; float acc[1];
 if constexpr (USE_P6) ink2e_mxp6_dot_r1<T, WT, K, SK, 1, 1, ALL_FIT>(x, pl, w + r0 * ink2_row_stride<2, K>(), sc + r0 * ink2_scale_stride<2, K>(), p6, p6Off, esc, lut32, wIdx, scR, sub, lane, acc);
-else ink2e_group_mxfp8_sc3_r1<T, WT, K, SK, 1, 1, PF1, ALL_FIT, 0>(x, pl, 1, w + r0 * ink2_row_stride<2, K>(), sc + r0 * ink2_scale_stride<2, K>(), scR, sub, acc, 1);
+else ink2e_group_mxfp8_sc3_r1<T, WT, K, SK, 1, 1, PF1, ALL_FIT, 0>(x, pl, 1, w + r0 * ink2_row_stride<2, K>(), sc + r0 * ink2_scale_stride<2, K>(), scR, sub, acc, 1, 0u);
 """ + gemv2Epi(up: false, nvfp4: false), header: expertsGemvHeader)
 
     private static let plannedGateUpGroupBlocksMxP6Kernel = makePlannedGateUpMxP6Kernel(withTouch: false)
@@ -4848,7 +4901,6 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                 let isMx = ps.isMX
                 let wtEntry = !isMx && Inkling2ExpertWeightTiles.upEnabled
                     ? Inkling2ExpertWeightTiles.lookupEntry(gateUp.weight) : nil
-                let weight = wtEntry?.packed ?? gateUp.weight
                 let useWTile = wtEntry?.isTiled ?? false
                 let useBitrev = wtEntry?.isBitrev ?? false
                 let useSwShift = !isMx && expertDecSwShift
@@ -4859,6 +4911,10 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                 let pf = isMx ? expertMxSc3UpPrefetch : expertSc5UpPrefetch
                 let mpOpt = isMx ? expertMxfp8MultiPairOpt : expertSc5MultiPairOpt
                 let p6 = (isMx && expertMxPair6MaxB >= 1) ? Inkling2MX8Pair6.lookup(gateUp.weight) : nil
+                let mxWeight = isMx && moeBit4 && p6 == nil
+                    ? Inkling2ExpertWeightTiles.lookupMXPlanes(gateUp.weight) : nil
+                let weight = mxWeight ?? wtEntry?.packed ?? gateUp.weight
+                let layoutRows = rows | (mxWeight != nil ? 1 << 32 : 0)
                 let p6B = p6 != nil ? expertMxPair6MaxB : 0
                 let hasTouch = slcDep != nil
                 let usePlane3 = !isMx && rows == 3 && topK == 8 && hidden == 2304
@@ -4872,7 +4928,7 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                         + (useWTile ? 16_000_000_000 : 0) + (usePlane3 ? 32_000_000_000 : 0) + (packedPlan ? 1_000_000_000_000 : 0)
                         + (!isMx ? 4_000_000_000_000 * expertDecUnpack + (useBitrev ? 128_000_000_000_000 : 0)
                             + (useSwShift ? 512_000_000_000_000 : 0) + (useNarrow ? 1_024_000_000_000_000 : 0) : 0),
-                    b: gateUp.outputs, c: hidden, d: experts, e: topK, f: rows)
+                    b: gateUp.outputs, c: hidden, d: experts, e: topK, f: layoutRows)
                 let upLaunch = launches.launch(upKey) {
                     var extra: [(String, any KernelTemplateArg)] =
                         [("MAXP", maxPairs), ("SINGLE", singleBlock), ("MODE", ps.mode), ("PF1", pf), ("ALL_FIT", ps.allFit),
@@ -4882,6 +4938,7 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                             : [("MPOPT", mpOpt), ("SPLIT", expertSc5Split), ("NP4_OPT", moeBit4), ("WTILE", useWTile),
                                ("DEC_UNPACK", expertDecUnpack), ("DEC_BITREV", useBitrev), ("SW_SHIFT", useSwShift),
                                ("NARROW_MUL", useNarrow), ("UP_PLANE3", usePlane3)])
+                    if isMx && p6 == nil { extra.append(("MX_PLANES", mxWeight != nil)) }
                     if p6 != nil { extra.append(("P6_MAXB", p6B)) }
                     let kern = p6 != nil
                         ? (hasTouch ? plannedGateUpGroupBlocksMxP6TouchKernel : plannedGateUpGroupBlocksMxP6Kernel)
@@ -4932,7 +4989,6 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                 let isMx = ps.isMX
                 let wtEntry = !isMx && (Inkling2ExpertWeightTiles.downEnabled || Inkling2ExpertWeightTiles.bitrevMode >= 1)
                     ? Inkling2ExpertWeightTiles.lookupEntry(down.weight) : nil
-                let weight = wtEntry?.packed ?? down.weight
                 let useWTile = wtEntry?.isTiled ?? false
                 let useBitrev = wtEntry?.isBitrev ?? false
                 let useSwShift = !isMx && expertDecSwShift
@@ -4941,6 +4997,10 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                 let pf = isMx ? expertMxSc3DownPrefetch : expertSc5DownPrefetch
                 let mpOpt = isMx ? expertMxfp8MultiPairOpt : expertSc5MultiPairOpt
                 let p6 = (isMx && expertMxPair6MaxB >= 1 && expertMxPair6Down) ? Inkling2MX8Pair6.lookup(down.weight) : nil
+                let mxWeight = isMx && moeBit4 && p6 == nil
+                    ? Inkling2ExpertWeightTiles.lookupMXPlanes(down.weight) : nil
+                let weight = mxWeight ?? wtEntry?.packed ?? down.weight
+                let layoutRows = rows | (mxWeight != nil ? 1 << 32 : 0)
                 let p6B = p6 != nil ? expertMxPair6MaxB : 0
                 let skipZ = skipDeadZero && Self.expertSkipDeadZeroEnabled && Inkling2RowSkip.enabled && p6 == nil
                 let downKey = LaunchKey(
@@ -4951,7 +5011,7 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                         + (skipZ ? 8_000_000_000 : 0) + (useWTile ? 16_000_000_000 : 0) + (packedPlan ? 1_000_000_000_000 : 0)
                         + (!isMx ? 4_000_000_000_000 * expertDecUnpack + (useBitrev ? 128_000_000_000_000 : 0)
                             + (useSwShift ? 512_000_000_000_000 : 0) + (useNarrow ? 1_024_000_000_000_000 : 0) : 0),
-                    b: hidden, c: intermediate, d: experts, e: topK, f: rows)
+                    b: hidden, c: intermediate, d: experts, e: topK, f: layoutRows)
                 let downLaunch = launches.launch(downKey) {
                     var extra: [(String, any KernelTemplateArg)] =
                         [("MAXP", maxPairs), ("SINGLE", singleBlock), ("MODE", ps.mode), ("PF1", pf), ("ALL_FIT", ps.allFit),
@@ -4961,6 +5021,7 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                             : [("MPOPT", mpOpt), ("SPLIT", expertSc5Split), ("NP4_OPT", moeBit4), ("WTILE", useWTile),
                                ("DEC_UNPACK", expertDecUnpack), ("DEC_BITREV", useBitrev), ("SW_SHIFT", useSwShift),
                                ("NARROW_MUL", useNarrow)])
+                    if isMx && p6 == nil { extra.append(("MX_PLANES", mxWeight != nil)) }
                     if p6 != nil { extra.append(("P6_MAXB", p6B)) }
                     else if Inkling2RowSkip.enabled { extra.append(("SKIP_ZERO", skipZ)) }
                     let kern = p6 != nil ? plannedDownGroupBlocksMxP6Kernel : (isMx ? plannedDownGroupBlocksMxSc3Kernel : plannedDownGroupBlocksSc5Kernel)
