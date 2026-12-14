@@ -2793,15 +2793,22 @@ public enum Inkling2BytesProjection {
     private final class LaunchCache: @unchecked Sendable {
         private let lock = NSLock()
         private var launches: [LaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
+        private var front = Inkling2LaunchFront<LaunchKey, MLXFast.MLXFastKernel.Launch>()
 
         func launch(_ key: LaunchKey, _ make: () -> MLXFast.MLXFastKernel.Launch)
             -> MLXFast.MLXFastKernel.Launch
         {
             lock.withLock {
-                if let cached = launches[key] { return cached }
-                let created = make()
-                launches[key] = created
-                return created
+                let hint = key.kind &+ (key.rows &* 17) &+ key.flags
+                if let hit = front.lookup(key, hint: hint) { return hit }
+                if let hit = launches[key] {
+                    front.record(key, hint: hint, value: hit)
+                    return hit
+                }
+                let built = make()
+                launches[key] = built
+                front.record(key, hint: hint, value: built)
+                return built
             }
         }
     }
@@ -2952,6 +2959,20 @@ public enum Inkling2BytesProjection {
                 outputShapes: [[tgs * 8]], outputDTypes: [.uint32])
         }
         return launch([buffer, orderDep])[0]
+    }
+
+    // QKV and O projections immediately consume the whole packed tile. Sample
+    // one uint4 every 128 bytes for the ordering dependency, retaining the
+    // ordinary walk for short or partial spans and other users of slcTouch.
+    private static let sparseProjectionReads =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PROJECTION_LINE_READS"] != "0"
+
+    static func touchProjection(
+        _ buffer: MLXArray, byteCount: Int, orderDep: MLXArray
+    ) -> MLXArray? {
+        let span = min(buffer.nbytes, byteCount)
+        let useLines = sparseProjectionReads && span >= 1024 * 1024 && span % 128 == 0
+        return slcTouch(buffer, byteCount: byteCount, orderDep: orderDep, strideOverride: useLines ? 8 : 1)
     }
 
     // Three separate Metal barrier intervals are available on the two revisits.
@@ -3167,6 +3188,10 @@ public enum Inkling2BytesProjection {
             self.planes = planes
         }
 
+        func zeroPairs() -> MLXArray {
+            MLXArray.zeros([planes, 4, spec.k], dtype: .bfloat16)
+        }
+
         func isReady(planes: Int, k: Int, rows: Int) -> Bool {
             guard projectionPairsEnabled, self.planes == planes, spec.k == k else { return false }
             return lock.withLock { (rows == 4 ? binding4 : binding)?.matches(spec.segments) == true }
@@ -3204,7 +3229,7 @@ public enum Inkling2BytesProjection {
             }
             guard let bound else { return nil }
             let live = Inkling2Kernels.liveRowsScalar()
-            if let touch, let dep = slcTouch(bound.tile, byteCount: touch.bytes, orderDep: touch.orderDep) {
+            if let touch, let dep = touchProjection(bound.tile, byteCount: touch.bytes, orderDep: touch.orderDep) {
                 return bound.launchWithTouch([
                     pairs, pairs, pairs, bound.tile, bound.escapes, bound.offsets, bound.mask, live, dep,
                 ])[0]
