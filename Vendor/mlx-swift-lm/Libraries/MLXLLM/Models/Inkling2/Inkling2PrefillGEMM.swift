@@ -332,7 +332,8 @@ enum Inkling2PrefillGEMM {
 
     static func fastMatmul3(
         _ xQ: MLXArray, _ xK: MLXArray, _ xV: MLXArray,
-        wQ: MLXArray, pwQ: MLXArray?, wK: MLXArray, wV: MLXArray
+        wQ: MLXArray, pwQ: MLXArray?, wK: MLXArray, wV: MLXArray,
+        pwK: MLXArray? = nil, pwV: MLXArray? = nil
     ) -> (MLXArray, MLXArray, MLXArray)? {
         guard groupedCtrlQkvEnabled, fastActive, !Inkling2RowExact.active, !Inkling2RowExact.invariantPrefill,
             all64Enabled, !envFastConfig.forced,
@@ -340,18 +341,22 @@ enum Inkling2PrefillGEMM {
             xQ.dtype == .bfloat16, xK.dtype == .bfloat16, xV.dtype == .bfloat16
         else { return nil }
         let shape = xQ.shape, k = shape.last!, m = xQ.size / max(k, 1)
-        let qw = pwQ ?? wQ
-        let nq = qw.dim(0), nk = wK.dim(0), nv = wV.dim(0)
-        guard k == 2304, m >= 256, m % 64 == 0, nq == 6592, nk == 1024, nv == 1024,
-            qw.dim(1) == k, wK.dim(1) == k, wV.dim(1) == k,
-            qw.dtype == .bfloat16, wK.dtype == .bfloat16, wV.dtype == .bfloat16
+        let qw = pwQ ?? wQ, kw = pwK ?? wK, vw = pwV ?? wV
+        let nq = qw.dim(0), nk = kw.dim(0), nv = vw.dim(0)
+        guard k == 2304, m >= 256, m % 64 == 0,
+            nq % 64 == 0, nq >= 1024, (nk == 1024 || nk == 1088), (nv == 1024 || nv == 1088),
+            qw.dim(1) == k, kw.dim(1) == k, vw.dim(1) == k,
+            qw.dtype == .bfloat16, kw.dtype == .bfloat16, vw.dtype == .bfloat16
         else { return nil }
         // Trigger boot warmup parity verification on the three shapes so their LaunchKeys stay warm.
         // Gate on the parity-verified pp64x64 pin: a timed alternate is bit-identical to it, and the
         // single grouped launch replaces all three per-shape launches.
-        guard fastResolver.verified(m: m, weight: qw, dtype: .bfloat16) == pp64x64,
-            fastResolver.verified(m: m, weight: wK, dtype: .bfloat16) == pp64x64,
-            fastResolver.verified(m: m, weight: wV, dtype: .bfloat16) == pp64x64
+        let vQ = fastResolver.verified(m: m, weight: qw, dtype: .bfloat16)
+        let vK = fastResolver.verified(m: m, weight: kw, dtype: .bfloat16)
+        let vV = fastResolver.verified(m: m, weight: vw, dtype: .bfloat16)
+        guard vQ == pp64x64,
+            (vK == pp64x64 || vK == refillConfig),
+            (vV == pp64x64 || vV == refillConfig)
         else { return nil }
         let tilesM = m / 64, tilesTot = (nq + nk + nv) / 64
         let swiz = tilesM >= 8 ? 3 : 2
@@ -367,7 +372,7 @@ enum Inkling2PrefillGEMM {
             grouped3Cache[key] = built
             return built
         }
-        let out = launch([xQ.reshaped(m, k), xK.reshaped(m, k), xV.reshaped(m, k), qw, wK, wV])
+        let out = launch([xQ.reshaped(m, k), xK.reshaped(m, k), xV.reshaped(m, k), qw, kw, vw])
         let baseShape = Array(shape.dropLast())
         return (out[0].reshaped(baseShape + [nq]), out[1].reshaped(baseShape + [nk]), out[2].reshaped(baseShape + [nv]))
     }
