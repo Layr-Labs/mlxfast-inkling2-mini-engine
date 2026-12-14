@@ -177,6 +177,15 @@ final class Inkling2DecoderLayer: Module {
         let queryInput: MLXArray
         let keyInput: MLXArray
         let valueInput: MLXArray
+        let prefillProducts: MLXArray? = {
+            guard index == 0, !isFull, blocks.isEmpty, messages == nil, factoredMessages == nil,
+                attentionInput == nil, !Inkling2RowExact.active, Inkling2PrefillStep.active,
+                Inkling2Diagnostics.section == nil,
+                let p = (state as? Inkling2EngineStepState)?.firstVisitPrefillProducts,
+                p.ndim == 3, p.dim(0) == hidden.dim(0), p.dim(1) == hidden.dim(1)
+            else { return nil }
+            return p
+        }()
         let noControllers = controllers == nil || (messages == nil && factoredMessages == nil)
         let useFusedAttnMix = (Inkling2PrefillOpt.ctrlOpt & 1) != 0
         if isFull {
@@ -370,6 +379,10 @@ final class Inkling2DecoderLayer: Module {
                     keyInput = queryInput
                     valueInput = queryInput
                 }
+            } else if prefillProducts != nil {
+                queryInput = hidden
+                keyInput = hidden
+                valueInput = hidden
             } else {
                 queryInput = Inkling2StageFusion.rmsNormCast(norm, x, dtype: dtype)
                 keyInput = queryInput
@@ -485,7 +498,8 @@ final class Inkling2DecoderLayer: Module {
             return tailOutput
         }
         let attended = attention(
-            query: queryInput, key: keyInput, value: valueInput, slot: slot, state: state)
+            query: queryInput, key: keyInput, value: valueInput, slot: slot, state: state,
+            prefillProducts: prefillProducts)
         Inkling2Diagnostics.section?("attention", [attended])
         var residual: MLXArray
         var residualParts: (conv: MLXArray, hidden: MLXArray?)? = nil
