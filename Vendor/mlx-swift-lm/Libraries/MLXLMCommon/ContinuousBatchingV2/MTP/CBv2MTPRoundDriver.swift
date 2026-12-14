@@ -956,7 +956,7 @@ final class CBv2MTPRoundDriver {
     // this policy, restoring the declared depth or the existing adaptive mode.
     private static let burstThreshold: Int = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_BURST_STREAK"]
-        return raw.flatMap(Int.init) ?? 3
+        return raw.flatMap(Int.init) ?? 1
     }()
 
     var usesBurstDepth: Bool {

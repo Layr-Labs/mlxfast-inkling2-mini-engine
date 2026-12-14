@@ -509,7 +509,7 @@ public final class Inkling2DSparkModel: Module {
     /// Quantization bit-width for DSpark attention and context projections (`INKLING2_DSPARK_ATTN_BITS`: 4, 6, 8, or 16; default 6).
     static let dsparkAttnBits: Int = parseBitsEnv("INKLING2_DSPARK_ATTN_BITS", allowed: [4, 6, 8, 16], default: 6)
     /// Quantization bit-width for `foldWeight` (`INKLING2_DSPARK_FOLD_BITS`: 2, 4, 8, or 16; default 4 for 1TPR shortlist).
-    static let dsparkFoldBits: Int = parseBitsEnv("INKLING2_DSPARK_FOLD_BITS", allowed: [2, 4, 8, 16], default: 2)
+    static let dsparkFoldBits: Int = parseBitsEnv("INKLING2_DSPARK_FOLD_BITS", allowed: [2, 4, 8, 16], default: 4)
     /// Bit-width for DSpark base logits (`INKLING2_DSPARK_BASE_BITS`: 4, 6, 8, or 16; default 6).
     /// `INKLING2_DSPARK_APPROX_BASE=0` maps to 16 (full bf16 unembedding).
     static let dsparkBaseBits: Int = {
@@ -4252,7 +4252,8 @@ public final class Inkling2DSparkModel: Module {
         constexpr bool SMALL_M = (M <= 512);
         constexpr uint THR = SMALL_M ? 512u : 1024u;
         constexpr int ITEMS = SMALL_M ? 1 : ((M + 1023) / 1024);
-        constexpr int K_LIM = K_TOP < M ? K_TOP : M;
+        constexpr int K_BASE = K_TOP < M ? K_TOP : M;
+        constexpr int K_LIM = K_BASE + EXTRA_K;
         const uint b = threadgroup_position_in_grid.x;
         const uint tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
         \(gatePrefix)
@@ -4282,11 +4283,11 @@ public final class Inkling2DSparkModel: Module {
                 smKey[sg * 32u + lane] = sk;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            if constexpr (K_LIM <= 32) {
+            if constexpr (K_BASE <= 32) {
                 if (sg == 0u) {
                     ulong a = max(smKey[lane], smKey[32u + lane]);
                     dspark_bitonic_merge32_u64(a, lane, true);
-                    if (lane < uint(K_LIM)) {
+                    if (lane < uint(K_BASE)) {
                         const uint rawIdx = dspark_unpack_idx(a);
                         candTok[lane] = (HAS_MAP && rawIdx != 0xFFFFFFFFu) ? tokenMap[rawIdx] : rawIdx;
                     }
@@ -4297,7 +4298,7 @@ public final class Inkling2DSparkModel: Module {
                     ulong a = (sg == 0u) ? max(k0, k1) : min(k0, k1);
                     dspark_bitonic_merge32_u64(a, lane, true);
                     const uint dst = sg * 32u + lane;
-                    if (dst < uint(K_LIM)) {
+                    if (dst < uint(K_BASE)) {
                         const uint rawIdx = dspark_unpack_idx(a);
                         candTok[dst] = (HAS_MAP && rawIdx != 0xFFFFFFFFu) ? tokenMap[rawIdx] : rawIdx;
                     }
@@ -4341,7 +4342,7 @@ public final class Inkling2DSparkModel: Module {
                 smKey[sg * 32u + lane] = sk;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            if constexpr (K_LIM <= 32) {
+            if constexpr (K_BASE <= 32) {
                 if (sg < 2u) {
                     ulong a = max(smKey[sg * 64u + lane], smKey[sg * 64u + 32u + lane]);
                     dspark_bitonic_merge32_u64(a, lane, sg == 0u);
@@ -4351,7 +4352,7 @@ public final class Inkling2DSparkModel: Module {
                 if (sg == 0u) {
                     ulong a = max(smKey[lane], smKey[32u + lane]);
                     dspark_bitonic_merge32_u64(a, lane, true);
-                    if (lane < uint(K_LIM)) {
+                    if (lane < uint(K_BASE)) {
                         const uint rawIdx = dspark_unpack_idx(a);
                         candTok[lane] = (HAS_MAP && rawIdx != 0xFFFFFFFFu) ? tokenMap[rawIdx] : rawIdx;
                     }
@@ -4374,12 +4375,15 @@ public final class Inkling2DSparkModel: Module {
                     ulong a = (sg == 0u) ? max(cLo, cHi) : min(cLo, cHi);
                     dspark_bitonic_merge32_u64(a, lane, true);
                     const uint dst = sg * 32u + lane;
-                    if (dst < uint(K_LIM)) {
+                    if (dst < uint(K_BASE)) {
                         const uint rawIdx = dspark_unpack_idx(a);
                         candTok[dst] = (HAS_MAP && rawIdx != 0xFFFFFFFFu) ? tokenMap[rawIdx] : rawIdx;
                     }
                 }
             }
+        }
+        if constexpr (EXTRA_K > 0) {
+            if (sg == 0u && lane < uint(EXTRA_K)) candTok[uint(K_BASE) + lane] = extraToks[lane];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if constexpr (K_LIM <= 16) {
@@ -4496,7 +4500,7 @@ public final class Inkling2DSparkModel: Module {
         name: "inkling2_dspark_exact_topk_argmax",
         inputNames: [
             "partVal", "partIdx", "unembedding", "hiddenRow", "foldWeight", "latent", "foldBias",
-            "tokenMap", "prev0", "prev1", "prev2",
+            "tokenMap", "prev0", "prev1", "prev2", "extraToks",
         ],
         outputNames: ["token"],
         source: makeExactTopKSource(rowSkip: false),
@@ -4505,7 +4509,7 @@ public final class Inkling2DSparkModel: Module {
     private static let rowSkipTopKKernel: MLXFast.MLXFastKernel = {
         var inputs: [String] = ["partVal", "partIdx", "unembedding", "hiddenRow"]
         inputs.append(contentsOf: ["foldWeight", "latent", "foldBias", "tokenMap", "prev0", "prev1", "prev2"])
-        inputs.append(contentsOf: ["previousProbability", "previousRowCount", "rowSkipParams", "sibIn"])
+        inputs.append(contentsOf: ["previousProbability", "previousRowCount", "rowSkipParams", "sibIn", "extraToks"])
         let outputs: [String] = ["token", "probability", "rowCount", "sibOut"]
         return MLXFast.metalKernel(
             name: "inkling2_dspark_exact_topk_row_limit", inputNames: inputs,
@@ -6241,7 +6245,7 @@ public final class Inkling2DSparkModel: Module {
     func draftTokens(
         base: MLXArray, latent: MLXArray, head: Inkling2DSparkFoldedHead,
         hiddenRow: MLXArray? = nil, shortlist: Inkling2DSparkShortlist? = nil,
-        appendPrev: [MLXArray] = []
+        appendPrev: [MLXArray] = [], extraTokens: MLXArray? = nil
     ) -> MLXArray {
         let c = configuration
         if Self.fusedKernelsEnabled, c.markovRank == 256,
@@ -6345,18 +6349,21 @@ public final class Inkling2DSparkModel: Module {
                 let p0 = ap >= 1 ? appendPrev[0].reshaped(batch) : Self.dummyI32
                 let p1 = ap >= 2 ? appendPrev[1].reshaped(batch) : Self.dummyI32
                 let p2 = ap >= 3 ? appendPrev[2].reshaped(batch) : Self.dummyI32
+                let extraK = (hasMap && extraTokens != nil) ? 16 : 0
+                let extraBuf = extraTokens ?? part[1]
                 let outShape = ap == 0 ? [batch] : [batch, ap + 1]
                 let topKThreads = totalCands <= 512 ? 512 : 1024
                 let tok = Self.runCached(
-                    13, batch, totalCands, (topK << 2) | ap, (hiddenRow.dim(1) << 1) | (hasMap ? 1 : 0),
+                    13, batch, totalCands, (topK << 3) | (ap << 1) | (extraK > 0 ? 1 : 0),
+                    (hiddenRow.dim(1) << 1) | (hasMap ? 1 : 0),
                     [
                         part[0], part[1], head.unembedding, hiddenRow, head.foldWeight, latent,
-                        head.foldBias, shortlist?.rows ?? part[1], p0, p1, p2,
+                        head.foldBias, shortlist?.rows ?? part[1], p0, p1, p2, extraBuf,
                     ]
                 ) {
                     Self.exactTopKArgmaxKernel.prepare(
                         template: [
-                            ("M", totalCands), ("K_TOP", topK), ("K_DIM", hiddenRow.dim(1)),
+                            ("M", totalCands), ("K_TOP", topK), ("EXTRA_K", extraK), ("K_DIM", hiddenRow.dim(1)),
                             ("HAS_MAP", hasMap), ("APPEND_PREV", ap),
                         ],
                         grid: (batch * topKThreads, 1, 1), threadGroup: (topKThreads, 1, 1),
@@ -6403,7 +6410,8 @@ public final class Inkling2DSparkModel: Module {
         base: MLXArray, latent: MLXArray, head: Inkling2DSparkFoldedHead,
         hiddenRow: MLXArray?, shortlist: Inkling2DSparkShortlist?, step: Int,
         previousProbability: MLXArray, previousRowCount: MLXArray, parameters: MLXArray,
-        appendPrev: [MLXArray] = [], gateStep: Int = 0, previousSiblingState: MLXArray? = nil
+        appendPrev: [MLXArray] = [], gateStep: Int = 0, previousSiblingState: MLXArray? = nil,
+        extraTokens: MLXArray? = nil
     ) -> Inkling2DSparkRowSelection {
         let c = configuration
         func fallback() -> Inkling2DSparkRowSelection {
@@ -6484,13 +6492,15 @@ public final class Inkling2DSparkModel: Module {
         let prev0 = nPrev >= 1 ? appendPrev[0].reshaped(1) : Self.dummyI32
         let prev1 = nPrev >= 2 ? appendPrev[1].reshaped(1) : Self.dummyI32
         let prev2 = nPrev >= 3 ? appendPrev[2].reshaped(1) : Self.dummyI32
+        let extraK = (hasMap && extraTokens != nil) ? 16 : 0
+        let extraBuf = extraTokens ?? part[1]
         var inputs: [MLXArray] = [part[0], part[1], head.unembedding, hiddenRow]
         inputs.append(contentsOf: [head.foldWeight, latent, head.foldBias, shortlist?.rows ?? part[1], prev0, prev1, prev2])
-        inputs.append(contentsOf: [previousProbability, previousRowCount, parameters, previousSiblingState ?? Inkling2RowSkip.emptySibling])
+        inputs.append(contentsOf: [previousProbability, previousRowCount, parameters, previousSiblingState ?? Inkling2RowSkip.emptySibling, extraBuf])
         let topKThreads = totalCands <= 512 ? 512 : 1024
-        let out = Self.runCached(115, (step << 4) | activeGate, totalCands, topK, (hiddenRow.dim(1) << 3) | (nPrev << 1) | (hasMap ? 1 : 0), inputs) {
+        let out = Self.runCached(115, (step << 4) | activeGate, totalCands, (topK << 1) | (extraK > 0 ? 1 : 0), (hiddenRow.dim(1) << 3) | (nPrev << 1) | (hasMap ? 1 : 0), inputs) {
             let template: [(String, any KernelTemplateArg)] = [
-                ("M", totalCands), ("K_TOP", topK), ("K_DIM", hiddenRow.dim(1)), ("HAS_MAP", hasMap),
+                ("M", totalCands), ("K_TOP", topK), ("EXTRA_K", extraK), ("K_DIM", hiddenRow.dim(1)), ("HAS_MAP", hasMap),
                 ("APPEND_PREV", nPrev), ("STEP", step), ("GATE_STEP", activeGate),
             ]
             let tokShape = nPrev > 0 ? [1, nPrev + 1] : [1]
@@ -6508,7 +6518,7 @@ public final class Inkling2DSparkModel: Module {
         plan: Inkling2DSparkMarkovPlan, step: Int, latent: MLXArray,
         head: Inkling2DSparkFoldedHead, previousProbability: MLXArray, previousRowCount: MLXArray,
         parameters: MLXArray, appendPrev: [MLXArray] = [], gateStep: Int = 0,
-        previousSiblingState: MLXArray? = nil
+        previousSiblingState: MLXArray? = nil, extraTokens: MLXArray? = nil
     ) -> Inkling2DSparkRowSelection {
         let stepRange = step ..< (step + 1)
         if let certified = head.certified, let lower = plan.lower, let upper = plan.upper,
@@ -6531,10 +6541,10 @@ public final class Inkling2DSparkModel: Module {
                 hiddenRow: plan.rows.map { $0[0..., stepRange, 0...].squeezed(axis: 1) },
                 shortlist: shortlist, step: step, previousProbability: previousProbability,
                 previousRowCount: previousRowCount, parameters: parameters, appendPrev: appendPrev,
-                gateStep: gateStep, previousSiblingState: previousSiblingState)
+                gateStep: gateStep, previousSiblingState: previousSiblingState, extraTokens: extraTokens)
         }
         return .init(
-            ids: draftTokens(plan: plan, step: step, latent: latent, head: head, appendPrev: appendPrev),
+            ids: draftTokens(plan: plan, step: step, latent: latent, head: head, appendPrev: appendPrev, extraTokens: extraTokens),
             probability: Inkling2RowSkip.one, rowCount: Inkling2RowSkip.unlimited, siblingState: nil)
     }
 
@@ -6542,14 +6552,14 @@ public final class Inkling2DSparkModel: Module {
     /// step slicing (avoids `mlx-swift` single-integer `Gather` dispatches).
     func draftTokens(
         plan: Inkling2DSparkMarkovPlan, step: Int, latent: MLXArray,
-        head: Inkling2DSparkFoldedHead, appendPrev: [MLXArray] = []
+        head: Inkling2DSparkFoldedHead, appendPrev: [MLXArray] = [], extraTokens: MLXArray? = nil
     ) -> MLXArray {
         let stepRange = step ..< (step + 1)
         if let shortlist = head.shortlist, let listed = plan.listedLogits {
             return draftTokens(
                 base: listed[0..., stepRange, 0...].squeezed(axis: 1), latent: latent, head: head,
                 hiddenRow: plan.rows.map { $0[0..., stepRange, 0...].squeezed(axis: 1) },
-                shortlist: shortlist, appendPrev: appendPrev)
+                shortlist: shortlist, appendPrev: appendPrev, extraTokens: extraTokens)
         }
         guard let certified = head.certified, let lower = plan.lower, let upper = plan.upper,
             let rows = plan.rows
