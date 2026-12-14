@@ -3699,6 +3699,7 @@ if constexpr (USE_SIMT) {
     const device half4* x4=(const device half4*)xHalf;
     const device uint4* rw=(const device uint4*)pack4d+ulong(n32)*(ulong(nblk)*48ul);
     if (!HAS_LIVE_ROWS || lr >= RC) { ink2_nax_s1_simt_kloop<RC, RC, K>(rw, x4, k0, lane, acc INK2_S1_LUT); }
+    else if (RC >= 4 && lr == 3) { ink2_nax_s1_simt_kloop<(RC >= 3 ? 3 : 1), RC, K>(rw, x4, k0, lane, acc INK2_S1_LUT); }
     else if (RC >= 3 && lr == 2) { ink2_nax_s1_simt_kloop<(RC >= 2 ? 2 : 1), RC, K>(rw, x4, k0, lane, acc INK2_S1_LUT); }
     else { ink2_nax_s1_simt_kloop<1, RC, K>(rw, x4, k0, lane, acc INK2_S1_LUT); }
     for (int t=0;t<4;++t) for (int r=0;r<RC;++r) if (!HAS_LIVE_ROWS || r<lr) { acc[t][r]+=SXX(acc[t][r],1u); acc[t][r]+=SXX(acc[t][r],8u); }
@@ -4532,7 +4533,17 @@ for (int c=int(tid);c<lr;c+=NT) {
         let sibIn = siblingFlag ?? Self.zeroI32
         let dSmall = (hasDraft && draftsIn.dim(0) < 8) ? 1 : 0
         let useNaxSg4 = naxCertSg4
-        let useSimt = !useNaxSg4 && (r <= Self.naxSimtMaxRows), rc = min(r, 3)
+        // `rc` becomes the kernel's `RC`, the row capacity every stage-1 loop and
+        // both threadgroup reduction arrays are sized by, on the SG4 path as much as
+        // on the SIMT one: it is computed here unconditionally and passed as
+        // ("RC", rc) in both. It used to cap at 3. A full-acceptance decode round
+        // verifies four rows, and at r == 4 a cap of 3 told stage-1 there were three:
+        // `for (int r = 0; r < RC; ++r)` skipped row 3 outright, so its `hi4` bound
+        // and its `rowCand1` shortlist were never written, and `tgLb/tgBp[SG][RC]`
+        // had no column for it. Raising the cap cannot read out of bounds -- every
+        // loop is bounded by RC and the arrays grow with it -- it only lets the
+        // fourth row be computed where the row exists.
+        let useSimt = !useNaxSg4 && (r <= Self.naxSimtMaxRows), rc = min(r, 4)
         let prepTGs = useSimt ? r : 8
         let prepSK = sk
         let prep = Self.launchCache.launch(
