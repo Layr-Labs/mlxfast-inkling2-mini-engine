@@ -41,6 +41,19 @@ public struct Inkling2DSparkShortlist {
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
     }()
 
+    private static let bitmapBytes: [UInt8] = {
+        guard let bitmap = Data(base64Encoded: bitmapBase64) else { return [] }
+        return Array(bitmap)
+    }()
+
+    /// O(1) membership test in the static 60,274-token DSpark shortlist.
+    static func contains(_ id: Int32) -> Bool {
+        guard id >= 0 else { return false }
+        let idx = Int(id) >> 3
+        guard idx < bitmapBytes.count else { return false }
+        return (bitmapBytes[idx] >> UInt8(id & 7)) & 1 == 1
+    }
+
     /// Listed ids below `limit`, ascending; empty when the bitmap does not decode.
     static func listedTokens(below limit: Int) -> [UInt32] {
         guard let bitmap = Data(base64Encoded: bitmapBase64) else { return [] }

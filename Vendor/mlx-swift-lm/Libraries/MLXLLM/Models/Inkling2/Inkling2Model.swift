@@ -222,6 +222,38 @@ public final class Inkling2TextModel: Module {
         _prepared.firstVisit = table
     }
 
+    private static let warmPairedProjEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_WARM_PAIRED_PROJ"] != "0"
+
+    /// Precompiles all 24 per-layer `PairedProjectionPlan` (`flatPairs: true`, rows 3 & 4, touch & non-touch)
+    /// Metal PSOs at load time so lazy `BASE`-specialized compilation never lands inside the scored decode window.
+    func warmPairedProjections() {
+        guard Self.warmPairedProjEnabled, Inkling2BytesProjection.active else { return }
+        let h = configuration.hiddenSize
+        let snap = _prepared.snapshot(for: self, dtype: .bfloat16, hidden: h)
+        let pairs1 = MLXArray.zeros([1, 4, h], dtype: .bfloat16)
+        let pairs3 = MLXArray.zeros([3, 4, h], dtype: .bfloat16)
+        let orderDep = MLXArray.zeros([4, h], dtype: .bfloat16)
+        let qkvBytes = Inkling2BytesProjection.slcTouchQkvMB * 1024 * 1024
+        let touchOpt: (bytes: Int, orderDep: MLXArray)? = qkvBytes > 0 ? (qkvBytes, orderDep) : nil
+        var out = [MLXArray]()
+        out.reserveCapacity(snap.layers.count * 8)
+        for prep in snap.layers {
+            guard let prep else { continue }
+            for rows in [3, 4] where Inkling2BytesProjection.pairedRows(rows) {
+                if let shared = prep.pairedShared {
+                    if let y = shared.product(pairs1, rows: rows, touch: nil) { out.append(y) }
+                    if let t = touchOpt, let y = shared.product(pairs1, rows: rows, touch: t) { out.append(y) }
+                }
+                if let distinct = prep.pairedDistinct {
+                    if let y = distinct.product(pairs3, rows: rows, touch: nil) { out.append(y) }
+                    if let t = touchOpt, let y = distinct.product(pairs3, rows: rows, touch: t) { out.append(y) }
+                }
+            }
+        }
+        if !out.isEmpty { eval(out) }
+    }
+
     func firstVisit(_ ids: MLXArray) -> (hidden: MLXArray, products: MLXArray)? {
         guard canUseFirstVisit, Inkling2RowExact.active, ids.dtype == .int32,
             ids.ndim == 2, ids.dim(0) == 1, Inkling2BytesProjection.pairedRows(ids.dim(1)),
@@ -646,6 +678,7 @@ public final class Inkling2Model: Module, LLMModel {
                 first.mlp.gateSoftcap, first.mlp.upSoftcap)
         }
         Inkling2BytesProjection.warm(self)
+        model.warmPairedProjections()
         Inkling2NVFP4Scales5.warm(self)
         Inkling2Kernels.prepareThreeRowGateUp(self)
     }
