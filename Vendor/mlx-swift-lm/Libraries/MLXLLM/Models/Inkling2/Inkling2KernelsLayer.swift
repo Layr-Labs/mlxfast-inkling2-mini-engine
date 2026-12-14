@@ -850,7 +850,7 @@ extension Inkling2Kernels {
             const int L = LC > 0 ? LC : int(lp[0]);
             const int b = LC == 1 ? r : r / L;
             const int t = LC == 1 ? 0 : r % L;
-            const bool sib = (LC != 1 && L == 3 && lp[1] != 0.0f);
+            const bool sib = (LC != 1 && (L == 3 || L == 4) && lp[1] != 0.0f);
             const int te = (sib && t == 2) ? 1 : t;
             const float norm = 1.0f / metal::precise::sqrt(float(KS + 1));
             const int64_t aps0 = ap_strides[0], aps1 = ap_strides[1], aps2 = ap_strides[2];
@@ -3111,7 +3111,7 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
             const int L = LC > 0 ? LC : int(lp[0]);
             const int b = LC == 1 ? r : r / L;
             const int t = LC == 1 ? 0 : r % L;
-            const bool sib = (LC != 1 && L == 3 && lp[1] != 0.0f);
+            const bool sib = (LC != 1 && (L == 3 || L == 4) && lp[1] != 0.0f);
             const int te = (sib && t == 2) ? 1 : t;
             const device T* pr = p + size_t(r) * NTOT;
             if (u < HEADS) {
@@ -3384,7 +3384,7 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
             const int L = LC > 0 ? LC : int(lp[0]);
             const int b = r / L;
             const int t = r % L;
-            const bool sib = (LC != 1 && L == 3 && lp[1] != 0.0f);
+            const bool sib = (LC != 1 && (L == 3 || L == 4) && lp[1] != 0.0f);
             const int te = (sib && t == 2) ? 1 : t;
             const float norm = 1.0f / metal::precise::sqrt(float(KS + 1));
             threadgroup int order[KS][TOPK];
@@ -3534,7 +3534,7 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
             const int e = int(thread_position_in_grid.x);
             const int t = int(threadgroup_position_in_grid.y);
             if (t >= min(ROWS, max(1, liveRows[0]))) return;
-            const bool sib = (ROWS == 3) && (sibFlag[0] != 0);
+            const bool sib = (ROWS == 3 || ROWS == 4) && (sibFlag[0] != 0);
             const int ltid = int(thread_index_in_threadgroup);
             const int startRow = (ROWS <= 4) ? 0 : max(0, t - 3);
             const int nLive = (ROWS <= 4) ? (t + 1) : (t - startRow + 1);
@@ -3608,7 +3608,7 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
             const int e = int(thread_position_in_grid.x);
             const int ltid = int(thread_index_in_threadgroup);
             const int live = min(ROWS, max(1, liveRows[0]));
-            const bool sib = (ROWS == 3) && (sibFlag[0] != 0);
+            const bool sib = (ROWS == 3 || ROWS == 4) && (sibFlag[0] != 0);
             threadgroup int order[PACK_PLAN ? 1 : ROWS][PACK_PLAN ? 1 : TOPK];
             threadgroup float wl_ord[ROWS][TOPK];
             if constexpr (PACK_PLAN) {
@@ -3781,7 +3781,7 @@ extension Inkling2Kernels {
                 outputDTypes: [dtype, dtype, dtype])
         }
         let launch = launchCache?.launch(postKey, makeLaunch) ?? Self.launches.launch(postKey, makeLaunch)
-        let sibArr = (l == 3 ? Inkling2SiblingVerify.current : nil) ?? Inkling2SiblingVerify.zero
+        let sibArr = ((l == 3 || l == 4) ? Inkling2SiblingVerify.current : nil) ?? Inkling2SiblingVerify.zero
         return launch([expertOutputs, indices, routeWeights, postMLPPrev, convFlat, residual, postAttnState, liveRows, sibArr])
     }
 
@@ -3816,7 +3816,7 @@ extension Inkling2Kernels {
         let normType = norms[0].dtype, partialType = partial?.dtype ?? .float32, messageType = messages?.dtype ?? .float32
         let gateInputType: DType = referenceRounding ? dtype : .float32
         let ks = convKernel ?? convolved?.weight.dim(-1) ?? 0
-        let pairs = onProjectionPairs != nil && convolved == nil && !gates && rows == 3 && dtype == .bfloat16 && hidden % 32 == 0
+        let pairs = onProjectionPairs != nil && convolved == nil && !gates && (rows == 3 || rows == 4) && dtype == .bfloat16 && hidden % 32 == 0
         let onlyPairs = pairs && pairsOnly
         let mixHoist = (skHoist & 32) != 0 && convolved == nil && !gates
         let mixHoistV2 = mixHoist && (skHoist & 64) != 0
@@ -3936,7 +3936,7 @@ extension Inkling2Kernels {
         onVals?(vals)
         let ln = nn - 1
         var skey = LaunchKey(kernel: 62, dtype: dtype, weightType: norms[0].dtype, a: hidden, b: rows); skey.c = nn
-        let pairs = onProjectionPairs != nil && rows == 3 && dtype == .bfloat16 && hidden % 32 == 0
+        let pairs = onProjectionPairs != nil && (rows == 3 || rows == 4) && dtype == .bfloat16 && hidden % 32 == 0
         let onlyPairs = pairs && pairsOnly
         let scaleHoist = (skHoist & 16) != 0
         skey.d = (pairs ? 1 : 0) + (scaleHoist ? 2 : 0) + (onlyPairs ? 4 : 0)
@@ -4180,6 +4180,18 @@ extension Inkling2Kernels {
                 grid: (32, 1, 1), threadGroup: (32, 1, 1),
                 outputShapes: [[8]], outputDTypes: [.float32])
 
+    private static let tokensParamsSib4Launch = MLXFast.metalKernel(
+        name: "inkling2_tokens_params_sib4",
+        inputNames: ["sib"],
+        outputNames: ["out"],
+        source: """
+            const uint i = thread_position_in_grid.x;
+            if (i == 1u) out[i] = static_cast<float>(((const volatile constant int*)sib)[0]);
+            else if (i < 8u) out[i] = i == 0u ? 4.0f : 0.0f;
+            """).prepare(
+                grid: (32, 1, 1), threadGroup: (32, 1, 1),
+                outputShapes: [[8]], outputDTypes: [.float32])
+
     struct StepContext {
         let launchCache: LocalLaunchCache
         let positionsInt32, tokensParams, dummyT: MLXArray
@@ -4195,9 +4207,9 @@ extension Inkling2Kernels {
             let pos = state.positions, eng = state as? Inkling2EngineStepState
             self.launchCache = LocalLaunchCache.current
             self.positionsInt32 = pos.dtype == .int32 ? pos : pos.asType(.int32)
-            if b == 1, l == 3, let sib = Inkling2SiblingVerify.current {
+            if b == 1, (l == 3 || l == 4), let sib = Inkling2SiblingVerify.current {
                 if Inkling2Kernels.tokensParamsOne, sib.ndim == 1, sib.size == 1, sib.dtype == .int32 {
-                    self.tokensParams = Inkling2Kernels.tokensParamsSibLaunch([sib])[0]
+                    self.tokensParams = (l == 4 ? Inkling2Kernels.tokensParamsSib4Launch : Inkling2Kernels.tokensParamsSibLaunch)([sib])[0]
                 } else {
                     self.tokensParams = concatenated([
                         MLXArray([Float(l)]),
@@ -4416,7 +4428,7 @@ extension Inkling2Kernels {
 
         var projectionPairs: MLXArray?
         let keepPairs: ((MLXArray) -> Void)?
-        if b == 1 && rows == 3 && h % 32 == 0 && dtype == .bfloat16
+        if b == 1 && (rows == 3 || rows == 4) && h % 32 == 0 && dtype == .bfloat16
             && Inkling2BytesProjection.projectionPairsEnabled {
             keepPairs = { projectionPairs = $0 }
         } else {
@@ -4476,7 +4488,7 @@ extension Inkling2Kernels {
         let pairedPlan = distinct ? prep.pairedDistinct : prep.pairedShared
         let products: MLXArray
         if let transformed { products = transformed }
-        else if let projectionPairs, let paired = pairedPlan?.product(projectionPairs, touch: qkvTouch) {
+        else if let projectionPairs, let paired = pairedPlan?.product(projectionPairs, rows: rows, touch: qkvTouch) {
             products = paired
         } else {
             let viaScale = tailInputs.map { gateTailScale($0.partial, norms: $0.norms, eps: eps, dtype: dtype, rows: rows, hidden: h, epsParams: prep.epsParams, launchCache: lc) } ?? normed
@@ -4835,7 +4847,7 @@ extension Inkling2Kernels {
                 indices: indices, routeWeights: routeWeights, postMLPPrev: postMLPPrev,
                 convFlat: prep.postMLPConvFlat, residual: residual, postAttnState: postAttnState,
                 liveRows: liveRowsScalar(allowSkip: true),
-                sibling: (l == 3 ? Inkling2SiblingVerify.current : nil) ?? Inkling2SiblingVerify.zero,
+                sibling: ((l == 3 || l == 4) ? Inkling2SiblingVerify.current : nil) ?? Inkling2SiblingVerify.zero,
                 rows: l, writeRT: writeRT, referenceRounding: referenceRounding)
             : nil
         if moeSlcActive {
