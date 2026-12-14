@@ -504,6 +504,11 @@ public protocol CBv2MTPPostVerifySpeculating: CBv2MTPRequestStatefulDrafter {
     func confirmSpeculation(
         acceptedDrafts: Int, carryTokenIsTarget: Bool, requestState: any CBv2MTPRequestState)
 
+    /// Also supplies the verified branch when it is known to the engine.
+    func confirmSpeculation(
+        acceptedDrafts: Int, carryTokenIsTarget: Bool, siblingWon: Bool,
+        requestState: any CBv2MTPRequestState)
+
     /// Drops any pending speculation so the next round drafts normally.
     func dropSpeculation(requestState: any CBv2MTPRequestState)
 
@@ -538,6 +543,15 @@ extension CBv2MTPEarlyProjecting {
 }
 
 extension CBv2MTPPostVerifySpeculating {
+    public func confirmSpeculation(
+        acceptedDrafts: Int, carryTokenIsTarget: Bool, siblingWon: Bool,
+        requestState: any CBv2MTPRequestState
+    ) {
+        confirmSpeculation(
+            acceptedDrafts: acceptedDrafts, carryTokenIsTarget: carryTokenIsTarget,
+            requestState: requestState)
+    }
+
     public func hasConfirmedSpeculation(
         requestState: any CBv2MTPRequestState, depth: Int
     ) -> Bool { false }

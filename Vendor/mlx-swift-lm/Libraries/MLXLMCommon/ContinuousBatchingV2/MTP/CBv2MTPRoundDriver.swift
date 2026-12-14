@@ -177,9 +177,13 @@ final class CBv2MTPRoundInFlight {
         /// major (`EngineLoopV2.mtpWindowLogprobs`); nil when no verify row
         /// requested logprobs. Finalize slices each row's committed prefix.
         var logprobs: CBv2Logprobs.Gathered? = nil
+        /// True when verification used prompt-lookup proposals.
+        var lookupHit = false
         /// True when prompt lookup bypassed the drafter forward for this round.
         var skippedDrafter = false
-        /// True when the acceptance packet ends with 1 trailing int32 sibling-root-fork flag.
+        /// The lookup found a long continuation or extrapolated a repeating tail.
+        var lookupContinues = false
+        /// True when the acceptance packet ends with a trailing int32 sibling mode.
         var hasSiblingFlag = false
 
     }
@@ -355,7 +359,10 @@ final class CBv2MTPRoundDriver {
     /// Plan-scoped: rows the planner offered a 1+k round this plan.
     private(set) var roundMarks: [CBv2RequestID: Int] = [:]
     /// Plan-scoped cached prompt-lookup proposal chosen at planning time (when `EXTEND_K` is active).
-    private var plannedLookup: (id: CBv2RequestID, tokensCount: Int, carryToken: Int, minK: Int, proposal: [Int]?)?
+    private var plannedLookup: (
+        id: CBv2RequestID, tokensCount: Int, carryToken: Int, minK: Int, maxK: Int,
+        proposal: CBv2PromptLookupProposal?
+    )?
     /// Plan-scoped: eligible rows without a valid carry — their decode step
     /// this plan is a SEED step (eager forwardWithHidden, hidden captured).
     private(set) var seedMarks: Set<CBv2RequestID> = []
@@ -730,20 +737,25 @@ final class CBv2MTPRoundDriver {
         guard !targetOnlyMediaRequests.contains(id) else { return }
         roundMarks[id] = k
     }
-    func storePlannedLookup(id: CBv2RequestID, tokensCount: Int, carryToken: Int, minK: Int, proposal: [Int]?) {
-        plannedLookup = (id, tokensCount, carryToken, minK, proposal)
+    func storePlannedLookup(
+        id: CBv2RequestID, tokensCount: Int, carryToken: Int, minK: Int, maxK: Int,
+        proposal: CBv2PromptLookupProposal?
+    ) {
+        plannedLookup = (id, tokensCount, carryToken, minK, maxK, proposal)
     }
-    func takePlannedLookup(id: CBv2RequestID, tokensCount: Int, carryToken: Int, k: Int) -> [Int]?? {
+    func takePlannedLookup(
+        id: CBv2RequestID, tokensCount: Int, carryToken: Int, k: Int
+    ) -> CBv2PromptLookupProposal?? {
         guard let cached = plannedLookup,
             cached.id == id, cached.tokensCount == tokensCount,
             cached.carryToken == carryToken
         else { return nil }
         if let proposal = cached.proposal {
-            guard proposal.count == k else { return nil }
+            guard proposal.tokens.count == k else { return nil }
             plannedLookup = nil
             return .some(proposal)
         }
-        guard k >= cached.minK else { return nil }
+        guard k >= cached.minK && k <= cached.maxK else { return nil }
         plannedLookup = nil
         return .some(nil)
     }
@@ -947,25 +959,25 @@ final class CBv2MTPRoundDriver {
             && usesRequestStatefulDrafter && config.fixedDraftTokens == nil
     }
 
-    /// Opt-in zero-sync fast-adapting cost-curve depth selector. Operates when
-    /// `usesMarginalPolicy` is off (so the certified verify head stays enabled
-    /// and zero `cbv2TopTwoRows` host syncs occur) and `maxDraftTokens >= 2`.
-    // Single-row DSpark with a declared maximum of three drafts. A zero
-    // threshold holds learned proposals at two. Long exact history lookups
-    // remain eligible for their separate extension. Negative disables
-    // this policy, restoring the declared depth or the existing adaptive mode.
+    /// Single-row DSpark uses Beta-EWMA by default. A nonnegative override
+    /// selects the streak policy, with zero holding learned drafts at two.
+    /// Prompt lookup has its own depth limit.
     private static let burstThreshold: Int = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_BURST_STREAK"]
-        return raw.flatMap(Int.init) ?? 3
+        guard let threshold = raw.flatMap(Int.init), threshold >= 0 else { return -1 }
+        return threshold
     }()
 
-    var usesBurstDepth: Bool {
-        Self.burstThreshold >= 0 && CBv2MTPFastAdaptiveConfig.envAdaptiveDepth == nil
-            && config.fixedDraftTokens == 3 && config.maxDraftTokens == 3
+    private var isInkling2BurstConfiguration: Bool {
+        config.fixedDraftTokens == 3 && config.maxDraftTokens == 3
             && config.maxSpeculativeBatch == 1 && config.acceptance == .exact
             && config.verificationMode == .rectangularExact
             && usesRequestStatefulDrafter && drafter is any CBv2MTPExternalDraftBypassing
-            && EngineLoopV2.mtpLookupExtendK <= 3
+    }
+
+    var usesBurstDepth: Bool {
+        isInkling2BurstConfiguration && Self.burstThreshold >= 0
+            && CBv2MTPFastAdaptiveConfig.envAdaptiveDepth != true
     }
 
     private static func burstDepth(_ run: Int) -> Int {
@@ -979,7 +991,9 @@ final class CBv2MTPRoundDriver {
     var usesFastAdaptiveDepth: Bool {
         if usesBurstDepth { return true }
         return usesRequestStatefulDrafter && !usesMarginalPolicy
-            && CBv2MTPFastAdaptiveConfig.effectiveEnabled(maxDraftTokens: config.maxDraftTokens)
+            && CBv2MTPFastAdaptiveConfig.effectiveEnabled(
+                maxDraftTokens: config.maxDraftTokens,
+                forceBeta: Self.burstThreshold < 0 && isInkling2BurstConfiguration)
     }
 
     func fastAdaptiveDepth(
@@ -995,7 +1009,7 @@ final class CBv2MTPRoundDriver {
             let cap = fastAdaptiveStates[id]?.burstPlan ?? 2
             return max(0, min(cap, offeredDepth, verificationLimit, remainingTokens - 1))
         }
-        let state = fastAdaptiveStates[id] ?? CBv2MTPFastAdaptiveRequestState()
+        let state = fastAdaptiveStates[id] ?? .initial
         return state.selectDepthSingleRow(
             offeredDepth: min(offeredDepth, config.maxDraftTokens),
             remainingTokens: remainingTokens,
@@ -1019,7 +1033,7 @@ final class CBv2MTPRoundDriver {
                 verificationLimit: verificationLimit)
         }
         return CBv2MTPFastAdaptiveRequestState.selectDepth(
-            states: rows.map { fastAdaptiveStates[$0.id] ?? CBv2MTPFastAdaptiveRequestState() },
+            states: rows.map { fastAdaptiveStates[$0.id] ?? .initial },
             offeredDepth: cap,
             remainingTokens: rows.map(\.remainingTokens),
             verificationLimit: verificationLimit)
@@ -1029,11 +1043,12 @@ final class CBv2MTPRoundDriver {
         id: CBv2RequestID,
         draftedDepth: Int,
         acceptedDepth: Int,
-        endedByTruncation: Bool
+        endedByTruncation: Bool,
+        lookupHit: Bool
     ) {
         guard usesFastAdaptiveDepth else { return }
-        var state = fastAdaptiveStates[id] ?? CBv2MTPFastAdaptiveRequestState()
         if usesBurstDepth {
+            var state = fastAdaptiveStates[id] ?? .initial
             // The next draft is already in flight. On a miss consume only
             // its first two proposals. Never add a row the draft did not make.
             let full = !endedByTruncation && draftedDepth >= 2 && acceptedDepth == draftedDepth
@@ -1042,11 +1057,11 @@ final class CBv2MTPRoundDriver {
             fastAdaptiveStates[id] = state
             return
         }
-        state.observe(
+        guard !lookupHit else { return }
+        fastAdaptiveStates[id, default: .initial].observe(
             drafted: draftedDepth,
             accepted: acceptedDepth,
             endedByTruncation: endedByTruncation)
-        fastAdaptiveStates[id] = state
     }
 
     var shouldApplyMarginalPolicyToPlan: Bool {

@@ -84,6 +84,9 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
     static let earlyContextSubmitEnabled = environmentSwitchDefaultOn(
         "DARKBLOOM_INKLING2_DSPARK_EARLY_CTX")
 
+    private static let reuseKVOnTransition =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_REUSE_KV_ON_TRANSITION"] != "0"
+
     /// Submit the round's context writes, block forward and base-logit bounds
     /// before building the Markov chain, so the GPU starts them while the host
     /// builds the rest. Values are unchanged; only submission order moves.
@@ -370,19 +373,21 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                                 if let bi = fs.blockInit { toEval.append(contentsOf: [bi.h, bi.residual]) }
                                 eval(toEval)
                                 if CBv2PrewarmAll.enabled, (kWarm == 2 || kWarm == 3) {
+                                    let exact = Self.reuseKVOnTransition && c.draftTokens >= 3
+                                        && model.canUseExactFusedSpec3
                                     // Speculated rounds pass the sibling flag directly (HAS_SIB variant).
                                     let fsS = model.fusedSpecPreambleAndContextKV(
                                         targets: MLXArray.zeros([1, kWarm + 1], dtype: .int32),
                                         drafts: MLXArray.zeros([1, kWarm], dtype: .int32),
                                         features: MLXArray.zeros([kWarm + 1, c.featureWidth], dtype: .bfloat16),
                                         start: 0, slots: (0, 0, 0), kBufs: wk, vBufs: wv, depth: kWarm,
-                                        embedParams: ep, siblingFlag: MLXArray([Int32(0)]))
+                                        embedParams: ep, siblingFlag: MLXArray([Int32(0)]), exactContext: exact)
                                     var e2 = [fsS.seedToken, fsS.position, fsS.markovFeat] + fsS.metas
                                     if let bi = fsS.blockInit { e2.append(contentsOf: [bi.h, bi.residual]) }
                                     eval(e2)
                                     if Self.earlyContextEnabled {
                                         let x = MLXArray.zeros([kWarm + 1, c.featureWidth], dtype: .bfloat16)
-                                        if let kv = model.earlyContextProjection(x, k: kWarm) {
+                                        if let kv = model.earlyContextProjection(x, k: kWarm, exact: exact) {
                                             for sibling in [nil, MLXArray([Int32(0)])] {
                                                 let early = model.fusedSpecPreambleAndContextKV(
                                                     targets: MLXArray.zeros([1, kWarm + 1], dtype: .int32),
@@ -665,6 +670,13 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         var rowCount: MLXArray?
         var siblingFlag: MLXArray?
 
+        struct TransitionKV {
+            let storage: ObjectIdentifier
+            let basePositions: [Int]
+            let writes: [MLXArray]
+            let requiresFullAcceptance: Bool
+        }
+
         struct Speculation {
             let verifyDepth: Int
             let blockDepth: Int
@@ -676,7 +688,9 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             let projectedKV: [(keys: MLXArray, values: MLXArray)]?
             let nextContiguousKeys: [MLXArray]?
             let nextContiguousValues: [MLXArray]?
+            var transitionKV: TransitionKV?
             var confirmedAccepted: Int? = nil
+            var confirmedSiblingWin: Bool?
             /// Built behind a lookup verify under `CBv2MTPLookupSpeculation`: a drafter
             /// round of the same depth may take it; a lookup round never adopts it.
             var afterLookup = false
@@ -1084,6 +1098,8 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                 return drafted
             }
         }
+        let transitionWrites = selection == nil && !benchmarkNullDrafts
+            ? singleState.flatMap { adoptTransitionKV($0, depth: depth) } : nil
         for s in states { s.speculation = nil; s.rowCount = nil; s.siblingFlag = nil }
         if benchmarkNullDrafts {
             // No context writes, block forward or Markov chain: drafter cost zero.
@@ -1097,7 +1113,10 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         }
         let rawSeeds = batch == 1 ? tokens[0] : concatenated(tokens, axis: 0)
         let seeds = rawSeeds.dtype == .int32 ? rawSeeds : rawSeeds.asType(.int32)
-        let anchors = target.dsparkNormedEmbedding(seeds).reshaped(batch, c.hiddenSize)
+        var anchors = target.dsparkNormedEmbedding(seeds).reshaped(batch, c.hiddenSize)
+        if let transitionWrites, !transitionWrites.isEmpty {
+            anchors = depends(input: anchors, dependencies: transitionWrites)
+        }
         let maskRows: MLXArray
         if let s = singleState {
             precondition(
@@ -1279,6 +1298,33 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         return result
     }
 
+    /// Commits only the accepted prefix. The regular draft path builds the new width.
+    private func adoptTransitionKV(_ s: State, depth: Int) -> [MLXArray]? {
+        guard Self.reuseKVOnTransition,
+            let spec = s.speculation, let origin = spec.transitionKV,
+            (spec.blockDepth == 2 && depth == 3) || (spec.blockDepth == 3 && depth == 2),
+            let accepted = spec.confirmedAccepted, (0 ... spec.verifyDepth).contains(accepted),
+            spec.confirmedSiblingWin != true, !spec.sibAware || spec.confirmedSiblingWin == false,
+            !origin.requiresFullAcceptance || accepted == spec.verifyDepth,
+            s.stagedInputCount == 0, !s.stagedSeedPending, !s.seedWritten,
+            s.restored == nil, s.pendingRows == accepted,
+            let contiguous = s.contiguous, ObjectIdentifier(contiguous) == origin.storage,
+            contiguous.written == spec.startWritten, contiguous.basePositions == origin.basePositions,
+            let keys = spec.nextContiguousKeys, let values = spec.nextContiguousValues
+        else { return nil }
+        let count = accepted + 1
+        let end = spec.startWritten + count
+        guard end == s.committedInputCount, end <= contiguous.maximumSequenceLength else { return nil }
+
+        // The writes used the existing physical slots. contextSlices clips
+        // local layers to the sliding window using the new absolute end.
+        contiguous.installSpeculated(keys: keys, values: values, advanceBy: count)
+        s.pending.removeAll(keepingCapacity: true)
+        s.seedWritten = true // prepareRoundContext must skip the already committed carry row.
+        CBv2StepProfiler.record("v2.mtp.draft.transition_kv", seconds: 0)
+        return origin.writes
+    }
+
     /// Right-pads per-row context K/V to one length and masks the padding.
     static func padded(_ rows: [(keys: MLXArray, values: MLXArray)], block: Int) -> (
         keys: MLXArray, values: MLXArray, mask: MLXArray?
@@ -1433,7 +1479,13 @@ extension Inkling2DSparkDrafter: CBv2MTPEarlyProjecting {
             let slot = contiguous.written - contiguous.basePositions[layer]
             guard slot >= 0, slot + k + 1 <= contiguous.keys[layer].dim(2) else { return nil }
         }
-        return model.earlyContextProjection(hidden, k: k)
+        return model.earlyContextProjection(
+            hidden, k: k, exact: canReuseContextAfterWidthChange(s, verifyDepth: k))
+    }
+
+    private func canReuseContextAfterWidthChange(_ s: State, verifyDepth: Int) -> Bool {
+        Self.reuseKVOnTransition && draftLimit >= 3 && (verifyDepth == 2 || verifyDepth == 3)
+            && s.stagedInputCount == verifyDepth && !s.stagedSeedPending
     }
 
     public func speculateNextRound(
@@ -1458,6 +1510,8 @@ extension Inkling2DSparkDrafter: CBv2MTPEarlyProjecting {
             ? targetHidden.reshaped(n, c.featureWidth)
             : targetHidden.squeezed(axis: 0)[0 ..< n, 0...]
         let depth = min(max(draftDepth, 1), draftLimit)
+        let exactContext = canReuseContextAfterWidthChange(s, verifyDepth: k) && model.canUseExactFusedSpec3
+        let mayTransition = Self.reuseKVOnTransition && draftLimit >= 3 && (depth == 2 || depth == 3)
 
         var nextRowCount: MLXArray?
         var nextSiblingFlag: MLXArray?
@@ -1530,12 +1584,10 @@ extension Inkling2DSparkDrafter: CBv2MTPEarlyProjecting {
                     s, contiguous: contiguous, targets: targets, drafts: drafts,
                     features: features, targetHidden: targetHidden, k: k, depth: depth,
                     finishDraft: finishDraft, rowCount: { nextRowCount },
-                    siblingFlag: { nextSiblingFlag })
+                    siblingFlag: { nextSiblingFlag }, mayTransition: mayTransition)
             }
             if model.canUseFusedSpec3 && c.numHiddenLayers == 3 && features.dtype == .bfloat16 {
-                let curSib = ((k == 2 || (k == 3 && Inkling2SiblingVerify.k3Enabled))
-                    && Inkling2SiblingVerify.enabled && Inkling2Kernels.fusedLayerActive)
-                    ? s.siblingFlag : nil
+                let curSib = CBv2MTPSiblingVerifyFlag.current?.array
                 let s0 = start - contiguous.basePositions[0], s1 = start - contiguous.basePositions[1], s2 = start - contiguous.basePositions[2]
                 let kBufs = contiguous.keys, vBufs = contiguous.values
                 let ep = target.dsparkEmbeddingParameters
@@ -1543,7 +1595,7 @@ extension Inkling2DSparkDrafter: CBv2MTPEarlyProjecting {
                     targets: targets, drafts: drafts, features: features,
                     start: start, slots: (s0, s1, s2), kBufs: kBufs, vBufs: vBufs, depth: k,
                     embedParams: ep,
-                    siblingFlag: curSib, earlyContext: earlyContext)
+                    siblingFlag: curSib, earlyContext: earlyContext, exactContext: exactContext)
                 let anchor = fused.blockInit?.residual ?? target.dsparkNormedEmbedding(fused.seedToken).reshaped(1, c.hiddenSize)
                 let contexts = [(kBufs[0], vBufs[0], 0, s0 + 1), (kBufs[1], vBufs[1], 0, s1 + 1), (kBufs[2], vBufs[2], 0, s2 + 1)]
                 let rows = model.blockHiddenContiguous(
@@ -1554,7 +1606,10 @@ extension Inkling2DSparkDrafter: CBv2MTPEarlyProjecting {
                 s.speculation = State.Speculation(
                     verifyDepth: k, blockDepth: depth, startWritten: start, ids: ids,
                     rowCount: nextRowCount, siblingFlag: nextSiblingFlag, sibAware: curSib != nil,
-                    projectedKV: nil, nextContiguousKeys: kBufs, nextContiguousValues: vBufs)
+                    projectedKV: nil, nextContiguousKeys: kBufs, nextContiguousValues: vBufs,
+                    transitionKV: mayTransition && exactContext ? .init(
+                        storage: ObjectIdentifier(contiguous), basePositions: contiguous.basePositions,
+                        writes: fused.metas, requiresFullAcceptance: false) : nil)
                 var roots: [MLXArray] = [ids]
                 roots.append(contentsOf: fused.metas)
                 if let nextRowCount { roots.append(nextRowCount) }
@@ -1589,7 +1644,10 @@ extension Inkling2DSparkDrafter: CBv2MTPEarlyProjecting {
             s.speculation = State.Speculation(
                 verifyDepth: k, blockDepth: depth, startWritten: start, ids: ids, rowCount: nextRowCount,
                 siblingFlag: nextSiblingFlag, sibAware: false,
-                projectedKV: nil, nextContiguousKeys: nextKeys, nextContiguousValues: nextValues)
+                projectedKV: nil, nextContiguousKeys: nextKeys, nextContiguousValues: nextValues,
+                transitionKV: mayTransition && !s.stagedSeedPending ? .init(
+                    storage: ObjectIdentifier(contiguous), basePositions: contiguous.basePositions,
+                    writes: [], requiresFullAcceptance: true) : nil)
             var roots: [MLXArray] = [ids]
             roots.append(contentsOf: nextKeys)
             roots.append(contentsOf: nextValues)
@@ -1652,7 +1710,7 @@ extension Inkling2DSparkDrafter: CBv2MTPEarlyProjecting {
         _ s: State, contiguous: ContiguousState, targets: MLXArray, drafts: MLXArray,
         features: MLXArray, targetHidden: MLXArray, k: Int, depth: Int,
         finishDraft: (MLXArray, MLXArray, MLXArray) -> MLXArray,
-        rowCount: () -> MLXArray?, siblingFlag: () -> MLXArray?
+        rowCount: () -> MLXArray?, siblingFlag: () -> MLXArray?, mayTransition: Bool
     ) -> [MLXArray] {
         let c = configuration
         let start = contiguous.written
@@ -1706,7 +1764,10 @@ extension Inkling2DSparkDrafter: CBv2MTPEarlyProjecting {
         var spec = State.Speculation(
             verifyDepth: k, blockDepth: depth, startWritten: start, ids: ids,
             rowCount: rowCount(), siblingFlag: siblingFlag(), sibAware: false,
-            projectedKV: nil, nextContiguousKeys: nextKeys, nextContiguousValues: nextValues)
+            projectedKV: nil, nextContiguousKeys: nextKeys, nextContiguousValues: nextValues,
+            transitionKV: mayTransition ? .init(
+                storage: ObjectIdentifier(contiguous), basePositions: contiguous.basePositions,
+                writes: [], requiresFullAcceptance: true) : nil)
         spec.afterLookup = true
         s.speculation = spec
         var roots: [MLXArray] = [ids]
@@ -1720,6 +1781,24 @@ extension Inkling2DSparkDrafter: CBv2MTPEarlyProjecting {
     public func confirmSpeculation(
         acceptedDrafts: Int, carryTokenIsTarget: Bool, requestState: any CBv2MTPRequestState
     ) {
+        confirmSpeculation(
+            acceptedDrafts: acceptedDrafts, carryTokenIsTarget: carryTokenIsTarget,
+            confirmedSiblingWin: nil, requestState: requestState)
+    }
+
+    public func confirmSpeculation(
+        acceptedDrafts: Int, carryTokenIsTarget: Bool, siblingWon: Bool,
+        requestState: any CBv2MTPRequestState
+    ) {
+        confirmSpeculation(
+            acceptedDrafts: acceptedDrafts, carryTokenIsTarget: carryTokenIsTarget,
+            confirmedSiblingWin: siblingWon, requestState: requestState)
+    }
+
+    private func confirmSpeculation(
+        acceptedDrafts: Int, carryTokenIsTarget: Bool, confirmedSiblingWin: Bool?,
+        requestState: any CBv2MTPRequestState
+    ) {
         guard let s = requestState as? State, s.owner == ObjectIdentifier(self), !s.released,
             var spec = s.speculation, spec.confirmedAccepted == nil,
             carryTokenIsTarget, (0 ... spec.verifyDepth).contains(acceptedDrafts)
@@ -1728,6 +1807,7 @@ extension Inkling2DSparkDrafter: CBv2MTPEarlyProjecting {
             return
         }
         spec.confirmedAccepted = acceptedDrafts
+        spec.confirmedSiblingWin = confirmedSiblingWin
         s.speculation = spec
     }
 

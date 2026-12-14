@@ -5990,9 +5990,15 @@ public final class Inkling2DSparkModel: Module {
             && featureNormAll != nil && kNormCtxAll != nil
     }
 
+    /// The per-layer flush uses the same tiled Q6/Q8 reduction for a short accepted prefix.
+    var canUseExactFusedSpec3: Bool {
+        canUseFusedSpec3 && (kvCtxAllKind == 7 || kvCtxAllKind == 9)
+            && 2 * configuration.numKeyValueHeads * configuration.headDim < 8192
+    }
+
     /// Lazy read-only projection for a 3- or 4-row verification. The final
     /// target features are available before the certified head picks a token.
-    func earlyContextProjection(_ features: MLXArray, k: Int) -> MLXArray? {
+    func earlyContextProjection(_ features: MLXArray, k: Int, exact: Bool = false) -> MLXArray? {
         let c = configuration
         let n = k + 1
         guard (k == 2 || k == 3), canUseFusedSpec3, canUseFusedContiguousSDPA,
@@ -6014,18 +6020,23 @@ public final class Inkling2DSparkModel: Module {
         // Expose the writer's [layer, row, K/V head, channel] view at the
         // graph boundary. With MLX's reverse breadth-first evaluation, this
         // queues the packed GEMM earlier relative to the final token kernel.
-        return projectContextRows(mixed, n: n).reshaped(3, n, 2 * c.numKeyValueHeads, c.headDim)
+        return projectContextRows(mixed, n: n, exact: exact).reshaped(3, n, 2 * c.numKeyValueHeads, c.headDim)
     }
 
-    /// Identical packed GEMM for the ordinary and early context paths.
-    private func projectContextRows(_ mixed: MLXArray, n: Int) -> MLXArray {
+    /// Use the per-layer flush's split-K and tile layout when the next width may reuse these rows.
+    private func projectContextRows(_ mixed: MLXArray, n: Int, exact: Bool) -> MLXArray {
         let c = configuration
         let kvOutCols = 2 * c.numKeyValueHeads * c.headDim
+        let useFlushLayout = exact && canUseExactFusedSpec3 && n < 32 && kvOutCols < 4096
+        let nsg = useFlushLayout ? 1 : 2
+        let sk = useFlushLayout ? (c.hiddenSize >= 4096 ? 8 : (c.hiddenSize >= 2048 ? 4 : 2)) : 2
+        let threads = 32 * sk * nsg
+        let groups = (kvOutCols + 8 * nsg - 1) / (8 * nsg)
+        let mTiles = (n + 7) / 8
+        let layout = (nsg << 4) | sk
         let kvAll: MLXArray
         if kvCtxAllKind == 7 {
-            let nsg = 2, sk = 2, threads = 32 * sk * nsg
-            let groups = (kvOutCols + 8 * nsg - 1) / (8 * nsg), mTiles = (n + 7) / 8
-            kvAll = Self.runCached(27, n, c.hiddenSize, kvOutCols, 2, [
+            kvAll = Self.runCached(27, n, c.hiddenSize, kvOutCols, layout, [
                 mixed, kvCtxAllWeight!, kvCtxAllScales!,
             ]) {
                 Self.symQ6GemmKernel.prepare(
@@ -6037,9 +6048,7 @@ public final class Inkling2DSparkModel: Module {
                     outputShapes: [[3, n, kvOutCols]], outputDTypes: [.bfloat16])
             }[0]
         } else {
-            let nsg = 2, sk = 2, threads = 32 * sk * nsg
-            let groups = (kvOutCols + 8 * nsg - 1) / (8 * nsg), mTiles = (n + 7) / 8
-            kvAll = Self.runCached(21, n, c.hiddenSize, kvOutCols, 2, [
+            kvAll = Self.runCached(21, n, c.hiddenSize, kvOutCols, layout, [
                 mixed, kvCtxAllWeight!, kvCtxAllScales!,
             ]) {
                 Self.symQ8GemmKernel.prepare(
@@ -6060,7 +6069,7 @@ public final class Inkling2DSparkModel: Module {
         targets: MLXArray, drafts: MLXArray, features: MLXArray,
         start: Int, slots: (Int, Int, Int), kBufs: [MLXArray], vBufs: [MLXArray], depth k: Int,
         embedParams: (weight: MLXArray, normWeight: MLXArray, eps: Float)? = nil,
-        siblingFlag: MLXArray? = nil, earlyContext: MLXArray? = nil
+        siblingFlag: MLXArray? = nil, earlyContext: MLXArray? = nil, exactContext: Bool = false
     ) -> (
         seedToken: MLXArray, position: MLXArray, metas: [MLXArray], markovFeat: MLXArray,
         blockInit: (h: MLXArray, residual: MLXArray)?
@@ -6140,7 +6149,7 @@ public final class Inkling2DSparkModel: Module {
             }
             blockInit = nil
         }
-        let kvAll = projected ?? projectContextRows(pre[0], n: n)
+        let kvAll = projected ?? projectContextRows(pre[0], n: n, exact: exactContext)
         let half = c.headDim / 2, totalH = 2 * c.numKeyValueHeads
         let mOut = Self.runCached(early ? 322 : 22, n, c.numKeyValueHeads, c.headDim, eb, [
             kvAll, kNormCtxAll!, ropeFrequencies!, params, pre[4], pre[5], pre[6],

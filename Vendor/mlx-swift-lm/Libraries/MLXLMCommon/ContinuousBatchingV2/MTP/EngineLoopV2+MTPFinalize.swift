@@ -204,6 +204,33 @@ extension EngineLoopV2 {
         return true
     }
 
+    private func mtpObserveFastAdaptiveAcceptance(
+        driver: CBv2MTPRoundDriver, id: CBv2RequestID,
+        drafted: Int, accepted: Int, confirmed: Int, siblingAt: Int?,
+        siblingWon: Bool, packet: [Int32], draftOffset: Int, lookupHit: Bool
+    ) {
+        var linearAccepted = accepted
+        var truncated = confirmed <= accepted && confirmed < drafted
+        if CBv2MTPFastAdaptiveConfig.cleanObsEnabled, !driver.usesBurstDepth {
+            let linearDepth = siblingAt == nil ? drafted : drafted - 1
+            if siblingWon, let siblingAt {
+                // A winning alternate is evidence that the primary draft at the fork failed.
+                // Keep the accepted chain before it, including d0 for a depth-1 fork.
+                linearAccepted = siblingAt - 1
+                truncated = confirmed <= linearAccepted
+            } else if accepted < linearDepth {
+                // The row-limited packet uses -2 for a draft that was never verified.
+                truncated = truncated || packet[draftOffset + accepted] == -2
+            } else if linearDepth < drafted {
+                // The last slot is an alternate branch, so there is no next chain observation.
+                truncated = true
+            }
+        }
+        driver.observeFastAdaptiveAcceptance(
+            id: id, draftedDepth: drafted, acceptedDepth: min(linearAccepted, confirmed),
+            endedByTruncation: truncated, lookupHit: lookupHit)
+    }
+
     /// Runs at the step's existing host-sync boundary after ordinary sampled
     /// rows finalize and before deferred KV releases.
     /// Returns `true` when non-critical post-finalize bookkeeping was deferred
@@ -445,12 +472,10 @@ extension EngineLoopV2 {
                 }
                 if canFastCommit {
                     let observedAccepted = min(accepted, confirmed)
-                    let rejectionObserved = accepted < k && confirmed > accepted
-                    let acceptanceTruncated =
-                        !rejectionObserved && confirmed <= accepted && confirmed < k
-                    mtp.observeFastAdaptiveAcceptance(
-                        id: id, draftedDepth: k, acceptedDepth: observedAccepted,
-                        endedByTruncation: acceptanceTruncated)
+                    mtpObserveFastAdaptiveAcceptance(
+                        driver: mtp, id: id, drafted: k, accepted: accepted, confirmed: confirmed,
+                        siblingAt: isSiblingRound ? siblingAt : nil, siblingWon: siblingBranch2,
+                        packet: host, draftOffset: 0, lookupHit: verify.lookupHit)
                     let committedDraftCount = min(accepted, max(0, confirmed - 1))
                     let hiddenColumn =
                         (siblingBranch2 && confirmed == siblingAt + 1)
@@ -480,7 +505,7 @@ extension EngineLoopV2 {
                         if matchesDeviceExact {
                             speculator.confirmSpeculation(
                                 acceptedDrafts: accepted, carryTokenIsTarget: true,
-                                requestState: state)
+                                siblingWon: siblingBranch2, requestState: state)
                             speculationConfirmed = true
                         } else {
                             speculator.dropSpeculation(requestState: state)
@@ -1025,7 +1050,7 @@ extension EngineLoopV2 {
                         if matchesDeviceExact {
                             speculator.confirmSpeculation(
                                 acceptedDrafts: acc, carryTokenIsTarget: true,
-                                requestState: row.state)
+                                siblingWon: outcome.siblingBranch2, requestState: row.state)
                         } else {
                             speculator.dropSpeculation(requestState: row.state)
                         }
@@ -1035,11 +1060,11 @@ extension EngineLoopV2 {
                 if mtp.usesFastAdaptiveDepth {
                     for outcome in outcomes {
                         let emittedCount = perRowWidth ? outcome.naturalEmitted : commonEmitted
-                        let obs = min(outcome.accepted, emittedCount)
-                        let rej = outcome.accepted < k && emittedCount > outcome.accepted
-                        mtp.observeFastAdaptiveAcceptance(
-                            id: outcome.metadata.id, draftedDepth: k, acceptedDepth: obs,
-                            endedByTruncation: !rej && emittedCount <= outcome.accepted && emittedCount < k)
+                        mtpObserveFastAdaptiveAcceptance(
+                            driver: mtp, id: outcome.metadata.id, drafted: k,
+                            accepted: outcome.accepted, confirmed: emittedCount,
+                            siblingAt: isSiblingRound ? siblingAt : nil, siblingWon: outcome.siblingBranch2,
+                            packet: host, draftOffset: outcome.batchIndex * k, lookupHit: verify.lookupHit)
                     }
                     fastAdaptiveObserved = true
                 }
@@ -1355,11 +1380,10 @@ extension EngineLoopV2 {
                 rejectionObserved: rejectionObserved,
                 endedByTruncation: acceptanceTruncated)
             if !fastAdaptiveObserved {
-                mtp.observeFastAdaptiveAcceptance(
-                    id: id,
-                    draftedDepth: k,
-                    acceptedDepth: observedAccepted,
-                    endedByTruncation: acceptanceTruncated)
+                mtpObserveFastAdaptiveAcceptance(
+                    driver: mtp, id: id, drafted: k, accepted: accepted, confirmed: confirmed,
+                    siblingAt: isSiblingRound ? siblingAt : nil, siblingWon: outcome.siblingBranch2,
+                    packet: host, draftOffset: batchIndex * k, lookupHit: verify.lookupHit)
             }
 
             if let finishReason {
@@ -1410,7 +1434,7 @@ extension EngineLoopV2 {
                     if matchesDeviceExact {
                         speculator.confirmSpeculation(
                             acceptedDrafts: accepted, carryTokenIsTarget: true,
-                            requestState: state)
+                            siblingWon: outcome.siblingBranch2, requestState: state)
                     } else {
                         speculator.dropSpeculation(requestState: state)
                     }
@@ -1471,8 +1495,10 @@ extension EngineLoopV2 {
         _ verify: CBv2MTPRoundInFlight.Verify, driver mtp: CBv2MTPRoundDriver,
         earlyContext: MLXArray?
     ) {
+        let exactAfterLookup = verify.skippedDrafter && Self.mtpLookupSpecMode == 2
         guard Self.mtpPostVerifySpeculationEnabled,
             !(verify.skippedDrafter && Self.mtpLookupSkipDSparkEnabled) || Self.mtpLookupSpecEnabled,
+            !(exactAfterLookup && Self.mtpLookupSkipMidspanSpecEnabled && verify.lookupContinues),
             nativeShutdownState == nil,
             verify.rows.count == 1,
             verify.k > 0,
@@ -1486,26 +1512,31 @@ extension EngineLoopV2 {
         let k = verify.k
         let draftTokens = verify.acceptancePacket[0 ..< k].reshaped([1, k])
         let targetTokens = verify.acceptancePacket[k ..< (2 * k + 1)].reshaped([1, k + 1])
-        let nextDraftDepth = mtp.usesBurstDepth
-            ? mtp.nextBurstDepth(for: verify.rows[0].id)
-            : (mtp.config.fixedDraftTokens ?? mtp.config.maxDraftTokens)
+        // An extended prompt lookup widens verification without changing the drafter's plan.
+        let nextDraftDepth: Int
+        if mtp.usesBurstDepth {
+            nextDraftDepth = mtp.nextBurstDepth(for: verify.rows[0].id)
+        } else if mtp.usesFastAdaptiveDepth {
+            nextDraftDepth = mtp.planDepth
+        } else {
+            nextDraftDepth = mtp.config.fixedDraftTokens ?? mtp.config.maxDraftTokens
+        }
         guard nextDraftDepth > 0 else { return }
-        let roots = CBv2MTPLookupSpeculation.$exactAfterLookup.withValue(
-            verify.skippedDrafter && Self.mtpLookupSpecMode == 2
-        ) {
-            if let earlyContext, let projector = speculator as? any CBv2MTPEarlyProjecting {
-                return projector.speculateNextRound(
+        let siblingFlag = verify.hasSiblingFlag
+            ? verify.acceptancePacket[(2 * k + 1) ..< (2 * k + 2)] : nil
+        let roots = CBv2MTPLookupSpeculation.$exactAfterLookup.withValue(exactAfterLookup) {
+            CBv2MTPSiblingVerifyFlag.$current.withValue(siblingFlag.map { .init($0) }) {
+                if let earlyContext, let projector = speculator as? any CBv2MTPEarlyProjecting {
+                    return projector.speculateNextRound(
+                        targetTokens: targetTokens, targetHidden: verify.lastHidden,
+                        draftTokens: draftTokens, depth: k, draftDepth: nextDraftDepth,
+                        requestState: state, earlyContext: earlyContext)
+                }
+                return speculator.speculateNextRound(
                     targetTokens: targetTokens, targetHidden: verify.lastHidden,
                     draftTokens: draftTokens, depth: k, draftDepth: nextDraftDepth,
-                    requestState: state, earlyContext: earlyContext)
+                    requestState: state)
             }
-            return speculator.speculateNextRound(
-                targetTokens: targetTokens,
-                targetHidden: verify.lastHidden,
-                draftTokens: draftTokens,
-                depth: k,
-                draftDepth: nextDraftDepth,
-                requestState: state)
         }
         guard !roots.isEmpty else { return }
         do {

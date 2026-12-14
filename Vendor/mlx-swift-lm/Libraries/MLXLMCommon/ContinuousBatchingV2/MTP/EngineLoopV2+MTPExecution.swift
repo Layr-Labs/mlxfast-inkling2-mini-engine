@@ -805,6 +805,12 @@ extension EngineLoopV2 {
     }()
     static var mtpLookupSpecEnabled: Bool { mtpLookupSpecMode > 0 }
 
+    static let mtpLookupSkipMidspanSpecEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_SKIP_MIDSPAN_SPEC"]?
+            .lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+
     static let mtpLookupSkipDSparkEnabled: Bool = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_SKIP_DSPARK"]?
             .lowercased()
@@ -824,7 +830,7 @@ extension EngineLoopV2 {
         {
             return max(0, legacy)
         }
-        return 4
+        return 8
     }()
     static let mtpLookupMaxN: Int = {
         guard mtpLookupMinN > 0 else { return 0 }
@@ -880,7 +886,7 @@ extension EngineLoopV2 {
         _ confirmed: [Int], carry: Int, minK: Int, maxK: Int,
         minN: Int = mtpLookupMinN, maxN: Int = mtpLookupMaxN,
         requestID: UInt64? = nil
-    ) -> [Int]? {
+    ) -> CBv2PromptLookupProposal? {
         guard mtpPromptLookupEnabled, minK > 0, maxK >= minK, minN > 0, maxN >= minN else {
             return nil
         }
@@ -953,14 +959,14 @@ extension EngineLoopV2 {
                     for i in 0 ..< take {
                         out.append(tokenAt(foundStart + n + i))
                     }
-                    return out
+                    return CBv2PromptLookupProposal(tokens: out, matchLen: n, remainingContinuation: avail - take)
                 }
             }
             return nil
         }
     }
 
-    static func mtpPromptLookup(_ confirmed: [Int], carry: Int, k: Int) -> [Int]? {
+    static func mtpPromptLookup(_ confirmed: [Int], carry: Int, k: Int) -> CBv2PromptLookupProposal? {
         mtpPromptLookup(confirmed, carry: carry, minK: k, maxK: k)
     }
 
@@ -1158,7 +1164,7 @@ extension EngineLoopV2 {
         var lookupHit = false
         var skippedDrafter = false
         var externalBypassRefused = false
-        var lookupProposal: [Int]?
+        var lookupProposal: CBv2PromptLookupProposal?
         if batch == 1, mtp.drafter is any CBv2MTPBatchedBlockDrafter,
             mtp.config.acceptance == .exact,
             verifyRows[0].rec.request.sampling.temperature < LogitsPipelineV2.greedyEpsilon,
@@ -1200,7 +1206,7 @@ extension EngineLoopV2 {
                     bypassedAssistant = true
                     lookupHit = true
                     skippedDrafter = true
-                    blockDraftIDs = MLXArray(proposal.map(Int32.init), [1, k])
+                    blockDraftIDs = MLXArray(proposal.tokens.map(Int32.init), [1, k])
                 } else {
                     externalBypassRefused = true
                 }
@@ -1356,7 +1362,7 @@ extension EngineLoopV2 {
         // Prompt lookup fallback when `PL_SKIP_DSPARK=0` (or non-bypassing block drafter):
         // replace the drafter's block with the lookup proposal; target still verifies every token.
         if !lookupHit, !externalBypassRefused, blockDraftIDs != nil, let proposal = lookupProposal {
-            blockDraftIDs = MLXArray(proposal.map(Int32.init), [1, k])
+            blockDraftIDs = MLXArray(proposal.tokens.map(Int32.init), [1, k])
             lookupHit = true
         }
         let draftIDs = blockDraftIDs ?? stacked(draftSteps, axis: 1)
@@ -1383,9 +1389,8 @@ extension EngineLoopV2 {
             let state = rowMetadata[0].assistantState,
             let provider = mtp.drafter as? any CBv2MTPVerificationRowLimitProvider
         {
-            let drafterLimit = provider.verificationRowLimit(for: state)
-            // The drafter's confidence says nothing about a lookup proposal.
-            rowLimit = lookupHit ? Self.mtpLookupRowLimit : drafterLimit
+            // A lookup must verify every proposed row.
+            rowLimit = lookupHit ? Self.mtpLookupRowLimit : provider.verificationRowLimit(for: state)
         } else {
             rowLimit = nil
         }
@@ -1481,7 +1486,9 @@ extension EngineLoopV2 {
         result.logprobs = target.logprobs
         result.diagnostics = target.diagnostics
         result.includesAssistantPrefill = skippedDrafter ? false : includesAssistantPrefill
+        result.lookupHit = lookupHit
         result.skippedDrafter = skippedDrafter
+        result.lookupContinues = lookupHit && lookupProposal?.lookupContinues == true
         result.hasSiblingFlag = hasSiblingFlag
         return result
     }
@@ -1497,14 +1504,14 @@ extension EngineLoopV2 {
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
     }()
 
-    /// Pre-warm target verify & certified-head Metal pipelines for `rows = baseDepth + 1` (when
-    /// `DARKBLOOM_INKLING2_WARM_VERIFY` is on) and `rows = EXTEND_K + 1` (when `PL_EXTEND_K > 0`)
-    /// once per process before timed decode begins.
+    /// Pre-warm the configured verify width, the adaptive W=3 width, and any
+    /// wider lookup width before timed decode begins.
     func warmExtendKVerifyWidthIfNeeded() {
         let extK =
             (Self.mtpPromptLookupEnabled && Self.mtpLookupSkipDSparkEnabled)
             ? Self.mtpLookupExtendK : 0
-        guard (extK > 0 || Self.mtpWarmVerifyEnabled),
+        let warmVerify = Self.mtpWarmVerifyEnabled || CBv2PrewarmAll.enabled
+        guard (extK > 0 || warmVerify),
             nativeShutdownState == nil,
             let mtp
         else { return }
@@ -1515,11 +1522,15 @@ extension EngineLoopV2 {
             let recSpec = recurrentModel.recurrentStateSpec
         else { return }
         var requestedDepths: [Int] = []
-        if Self.mtpWarmVerifyEnabled || (extK > baseDepth && mtp.drafter is any CBv2MTPExternalDraftBypassing) {
-            if mtp.usesBurstDepth { requestedDepths.append(2) }
+        if warmVerify || (extK > baseDepth && mtp.drafter is any CBv2MTPExternalDraftBypassing) {
             requestedDepths.append(baseDepth)
+            if mtp.usesFastAdaptiveDepth, baseDepth == 3 {
+                requestedDepths.append(contentsOf: CBv2PrewarmAll.adaptiveVerifyDepths.filter { $0 < baseDepth })
+            }
         }
         if extK > baseDepth, mtp.drafter is any CBv2MTPExternalDraftBypassing {
+            // Shorter suffix hits can use an intermediate W=3 or W=4 verify width.
+            requestedDepths.append(contentsOf: CBv2PrewarmAll.adaptiveVerifyDepths.filter { baseDepth < $0 && $0 < extK })
             requestedDepths.append(extK)
         }
         guard !requestedDepths.isEmpty else { return }
@@ -1553,9 +1564,9 @@ extension EngineLoopV2 {
             let rowLimit: MLXArray? =
                 (depth == 2 || depth == 3 || depth == 4) ? Self.mtpLookupRowLimit : nil
             let sibZero = MLXArray([Int32(0)])
-            // Two passes warm both router workspace slots (1 then 0), both empty and non-empty
-            // KV paged-attention paths, and both non-sibling and sibling-flag W=3/W=4 kernels.
-            for pass in 0 ..< 2 {
+            // Leave the first window as history. Warm both router slots with and without a fork flag.
+            let warmSibling = (depth == 2 || depth == 3) && supportsSibling
+            for pass in 0 ..< (warmSibling ? 4 : 2) {
                 guard let ev = try? recState.bind() else { break }
                 let savedOffsets = storageRows.map(\.absoluteOffset)
                 for row in storageRows { row.beginSpeculativeWrite() }
@@ -1569,8 +1580,7 @@ extension EngineLoopV2 {
                         greedy: Array(repeating: true, count: width),
                         temperature: nil, noise: nil)
                 }()
-                let siblingFlag: MLXArray? =
-                    (pass == 1 && (depth == 2 || depth == 3) && supportsSibling) ? sibZero : nil
+                let siblingFlag = warmSibling && (pass == 1 || pass == 2) ? sibZero : nil
                 let output = CBv2MTPSiblingVerifyFlag.$current.withValue(siblingFlag.map { .init($0) }) {
                     CBv2MTPVerificationRowLimit.$current.withValue(rowLimit.map { .init($0) }) {
                         CBv2CertifiedTokenRequest.$current.withValue(certified) {

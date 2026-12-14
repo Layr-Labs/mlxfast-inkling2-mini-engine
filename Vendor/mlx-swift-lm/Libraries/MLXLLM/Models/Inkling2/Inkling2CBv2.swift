@@ -105,11 +105,11 @@ enum Inkling2EarlySubmit {
     private static let d74Enabled =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_D7_4"] != "0"
     private static let requestedStride = env("DARKBLOOM_INKLING2_LAYER_SUBMIT")
-    static let verifyStride = max(0, requestedStride ?? (d74Enabled ? 6 : 4))
-    static let prefillStride = max(0, env("DARKBLOOM_INKLING2_LAYER_SUBMIT_PREFILL") ?? verifyStride)
+    static let verifyStride = max(0, requestedStride ?? (d74Enabled ? 2 : 4))
+    static let prefillStride = max(0, env("DARKBLOOM_INKLING2_LAYER_SUBMIT_PREFILL") ?? 6)
     static let serialStride = max(0, env("DARKBLOOM_INKLING2_LAYER_SUBMIT_SERIAL") ?? 0)
-    /// `DARKBLOOM_INKLING2_LAYER_SUBMIT_LATE=N`: verify stride after the midpoint flush (default `8`;
-    /// `0` keeps the uniform pre-midpoint stride, i.e. the `717fe705` fixed-6 schedule).
+    /// `DARKBLOOM_INKLING2_LAYER_SUBMIT_LATE=N` sets the verify stride after the midpoint flush (default `12`).
+    /// `0` uses the pre-midpoint stride throughout.
     private static let lateStride: Int? = {
         guard let v = env("DARKBLOOM_INKLING2_LAYER_SUBMIT_LATE") else { return 12 }
         return v > 0 ? v : nil

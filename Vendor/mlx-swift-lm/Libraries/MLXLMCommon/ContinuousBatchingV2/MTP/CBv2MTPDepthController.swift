@@ -978,13 +978,8 @@ enum CBv2MTPMarginalDepthPolicy {
 enum CBv2MTPFastAdaptiveConfig {
     static let maximumDepth = CBv2MTPRequestAcceptanceState.maximumDepth
 
-    /// Compile-time default switch. Kept `false` so fixed-depth A/B sweeps
-    /// (`k = 2...7`) remain bit-identical unless `INKLING2_ADAPTIVE_DEPTH=1`
-    /// is set or this constant is flipped to `true`.
-    static let defaultAdaptiveDepth = false
-
-    /// `INKLING2_ADAPTIVE_DEPTH` environment override (`1/true/yes/on` enables,
-    /// `0/false/no/off` disables, unset uses `defaultAdaptiveDepth`). Read once.
+    /// `INKLING2_ADAPTIVE_DEPTH` opts other configurations into Beta-EWMA
+    /// and can override an explicit streak threshold.
     static let envAdaptiveDepth: Bool? = {
         guard let raw = ProcessInfo.processInfo.environment["INKLING2_ADAPTIVE_DEPTH"] else {
             return nil
@@ -995,9 +990,8 @@ enum CBv2MTPFastAdaptiveConfig {
         return nil
     }()
 
-    static func effectiveEnabled(maxDraftTokens: Int) -> Bool {
-        guard maxDraftTokens >= 2 else { return false }
-        return envAdaptiveDepth ?? defaultAdaptiveDepth
+    static func effectiveEnabled(maxDraftTokens: Int, forceBeta: Bool) -> Bool {
+        maxDraftTokens >= 2 && (forceBeta || envAdaptiveDepth == true)
     }
 
     /// Lower bound on selected draft depth when output budget allows
@@ -1021,12 +1015,21 @@ enum CBv2MTPFastAdaptiveConfig {
         return value
     }()
 
-    /// Calibrated relative per-round wall cost `cost(k)` for `k = 1...7`
-    /// (index `k - 1`) on M5 Max Inkling 2 Mini (DSpark drafter + 48-visit MoE
-    /// verify window, normalized to `cost(1) = 1.0`).
-    /// Overridable via comma-separated `INKLING2_ADAPTIVE_COST_CURVE` (7 positive floats).
-    static let defaultCostCurve: [Double] = [1.00, 1.10, 1.21, 1.33, 1.46, 1.60, 1.75]
+    static let cleanObsEnabled = ProcessInfo.processInfo.environment["INKLING2_ADAPTIVE_CLEAN_OBS"] != "0"
 
+    /// Promotion requires three deep accepts by default (two in V12 mode).
+    /// `INKLING2_ADAPTIVE_MIN_STREAK` overrides this in `0...8`.
+    static let minStreak: Int = {
+        guard let raw = ProcessInfo.processInfo.environment["INKLING2_ADAPTIVE_MIN_STREAK"],
+            let value = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines))
+        else { return cleanObsEnabled ? 3 : 2 }
+        return max(0, min(value, 8))
+    }()
+
+    /// M5 Max DSpark + 48-visit MoE verify costs for `k = 1...7`, normalized at `k = 2`.
+    static let defaultCostCurve: [Double] = [1.00, 1.00, 1.15, 1.30, 1.46, 1.62, 1.78]
+
+    /// `INKLING2_ADAPTIVE_COST_CURVE` accepts seven comma-separated positive floats.
     static let costCurve: [Double] = {
         guard let raw = ProcessInfo.processInfo.environment["INKLING2_ADAPTIVE_COST_CURVE"] else {
             return defaultCostCurve
@@ -1044,9 +1047,8 @@ enum CBv2MTPFastAdaptiveConfig {
 /// Request-owned zero-sync fast-adapting Beta-EWMA estimator for conditional
 /// draft acceptance probabilities `p_j = P(accept pos j | accepted 1..<j)`.
 ///
-/// Updates strictly from each finalized round's `(drafted, naturalAccepted)`
-/// with zero extra host syncs, zero allocations on the hot path, and rapid
-/// 2-4 round adaptation across prose (peaks at d2-d3) and code (peaks at d5-d7).
+/// Uses the accepted prefix from finalized drafter rounds without an extra
+/// host sync. Lookup proposals supply no evidence about the drafter.
 struct CBv2MTPFastAdaptiveRequestState: Equatable {
     // The next draft starts before this round is resolved. Its prefix can
     // still be shortened when the current outcome is known.
@@ -1057,9 +1059,11 @@ struct CBv2MTPFastAdaptiveRequestState: Equatable {
     /// Exponential decay per observed round (half-life ~3.1 rounds).
     static let decay = 0.80
     /// Calibrated prior conditional acceptance probabilities for positions `1...7`.
-    /// With `defaultCostCurve`, Round 1 starts at `k = min(3, maxDepth)`.
-    static let priorMeans: [Double] = [0.80, 0.72, 0.64, 0.56, 0.50, 0.45, 0.40]
+    /// The initial expected tokens per unit cost are 2.094 at k=2 and 1.919 at k=3.
+    static let priorMeans: [Double] = [0.72, 0.52, 0.30, 0.25, 0.20, 0.15, 0.10]
+    static let initial = Self()
 
+    private var consecutiveDeepAccepts = 0
     private var alpha: [Double] = [Double](repeating: 0, count: maximumDepth)
     private var beta: [Double] = [Double](repeating: 0, count: maximumDepth)
 
@@ -1067,9 +1071,8 @@ struct CBv2MTPFastAdaptiveRequestState: Equatable {
     /// - Parameters:
     ///   - drafted: Actual draft depth `k` proposed by this round.
     ///   - accepted: Observed accepted draft count (`0...k`).
-    ///   - endedByTruncation: True when the committed prefix was cut short by
-    ///     `maxTokens`, a stop token, or batch common-width truncation before
-    ///     any rejection was observed.
+    ///   - endedByTruncation: True when the round supplies only an accepted
+    ///     prefix because of output limits or a shortened verification path.
     mutating func observe(drafted: Int, accepted: Int, endedByTruncation: Bool) {
         let k = min(max(drafted, 0), Self.maximumDepth)
         let a = min(max(accepted, 0), k)
@@ -1081,6 +1084,11 @@ struct CBv2MTPFastAdaptiveRequestState: Equatable {
         }
 
         if !endedByTruncation {
+            if k >= 2 || (CBv2MTPFastAdaptiveConfig.cleanObsEnabled && a < k) {
+                // A recent rejection of either of the first two drafts ends the burst.
+                let streakCap = max(2, CBv2MTPFastAdaptiveConfig.minStreak)
+                consecutiveDeepAccepts = a >= 2 ? min(consecutiveDeepAccepts + 1, streakCap) : 0
+            }
             if a < k {
                 // Observed rejection at position `a`: pull down `a` and decay
                 // deeper unobserved tail positions toward the prior so a
@@ -1093,12 +1101,23 @@ struct CBv2MTPFastAdaptiveRequestState: Equatable {
                         beta[tail] *= Self.decay
                     }
                 }
-            } else if a == k, k < Self.maximumDepth {
-                // Full acceptance at depth `k`: bounded optimistic evidence
-                // for the frontier position `k` so high-acceptance prompts ramp
-                // up smoothly (`3 -> 4 -> 5 -> 6 -> 7`) within 1-2 rounds/step.
-                alpha[k] = Self.decay * alpha[k] + 1.0
-                beta[k] = Self.decay * beta[k]
+            } else if k < Self.maximumDepth {
+                if !CBv2MTPFastAdaptiveConfig.cleanObsEnabled {
+                    // V12 credits the unverified frontier after a full acceptance.
+                    alpha[k] = Self.decay * alpha[k] + 1.0
+                    beta[k] = Self.decay * beta[k]
+                } else {
+                    // Age unobserved deeper outcomes so stale rejections expire on regime shifts.
+                    for tail in k ..< Self.maximumDepth {
+                        alpha[tail] *= Self.decay
+                        beta[tail] *= Self.decay
+                    }
+                }
+            }
+        } else if CBv2MTPFastAdaptiveConfig.cleanObsEnabled, a < Self.maximumDepth {
+            for tail in a ..< Self.maximumDepth {
+                alpha[tail] *= Self.decay
+                beta[tail] *= Self.decay
             }
         }
     }
@@ -1110,6 +1129,28 @@ struct CBv2MTPFastAdaptiveRequestState: Equatable {
         let total = priorStrength + alpha[position] + beta[position]
         guard total > 0 else { return Self.priorMeans[position] }
         return (priorA + alpha[position]) / total
+    }
+
+    @inline(__always)
+    private func selectionProbability(at position: Int, priorStrength: Double) -> Double {
+        guard position == 2, CBv2MTPFastAdaptiveConfig.cleanObsEnabled else {
+            return probability(at: position, priorStrength: priorStrength)
+        }
+        // Once tried, use prior-smoothed discounted outcomes until stale (<0.25).
+        let observedWeight = alpha[position] + beta[position]
+        if observedWeight >= 0.25 {
+            let smoothPrior = 1.0
+            return (Self.priorMeans[position] * smoothPrior + alpha[position]) / (smoothPrior + observedWeight)
+        }
+
+        // The streak gate allows an unobserved third draft to compete on cost.
+        return min(probability(at: 1, priorStrength: priorStrength), Self.priorMeans[position] + 0.30)
+    }
+
+    private static func depthWithoutStreak(lower: Int, upper: Int) -> Int {
+        if lower == 2, upper == 3 { return 2 }
+        if CBv2MTPFastAdaptiveConfig.cleanObsEnabled, lower <= 2, upper > 2 { return 2 }
+        return upper
     }
 
     /// Maximize `E[committed(k)] / cost(k)` over `k in lower...upper` where
@@ -1129,11 +1170,18 @@ struct CBv2MTPFastAdaptiveRequestState: Equatable {
             let shortestRemaining = remainingTokens.min(), shortestRemaining > 1
         else { return 0 }
 
-        let upper = min(
+        var upper = min(
             maximumDepth,
             min(offeredDepth, min(verificationLimit, min(shortestRemaining - 1, costCurve.count))))
         guard upper >= 1 else { return 0 }
         let lower = min(max(1, minDepth), upper)
+
+        let streakLimitedDepth = depthWithoutStreak(lower: lower, upper: upper)
+        if streakLimitedDepth < upper,
+            states.contains(where: { $0.consecutiveDeepAccepts < CBv2MTPFastAdaptiveConfig.minStreak })
+        {
+            upper = streakLimitedDepth
+        }
         if lower == upper { return lower }
 
         let rowCount = states.count
@@ -1145,7 +1193,7 @@ struct CBv2MTPFastAdaptiveRequestState: Equatable {
         for k in 1 ... upper {
             let pos = k - 1
             for row in 0 ..< rowCount {
-                reach[row] *= states[row].probability(at: pos, priorStrength: priorStrength)
+                reach[row] *= states[row].selectionProbability(at: pos, priorStrength: priorStrength)
                 expected += reach[row]
             }
             if k >= lower {
@@ -1171,11 +1219,15 @@ struct CBv2MTPFastAdaptiveRequestState: Equatable {
         priorStrength: Double = CBv2MTPFastAdaptiveConfig.priorStrength
     ) -> Int {
         guard offeredDepth > 0, verificationLimit > 0, remainingTokens > 1 else { return 0 }
-        let upper = min(
+        var upper = min(
             Self.maximumDepth,
             min(offeredDepth, min(verificationLimit, min(remainingTokens - 1, costCurve.count))))
         guard upper >= 1 else { return 0 }
         let lower = min(max(1, minDepth), upper)
+
+        if consecutiveDeepAccepts < CBv2MTPFastAdaptiveConfig.minStreak {
+            upper = Self.depthWithoutStreak(lower: lower, upper: upper)
+        }
         if lower == upper { return lower }
 
         var reach = 1.0
@@ -1185,7 +1237,7 @@ struct CBv2MTPFastAdaptiveRequestState: Equatable {
 
         for k in 1 ... upper {
             let pos = k - 1
-            reach *= probability(at: pos, priorStrength: priorStrength)
+            reach *= selectionProbability(at: pos, priorStrength: priorStrength)
             expected += reach
             if k >= lower {
                 let cost = costCurve[pos]

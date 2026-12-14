@@ -234,6 +234,8 @@ extension EngineLoopV2 {
                 if recordSkips { mtp.recordSkip("max_tokens") }
                 return .none
             }
+            // The adaptive plan keeps its base depth. Only this round's mark
+            // grows when lookup has a longer proposal and room to verify it.
             let extK = Self.mtpLookupExtendK
             if extK > depth,
                 Self.mtpPromptLookupEnabled,
@@ -260,9 +262,9 @@ extension EngineLoopV2 {
                     requestID: rec.id.raw)
                 mtp.storePlannedLookup(
                     id: rec.id, tokensCount: rec.tokens.count, carryToken: carry.token,
-                    minK: depth, proposal: proposal)
+                    minK: depth, maxK: extK, proposal: proposal)
                 if let proposal {
-                    return .round(k: proposal.count)
+                    return .round(k: proposal.tokens.count)
                 }
             }
             return .round(k: depth)

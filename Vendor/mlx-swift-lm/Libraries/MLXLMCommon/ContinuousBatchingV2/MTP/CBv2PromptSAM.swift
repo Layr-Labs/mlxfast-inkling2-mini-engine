@@ -27,11 +27,38 @@ public enum CBv2MTPSiblingVerifyFlag {
     @TaskLocal public static var current: Value? = nil
 }
 
+struct CBv2PromptLookupProposal {
+    private static let minSkipMatchN: Int = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_SKIP_MIN_N"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return raw.flatMap(Int.init).map { max(1, $0) } ?? 8
+    }()
+    private static let minSkipRemaining: Int = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_SKIP_MIN_REM"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return raw.flatMap(Int.init).map { max(1, min($0, 16)) } ?? 3
+    }()
+
+    let tokens: [Int]
+    let matchLen: Int
+    let remainingContinuation: Int
+    var isPeriodic = false
+
+    var lookupContinues: Bool {
+        isPeriodic || (matchLen >= Self.minSkipMatchN && remainingContinuation >= Self.minSkipRemaining)
+    }
+}
+
 /// Incremental per-request O(1) 4-gram & 8-gram Recency-Indexed Suffix Matcher.
 /// Lazily indexes 4-gram (`minN < 8`) and 8-gram (`minN >= 8`) endpoints into recency-ordered
 /// linked lists so any `minN >= 4` longest exact suffix match (`minN ... maxN`, tie-broken by
 /// most recent occurrence) is found with 100.000% exact recall vs full backward scan in O(1) time.
 final class CBv2PromptSuffixIndex {
+    private static let periodicEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_PERIODIC"]?.lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+
     private var lastOcc8: [UInt64: Int] = [:]
     private var prevOcc8: [Int] = []
     private var indexedCount8: Int = 0
@@ -160,11 +187,24 @@ final class CBv2PromptSuffixIndex {
         _ confirmed: [Int], carry: Int, minK: Int, maxK: Int,
         minN: Int, maxN: Int, extendMinN: Int,
         agreeMode: Int = 0, agreeMinUncheckedN: Int = 5
-    ) -> [Int]? {
+    ) -> CBv2PromptLookupProposal? {
+        guard minK > 0, maxK >= minK, minN >= 4, maxN >= minN else { return nil }
         let needsCarry = confirmed.last != carry
         let confirmedCount = confirmed.count
         let end = confirmedCount + (needsCarry ? 1 : 0)
-        guard end >= minN + minK + 1, minN >= 4, maxN >= minN else { return nil }
+        return exactLookup(
+            confirmed, carry: carry, end: end, minK: minK, maxK: maxK,
+            minN: minN, maxN: maxN, extendMinN: extendMinN,
+            agreeMode: agreeMode, agreeMinUncheckedN: agreeMinUncheckedN)
+            ?? periodicLookup(confirmed, carry: carry, end: end, take: maxK)
+    }
+
+    private func exactLookup(
+        _ confirmed: [Int], carry: Int, end: Int, minK: Int, maxK: Int,
+        minN: Int, maxN: Int, extendMinN: Int, agreeMode: Int, agreeMinUncheckedN: Int
+    ) -> CBv2PromptLookupProposal? {
+        guard end - minK > minN else { return nil }
+        let confirmedCount = confirmed.count
         let use8 = minN >= 8
         if use8 { sync8(confirmed) } else { sync4(confirmed) }
 
@@ -284,7 +324,39 @@ final class CBv2PromptSuffixIndex {
             for i in 0 ..< take {
                 out.append(tokenAt(bestEndPos + 1 + i))
             }
-            return out
+            return CBv2PromptLookupProposal(tokens: out, matchLen: bestLen, remainingContinuation: avail - take)
+        }
+    }
+
+    private func periodicLookup(
+        _ confirmed: [Int], carry: Int, end: Int, take: Int
+    ) -> CBv2PromptLookupProposal? {
+        guard Self.periodicEnabled, end >= 7 else { return nil }
+        let confirmedCount = confirmed.count
+        return confirmed.withUnsafeBufferPointer { buf in
+            @inline(__always)
+            func tokenAt(_ i: Int) -> Int {
+                i < confirmedCount ? buf[i] : carry
+            }
+
+            let last = tokenAt(end - 1)
+            // The comparison needs the preceding period plus max(6, 2 * period) tail tokens.
+            let maxPeriod = min(24, min(end - 6, end / 3))
+            for period in 1 ... maxPeriod where last == tokenAt(end - 1 - period) {
+                let need = max(6, 2 * period)
+                var matched = 1
+                while matched < need,
+                    tokenAt(end - 1 - matched) == tokenAt(end - 1 - matched - period)
+                {
+                    matched += 1
+                }
+                if matched == need {
+                    let tokens = (0 ..< take).map { tokenAt(end - period + $0 % period) }
+                    return CBv2PromptLookupProposal(
+                        tokens: tokens, matchLen: matched, remainingContinuation: take, isPeriodic: true)
+                }
+            }
+            return nil
         }
     }
 }
@@ -300,7 +372,7 @@ final class CBv2PromptSuffixStore: @unchecked Sendable {
         requestID: UInt64, confirmed: [Int], carry: Int, minK: Int, maxK: Int,
         minN: Int, maxN: Int, extendMinN: Int,
         agreeMode: Int = 0, agreeMinUncheckedN: Int = 5
-    ) -> [Int]? {
+    ) -> CBv2PromptLookupProposal? {
         lock.withLock {
             let idx: CBv2PromptSuffixIndex
             if let existing = entries[requestID] {
