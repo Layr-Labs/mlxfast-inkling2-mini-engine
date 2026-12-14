@@ -193,6 +193,35 @@ extension EngineLoopV2 {
         return true
     }
 
+    // Profile completed single-row windows with timestamps already collected
+    // by the engine. An extension certifies the configured minimum match.
+    private static let lookupSixBuckets: [StaticString] = [
+        "v2.mtp.lookup6.accept0", "v2.mtp.lookup6.accept1", "v2.mtp.lookup6.accept2",
+        "v2.mtp.lookup6.accept3", "v2.mtp.lookup6.accept4", "v2.mtp.lookup6.accept5",
+        "v2.mtp.lookup6.accept6",
+    ]
+
+    private func profileDraftSource(
+        _ verify: CBv2MTPRoundInFlight.Verify, step: CBv2InFlightStep, accepted: Int
+    ) {
+        guard verify.rows.count == 1, step.readbackDoneNanos >= step.wallStartedNanos else {
+            return
+        }
+        let elapsed = Double(step.readbackDoneNanos - step.wallStartedNanos) * 1e-9
+        guard let learnedDepth = verify.lookupPlanDepth else {
+            CBv2StepProfiler.record("v2.mtp.source.neural", seconds: elapsed)
+            return
+        }
+        if verify.k > learnedDepth {
+            CBv2StepProfiler.record("v2.mtp.source.extended", seconds: elapsed)
+            if verify.k == 6 {
+                CBv2StepProfiler.record(Self.lookupSixBuckets[accepted], seconds: elapsed)
+            }
+        } else {
+            CBv2StepProfiler.record("v2.mtp.source.lookup", seconds: elapsed)
+        }
+    }
+
     /// Runs at the step's existing host-sync boundary after ordinary sampled
     /// rows finalize and before deferred KV releases.
     /// Returns `true` when non-critical post-finalize bookkeeping was deferred
@@ -421,12 +450,15 @@ extension EngineLoopV2 {
                 }
                 if canFastCommit {
                     let observedAccepted = min(accepted, confirmed)
+                    if CBv2StepProfiler.enabled {
+                        profileDraftSource(verify, step: step, accepted: observedAccepted)
+                    }
                     let rejectionObserved = accepted < k && confirmed > accepted
                     let acceptanceTruncated =
                         !rejectionObserved && confirmed <= accepted && confirmed < k
                     mtp.observeFastAdaptiveAcceptance(
                         id: id, draftedDepth: k, acceptedDepth: observedAccepted,
-                        endedByTruncation: acceptanceTruncated)
+                        endedByTruncation: acceptanceTruncated, fromLookup: verify.usedPromptLookup)
                     let committedDraftCount = min(accepted, max(0, confirmed - 1))
                     let hiddenColumn =
                         (siblingBranch2 && confirmed == 2)
@@ -1007,9 +1039,10 @@ extension EngineLoopV2 {
                         let emittedCount = perRowWidth ? outcome.naturalEmitted : commonEmitted
                         let obs = min(outcome.accepted, emittedCount)
                         let rej = outcome.accepted < k && emittedCount > outcome.accepted
+                        let truncated = !rej && emittedCount <= outcome.accepted && emittedCount < k
                         mtp.observeFastAdaptiveAcceptance(
                             id: outcome.metadata.id, draftedDepth: k, acceptedDepth: obs,
-                            endedByTruncation: !rej && emittedCount <= outcome.accepted && emittedCount < k)
+                            endedByTruncation: truncated, fromLookup: verify.usedPromptLookup)
                     }
                     fastAdaptiveObserved = true
                 }
@@ -1123,6 +1156,9 @@ extension EngineLoopV2 {
             // Correct KV and scheduler state before any terminal release.
             let confirmed = kept.count
             let observedAccepted = min(accepted, confirmed)
+            if CBv2StepProfiler.enabled {
+                profileDraftSource(verify, step: step, accepted: observedAccepted)
+            }
             let wantsLogprobs = rec.request.sampling.topLogprobs > 0
             let emittedFinalEarly =
                 Self.mtpFinalEmitFirstEnabled
@@ -1328,7 +1364,8 @@ extension EngineLoopV2 {
                     id: id,
                     draftedDepth: k,
                     acceptedDepth: observedAccepted,
-                    endedByTruncation: acceptanceTruncated)
+                    endedByTruncation: acceptanceTruncated,
+                    fromLookup: verify.usedPromptLookup)
             }
 
             if let finishReason {
@@ -1456,7 +1493,7 @@ extension EngineLoopV2 {
         let draftTokens = verify.acceptancePacket[0 ..< k].reshaped([1, k])
         let targetTokens = verify.acceptancePacket[k ..< (2 * k + 1)].reshaped([1, k + 1])
         let nextDraftDepth = mtp.usesBurstDepth
-            ? mtp.nextBurstDepth(for: verify.rows[0].id)
+            ? mtp.nextBurstDepth(for: verify.rows[0].id, afterLookup: verify.usedPromptLookup)
             : (mtp.config.fixedDraftTokens ?? mtp.config.maxDraftTokens)
         guard nextDraftDepth > 0 else { return }
         let roots = CBv2MTPLookupSpeculation.$exactAfterLookup.withValue(

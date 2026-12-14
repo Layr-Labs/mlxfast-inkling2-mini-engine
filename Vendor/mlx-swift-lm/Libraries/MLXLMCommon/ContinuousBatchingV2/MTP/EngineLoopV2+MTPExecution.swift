@@ -838,17 +838,15 @@ extension EngineLoopV2 {
         }
         return max(mtpLookupMinN, 16)
     }()
-    /// Extended lookup draft depth (`DARKBLOOM_INKLING2_PL_EXTEND_K` or `PL_MAX_K`,
-    /// default `3` for long exact suffix matches, `0` to disable).
-    static let mtpLookupExtendK: Int = {
+    /// Explicit override. The driver defaults to six for burst and three
+    /// otherwise. A zero or negative override disables extension.
+    static let mtpLookupExtendK: Int? = {
         let raw =
             ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_EXTEND_K"].flatMap(Int.init)
             ?? ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_MAX_K"].flatMap(Int.init)
-            ?? 3
-        guard raw > 0 else { return 0 }
-        return min(raw, min(7, CBv2PagedSpeculation.maxSpeculativeSpan - 1))
+        return raw.map { max(0, $0) }
     }()
-    /// Minimum exact suffix match length to trigger extended lookup depth `PL_EXTEND_K` (default `12`).
+    /// Minimum exact suffix match length to trigger extended lookup depth `PL_EXTEND_K` (default `8`).
     static let mtpLookupExtendMinN: Int = {
         let v = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_EXTEND_MIN_N"].flatMap(Int.init) ?? 8
         return max(3, v)
@@ -1041,7 +1039,7 @@ extension EngineLoopV2 {
     ) throws -> CBv2MTPRoundInFlight.Verify? {
         guard !verifyRows.isEmpty else { return nil }
         let draftStart = CBv2StepProfiler.enabled ? CFAbsoluteTimeGetCurrent() : 0
-        let k: Int
+        var k: Int
         if verifyRows.count == 1 {
             k = mtp.roundMark(for: verifyRows[0].rec.id)!
         } else {
@@ -1169,7 +1167,9 @@ extension EngineLoopV2 {
                 carryToken: carry.token, k: k)
             {
                 lookupProposal = cached
-            } else {
+            } else if k <= mtp.planDepth || !mtp.usesBurstDepth {
+                // Never reconstruct a wide reservation from a shorter match
+                // when its plan-scoped carry or token count no longer agrees.
                 lookupProposal = Self.mtpPromptLookup(
                     verifyRows[0].rec.tokens, carry: carry.token, minK: k, maxK: k,
                     requestID: verifyRows[0].rec.id.raw)
@@ -1204,6 +1204,20 @@ extension EngineLoopV2 {
                 } else {
                     externalBypassRefused = true
                 }
+            }
+            // A lost plan or refused bypass must never make DSpark run the
+            // lookup width. Refund the unbuilt suffix before target writes.
+            if !skippedDrafter, batch == 1, k > mtp.planDepth, mtp.usesBurstDepth {
+                let id = rowMetadata[0].id
+                let learned = mtp.planDepth
+                let excess = k - learned
+                let refunded = nativeCommit {
+                    scheduler.rollbackComputed(id: id, tokens: excess)
+                    mtp.markRound(id, k: learned)
+                }
+                guard refunded else { throw CBv2NativeShutdownError.operationClosed }
+                k = learned
+                lookupProposal = nil
             }
             if !skippedDrafter {
             if let prelaunched = mtp.takePrelaunchedDraft(
@@ -1479,6 +1493,7 @@ extension EngineLoopV2 {
         result.diagnostics = target.diagnostics
         result.includesAssistantPrefill = skippedDrafter ? false : includesAssistantPrefill
         result.skippedDrafter = skippedDrafter
+        if lookupHit { result.lookupPlanDepth = mtp.planDepth }
         result.hasSiblingFlag = hasSiblingFlag
         return result
     }
@@ -1498,13 +1513,11 @@ extension EngineLoopV2 {
     /// `DARKBLOOM_INKLING2_WARM_VERIFY` is on) and `rows = EXTEND_K + 1` (when `PL_EXTEND_K > 0`)
     /// once per process before timed decode begins.
     func warmExtendKVerifyWidthIfNeeded() {
+        guard nativeShutdownState == nil, let mtp else { return }
         let extK =
             (Self.mtpPromptLookupEnabled && Self.mtpLookupSkipDSparkEnabled)
-            ? Self.mtpLookupExtendK : 0
-        guard (extK > 0 || Self.mtpWarmVerifyEnabled),
-            nativeShutdownState == nil,
-            let mtp
-        else { return }
+            ? min(mtp.lookupDepthCeiling, scheduler.config.maxBatchedTokensPerStep - 1) : 0
+        guard extK > 0 || Self.mtpWarmVerifyEnabled else { return }
         let baseDepth = mtp.config.fixedDraftTokens ?? mtp.config.maxDraftTokens
         guard baseDepth > 0,
             let recurrentModel = mtp.model as? any CBv2RecurrentMTPSteppableModel,
@@ -1517,7 +1530,9 @@ extension EngineLoopV2 {
             requestedDepths.append(baseDepth)
         }
         if extK > baseDepth, mtp.drafter is any CBv2MTPExternalDraftBypassing {
-            requestedDepths.append(extK)
+            // A short output budget can select an intermediate lookup width.
+            let first = mtp.usesBurstDepth ? baseDepth + 1 : extK
+            requestedDepths.append(contentsOf: first ... extK)
         }
         guard !requestedDepths.isEmpty else { return }
         let targetID = mtp.model.mtpTargetIdentity ?? ObjectIdentifier(mtp.model)

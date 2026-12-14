@@ -234,13 +234,18 @@ extension EngineLoopV2 {
                 if recordSkips { mtp.recordSkip("max_tokens") }
                 return .none
             }
-            let extK = Self.mtpLookupExtendK
+            // The ordinary depth is already clamped. Only an actual long
+            // suffix hit can expand it, before the scheduler reserves 1 + k.
+            let extK = mtp.lookupDepth(
+                remainingTokens: remainingToLength,
+                verificationLimit: scheduler.config.maxBatchedTokensPerStep - 1)
             if extK > depth,
                 Self.mtpPromptLookupEnabled,
                 Self.mtpLookupSkipDSparkEnabled,
                 mtpPlanSingleStorageEligible?.id == rec.id,
                 scheduler.running.count == 1,
                 mtp.planDepthLimitForTesting == nil,
+                mtp.drafter is any CBv2MTPBatchedBlockDrafter,
                 mtp.drafter is any CBv2MTPExternalDraftBypassing,
                 mtp.config.acceptance == .exact,
                 mtp.config.verificationMode == .rectangular

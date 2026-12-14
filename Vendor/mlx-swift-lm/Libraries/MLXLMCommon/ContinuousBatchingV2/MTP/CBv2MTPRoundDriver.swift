@@ -179,6 +179,10 @@ final class CBv2MTPRoundInFlight {
         var logprobs: CBv2Logprobs.Gathered? = nil
         /// True when prompt lookup bypassed the drafter forward for this round.
         var skippedDrafter = false
+        /// Save the original neural width only for lookup IDs. Unlike skippedDrafter,
+        /// this also covers a lookup replacing an already executed neural draft.
+        var lookupPlanDepth: Int? = nil
+        var usedPromptLookup: Bool { lookupPlanDepth != nil }
         /// True when the acceptance packet ends with 1 trailing int32 sibling-root-fork flag.
         var hasSiblingFlag = false
 
@@ -965,15 +969,32 @@ final class CBv2MTPRoundDriver {
             && config.maxSpeculativeBatch == 1 && config.acceptance == .exact
             && config.verificationMode == .rectangularExact
             && usesRequestStatefulDrafter && drafter is any CBv2MTPExternalDraftBypassing
-            && EngineLoopV2.mtpLookupExtendK <= 3
+    }
+
+    /// Lookup is resolved *after* the neural depth has been selected. This is
+    /// a ceiling for the suffix search, never a depth passed to draftBlock.
+    var lookupDepthCeiling: Int {
+        let requested = EngineLoopV2.mtpLookupExtendK ?? (usesBurstDepth ? 6 : 3)
+        return min(
+            requested, CBv2MTPConfig.testedMaxDraftTokens,
+            CBv2PagedSpeculation.maxSpeculativeSpan - 1)
+    }
+
+    func lookupDepth(remainingTokens: Int, verificationLimit: Int) -> Int {
+        let ceiling = lookupDepthCeiling
+        guard usesBurstDepth else { return ceiling }
+        return max(0, min(ceiling, verificationLimit, remainingTokens - 1))
     }
 
     private static func burstDepth(_ run: Int) -> Int {
         burstThreshold > 0 && run >= burstThreshold ? 3 : 2
     }
 
-    func nextBurstDepth(for id: CBv2RequestID) -> Int {
-        Self.burstDepth(fastAdaptiveStates[id]?.burstRun ?? 0)
+    func nextBurstDepth(for id: CBv2RequestID, afterLookup: Bool = false) -> Int {
+        // A lookup does not advance the streak. In particular, on its threshold
+        // the saved plan can still be two while a *neural* hit would promote it.
+        if afterLookup { return fastAdaptiveStates[id]?.burstPlan ?? 2 }
+        return Self.burstDepth(fastAdaptiveStates[id]?.burstRun ?? 0)
     }
 
     var usesFastAdaptiveDepth: Bool {
@@ -1029,9 +1050,11 @@ final class CBv2MTPRoundDriver {
         id: CBv2RequestID,
         draftedDepth: Int,
         acceptedDepth: Int,
-        endedByTruncation: Bool
+        endedByTruncation: Bool,
+        fromLookup: Bool = false
     ) {
         guard usesFastAdaptiveDepth else { return }
+        if fromLookup && usesBurstDepth { return }
         var state = fastAdaptiveStates[id] ?? CBv2MTPFastAdaptiveRequestState()
         if usesBurstDepth {
             // The next draft is already in flight. On a miss consume only
