@@ -54,6 +54,9 @@ private final class Inkling2PreparedModelCell: @unchecked Sendable {
         set { lock.withLock { first = newValue } }
     }
     func invalidate() { lock.withLock { current = nil; first = nil } }
+    var preparedLayersForWarm: [Inkling2Kernels.PreparedLayer?]? {
+        lock.withLock { current?.layers }
+    }
 
     func snapshot(for model: Inkling2TextModel, dtype: DType, hidden: Int) -> Snapshot {
         let mq = model.messageInput.query
@@ -97,6 +100,14 @@ public final class Inkling2TextModel: Module {
     }
 
     func prepareFusedLayers(dtype: DType) { _prepared.prepare(for: self, dtype: dtype) }
+
+    /// Compile the paired QKV pre-product pipeline states at load; see
+    /// `Inkling2Kernels.warmPairedProjections` for why the four-row one would otherwise be
+    /// compiled inside a scored round.
+    func warmPairedProjections(dtype: DType) {
+        guard let layers = _prepared.preparedLayersForWarm else { return }
+        Inkling2Kernels.warmPairedProjections(layers, dtype: dtype)
+    }
     func invalidateDecodeProjections() {
         _prepared.invalidate()
         for layer in layers { layer.invalidatePreparedState() }
@@ -646,6 +657,9 @@ public final class Inkling2Model: Module, LLMModel {
                 first.mlp.gateSoftcap, first.mlp.upSoftcap)
         }
         Inkling2BytesProjection.warm(self)
+        // After the banks exist: their `base` is a template argument, so the pipeline states
+        // being compiled here are the ones the scored rounds will dispatch.
+        model.warmPairedProjections(dtype: activationDType)
         Inkling2NVFP4Scales5.warm(self)
         Inkling2Kernels.prepareThreeRowGateUp(self)
     }
