@@ -64,6 +64,9 @@ public enum Inkling2PagedAttention {
     private static let directPrefixEnabled =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ATTN_DIRECT_PREFIX"] != "0"
 
+    private static let fusedPrepTwoTileEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FUSED_PREP_2TILE"] != "0"
+
     /// Coalesced `uint4` K/Q in-warp transpose for `fused8Body`/`fused8PrepBody`/`split8Core`
     /// (`DARKBLOOM_INKLING2_FUSED8_U4_OPT`, default `3`: bit 0 = K/Q `uint4` ON for the full key pages;
     /// bit 1 = the page holding `qstart` in the same `uint4` form in the fused-prep attention; `1` = the
@@ -283,7 +286,7 @@ public enum Inkling2PagedAttention {
                 let mp = Inkling2PagedAttention.partitionCount(
                     row: r0, queries: queries, window: windowTokens)
                 self.maxPartitions = mp
-                if queries == 3, let sib = siblingFlag {
+                if (queries == 3 || queries == 4), let sib = siblingFlag {
                     self.siblingFlagAnchor = sib
                     let baseInfo = MLXArray(
                         [
@@ -975,11 +978,13 @@ public enum Inkling2PagedAttention {
         else { return nil }
         let gqa = queryHeads / kvHeads
         guard gqa <= 8 else { return nil }
-        let qpt = (l >= 2 && 2 * gqa <= 8) ? 2 : 1
+        let useTwoTile = fusedPrepTwoTileEnabled && gqa == 3 && (l == 3 || l == 4) && headDim == 128
+            && pageSize == 16 && partitionTokens == 128
+        let qpt = useTwoTile ? l : ((l >= 2 && 2 * gqa <= 8) ? 2 : 1)
         let groups = (l + qpt - 1) / qpt
         let fusedStates = b * kvHeads * groups * qpt * gqa * plan.maxPartitions * (headDim + 2)
         guard fusedStates * 4 <= fusedWorkspaceLimit else { return nil }
-        if (qpt * gqa + 7) / 8 > 1, let cap = fusedMultiBlockCap, plan.maxPartitions > cap {
+        if !useTwoTile && (qpt * gqa + 7) / 8 > 1, let cap = fusedMultiBlockCap, plan.maxPartitions > cap {
             return nil
         }
 
@@ -1002,9 +1007,9 @@ public enum Inkling2PagedAttention {
         // All prior pages are visible and fit the table. At most one new page can follow them.
         let row = plan.rows[0]
         let end = row.queryStart + l
-        let directPrefix = directPrefixEnabled && b == 1 && qpt == 2 && plan.maxPartitions > 1
+        let directPrefix = directPrefixEnabled && b == 1 && (qpt == 2 || useTwoTile) && plan.maxPartitions > 1
             && row.base == 0 && end <= (plan.window ?? Int.max) && row.queryStart <= row.tableLength * pageSize
-        let directSlidingTlen = (!directPrefix && directPrefixEnabled && b == 1 && qpt == 2 && plan.maxPartitions > 1
+        let directSlidingTlen = (!directPrefix && directPrefixEnabled && b == 1 && (qpt == 2 || useTwoTile) && plan.maxPartitions > 1
             && row.base == 0 && plan.window != nil && row.tableLength > 0) ? row.tableLength : 0
         let directSlidingWin = directSlidingTlen > 0 ? (plan.window ?? 0) : 0
         let prepVar = PrepVariant(
@@ -1432,7 +1437,8 @@ public enum Inkling2PagedAttention {
                         source: Inkling2PagedAttentionMetal.fusedPrepBodyCS(
                             bits: variant.u4Opt >> 8,
                             directPrefixLength: variant.prep?.directPrefixLength ?? 0,
-                            directSliding: (variant.prep?.directSlidingTlen ?? 0) > 0)
+                            directSliding: (variant.prep?.directSlidingTlen ?? 0) > 0,
+                            twoTile: variant.qpt * variant.gqa > 8)
                             .replacingOccurrences(of: "PAGES_DECL", with: binding.declaration)
                             .replacingOccurrences(
                                 of: "LIVE_CAP_EXPR",
