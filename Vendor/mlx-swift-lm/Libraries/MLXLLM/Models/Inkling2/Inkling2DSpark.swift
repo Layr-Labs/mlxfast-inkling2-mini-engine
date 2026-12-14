@@ -546,6 +546,16 @@ public final class Inkling2DSparkModel: Module {
     static let terminalContextEnabled: Bool = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_TERMINAL")
     /// Fused 3-layer batched native-BF16 prefill `contextKV` (`DARKBLOOM_INKLING2_DSPARK_PREFILL_CTX_FUSED`, default ON).
     static let fusedPrefillCtxEnabled: Bool = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_PREFILL_CTX_FUSED")
+    private static let packContextOutputTiles = boolEnvDefaultOn("DARKBLOOM_INKLING2_CTX_OPT")
+    private static let packProjectionOutputTiles =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_NSG2_ALL"] != "0"
+
+    private static func packedGemmGroups(splitK: Int, outputs: Int, contextProjection: Bool) -> Int {
+        guard outputs.isMultiple(of: 16) else { return 1 }
+        // Each output tile retains its own split-K reduction and scratch.
+        if contextProjection { return packContextOutputTiles && splitK == 4 ? 2 : 1 }
+        return packProjectionOutputTiles && (splitK == 2 || splitK == 4) ? 2 : 1
+    }
     /// Direct `simdgroup_load` for aligned drafter attention KV tiles (`DARKBLOOM_INKLING2_DSPARK_SDPA_DIRECT`;
     /// defaults ON on M5/NAX GPUs where direct matrix loads avoid TG staging, OFF on M3/M4 where GQA=3 TG reuse is faster).
     static let sdpaDirectKVEnabled: Bool = {
@@ -4848,7 +4858,8 @@ public final class Inkling2DSparkModel: Module {
     }
 
     private func quantizedLinear(
-        _ x: MLXArray, _ q: QuantizedLinearWeights, siluMul: Bool = false, slcDep: MLXArray? = nil
+        _ x: MLXArray, _ q: QuantizedLinearWeights, siluMul: Bool = false, slcDep: MLXArray? = nil,
+        contextProjection: Bool = false
     ) -> MLXArray {
         let shape = x.shape
         let k = q.inFeatures
@@ -4968,10 +4979,9 @@ public final class Inkling2DSparkModel: Module {
                     sk = 1; nsg = (Self.dsparkGemmNSG1 && m < 32) ? 1 : 8
                 } else if q.outFeatures >= 4096 {
                     sk = 2; nsg = 2
-                } else if k >= 4096 {
-                    sk = 4; nsg = 1
                 } else {
-                    sk = k >= 2048 ? 4 : 2; nsg = 1
+                    sk = k >= 2048 ? 4 : 2
+                    nsg = Self.packedGemmGroups(splitK: sk, outputs: q.outFeatures, contextProjection: false)
                 }
                 let groups = (q.outFeatures + 8 * nsg - 1) / (8 * nsg), threads = 32 * sk * nsg
                 let mTiles = (m + 7) / 8
@@ -5016,7 +5026,9 @@ public final class Inkling2DSparkModel: Module {
                 } else if k >= 4096 {
                     sk = 8; nsg = 1
                 } else {
-                    sk = k >= 2048 ? 4 : 2; nsg = 1
+                    sk = k >= 2048 ? 4 : 2
+                    nsg = Self.packedGemmGroups(
+                        splitK: sk, outputs: q.outFeatures, contextProjection: contextProjection)
                 }
                 let groups = (q.outFeatures + 8 * nsg - 1) / (8 * nsg), threads = 32 * sk * nsg
                 let mTiles = (m + 7) / 8
@@ -5056,7 +5068,9 @@ public final class Inkling2DSparkModel: Module {
                 } else if k >= 4096 {
                     sk = 8; nsg = 1
                 } else {
-                    sk = k >= 2048 ? 4 : 2; nsg = 1
+                    sk = k >= 2048 ? 4 : 2
+                    nsg = Self.packedGemmGroups(
+                        splitK: sk, outputs: q.outFeatures, contextProjection: contextProjection)
                 }
                 let groups = (q.outFeatures + 8 * nsg - 1) / (8 * nsg), threads = 32 * sk * nsg
                 let mTiles = (m + 7) / 8
@@ -5139,7 +5153,7 @@ public final class Inkling2DSparkModel: Module {
         let n = features.dim(0)
         let context = mixFeatures(features, row: index, weight: layer.featureNorm.weight)
         if index < derivedLayers.count, let kvCtxQ = derivedLayers[index].kvContext {
-            let kv = quantizedLinear(context, kvCtxQ)
+            let kv = quantizedLinear(context, kvCtxQ, contextProjection: true)
             if Self.fusedKernelsEnabled, kv.dtype == .bfloat16,
                 layer.attention.kNormContext.weight.dtype == .bfloat16,
                 c.headDim % 64 == 0, c.headDim <= 256

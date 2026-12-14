@@ -314,6 +314,13 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                         warmStep.append(contentsOf: pf.keys + pf.values)
                     }
                     eval(warmStep)
+                    if CBv2PrewarmAll.inkling2ExtraEnabled, model.canUseFusedPrefillCtx3 {
+                        // One aligned M tile builds the context GEMM used by the 512-row prompt.
+                        let pf = model.fusedPrefillContextKV(
+                            features: MLXArray.zeros([128, c.featureWidth], dtype: .bfloat16),
+                            start: 0, cap: 128)
+                        eval(pf.keys + pf.values)
+                    }
                     if Self.warmContextKVEnabled {
                         var ctxWarm: [MLXArray] = []
                         for li in 0 ..< c.numHiddenLayers {
@@ -1416,6 +1423,44 @@ extension Inkling2DSparkDrafter: CBv2MTPEarlyProjecting {
     }()
 
     static let earlyContextEnabled = environmentSwitchDefaultOn("DARKBLOOM_INKLING2_EARLY_CTX")
+
+    /// Warm the full post-verify graph after the seed table and shortlist touch are ready.
+    func prewarmPostVerify() {
+        guard CBv2PrewarmAll.inkling2ExtraEnabled, Self.postVerifySpeculationEnabled,
+            Self.contiguousKVEnabled, !benchmarkNullDrafts, model.canUseFusedContiguousSDPA
+        else { return }
+        let c = configuration
+        let cap = 32
+        let shape = [1, c.numKeyValueHeads, cap, c.headDim]
+        let keys = (0 ..< c.numHiddenLayers).map { _ in MLXArray.zeros(shape, dtype: model.dtype) }
+        let values = (0 ..< c.numHiddenLayers).map { _ in MLXArray.zeros(shape, dtype: model.dtype) }
+        eval(keys + values)
+        let siblingZero = MLXArray([Int32(0)])
+        for k in [2, 3] where k <= draftLimit {
+            let width = k + 1
+            let targets = MLXArray.zeros([1, width], dtype: .int32)
+            let drafts = MLXArray.zeros([1, k], dtype: .int32)
+            let features = MLXArray.zeros([1, width, c.featureWidth], dtype: model.dtype)
+            let early = Self.earlyContextEnabled ? model.earlyContextProjection(features, k: k) : nil
+            for afterLookup in [false, true] {
+                let contiguous = ContiguousState(configuration: c, dtype: model.dtype, maximumSequenceLength: cap)
+                contiguous.keys = keys
+                contiguous.values = values
+                contiguous.written = 16
+                let state = State(owner: ObjectIdentifier(self))
+                state.contiguous = contiguous
+                state.stagedInputCount = k
+                state.siblingFlag = afterLookup ? nil : siblingZero
+                let roots = CBv2MTPLookupSpeculation.$exactAfterLookup.withValue(afterLookup) {
+                    speculateNextRound(
+                        targetTokens: targets, targetHidden: features, draftTokens: drafts,
+                        depth: k, draftDepth: k, requestState: state, earlyContext: afterLookup ? nil : early)
+                }
+                eval(roots)
+                releaseRequestState(state)
+            }
+        }
+    }
 
     public func projectVerifyFeatures(
         _ hidden: MLXArray, depth k: Int, requestState: any CBv2MTPRequestState

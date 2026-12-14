@@ -387,6 +387,25 @@ final class Inkling2Attention: Module {
         return buffers
     }
 
+    func prewarmPrefillProducts(rows: Int, dtype: DType, shared: Bool, distinct: Bool) {
+        guard let buffers = decodeProjections, let q = buffers.query else { return }
+        let x = MLXArray.zeros([1, rows, q.dim(1)], dtype: dtype)
+        func prewarm(_ products: ConcatenatedProducts?) {
+            guard let products else { return }
+            let kv = [products.key, products.value, products.keyDynamic, products.valueDynamic].compactMap { $0 }
+            eval([products.query, products.relative, products.sink, products.gate] + kv)
+        }
+        if shared { prewarm(concatenatedProducts(query: x, key: x, value: x)) }
+        if distinct {
+            // Distinct inputs select the loop revisit Q/K/V kernels even with identical sample values.
+            prewarm(concatenatedProducts(query: x, key: x.sharingArray(), value: x.sharingArray()))
+        }
+        let w = outputProjection.weight
+        let attended = MLXArray.zeros([1, rows, w.dim(1)], dtype: dtype)
+        eval(Inkling2PrefillGEMM.fastMatmul(attended, transposedWeight: w)
+            ?? Inkling2RowExact.linear(outputProjection, attended))
+    }
+
     var hasDecodeProjections: Bool { decodeProjections != nil }
 
     /// Drops the concatenated buffers (parameters or modules replaced).

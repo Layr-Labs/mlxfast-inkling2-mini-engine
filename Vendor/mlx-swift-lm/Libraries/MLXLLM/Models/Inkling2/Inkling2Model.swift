@@ -97,6 +97,15 @@ public final class Inkling2TextModel: Module {
     }
 
     func prepareFusedLayers(dtype: DType) { _prepared.prepare(for: self, dtype: dtype) }
+
+    func prewarmPairedProjectionTouches(dtype: DType) {
+        guard CBv2PrewarmAll.inkling2ExtraEnabled, dtype == .bfloat16 else { return }
+        let prepared = _prepared.snapshot(for: self, dtype: dtype, hidden: configuration.hiddenSize)
+        for (layer, plan) in zip(layers, prepared.layers) {
+            plan?.pairedShared?.prewarmTouch()
+            if layer.controllers != nil { plan?.pairedDistinct?.prewarmTouch() }
+        }
+    }
     func invalidateDecodeProjections() {
         _prepared.invalidate()
         for layer in layers { layer.invalidatePreparedState() }
@@ -646,8 +655,49 @@ public final class Inkling2Model: Module, LLMModel {
                 first.mlp.gateSoftcap, first.mlp.upSoftcap)
         }
         Inkling2BytesProjection.warm(self)
+        model.prewarmPairedProjectionTouches(dtype: activationDType)
         Inkling2NVFP4Scales5.warm(self)
+        prewarmPrefillProducts()
         Inkling2Kernels.prepareThreeRowGateUp(self)
+    }
+
+    private func prewarmPrefillProducts() {
+        guard CBv2PrewarmAll.inkling2ExtraEnabled, invariantPrefillBlockRows == nil,
+            activationDType == .bfloat16
+        else { return }
+        for rows in Set(CBv2PrewarmAll.promptRows).sorted() where rows > 16 {
+            let x = MLXArray.zeros([1, rows, configuration.text.hiddenSize], dtype: .bfloat16)
+            let residual = x.asType(.float32)
+            var sharedKinds = Set<Bool>()
+            var distinctKinds = Set<Bool>()
+            var formats = Set<Inkling2ExpertFormat>()
+            for layer in model.layers {
+                let a = layer.attention
+                if a.hasDecodeProjections {
+                    let shared = sharedKinds.insert(layer.isFull).inserted
+                    let distinct = layer.controllers != nil && distinctKinds.insert(layer.isFull).inserted
+                    if shared || distinct {
+                        a.prewarmPrefillProducts(rows: rows, dtype: x.dtype, shared: shared, distinct: distinct)
+                    }
+                }
+                if let bank = layer.mlp.experts.gateUp as? Inkling2QuantizedExpertBank,
+                    formats.insert(bank.format).inserted
+                {
+                    // Use the real prompt-size router and expert dispatch over disposable activations.
+                    // Reuse the loaded banks and their selected traversals.
+                    let state = Inkling2FullSequenceState(length: rows)
+                    if let fused = Inkling2MoEPrefill.sparseMoEWithPostMLP(
+                        layer.mlp, x, layer.postMLPConvolution, residual: residual,
+                        dtype: x.dtype, slot: 0, state: state)
+                    {
+                        eval(fused.output, fused.next)
+                    } else if let result = Inkling2MoEPrefill.sparseMoE(layer.mlp, x) {
+                        eval(result)
+                    }
+                }
+            }
+        }
+        Memory.clearCache()
     }
 
     /// A parameter update anywhere below drops the concatenated projections
