@@ -97,6 +97,16 @@ public final class Inkling2TextModel: Module {
     }
 
     func prepareFusedLayers(dtype: DType) { _prepared.prepare(for: self, dtype: dtype) }
+    func primePairedPlans(dtype: DType) {
+        guard dtype == .bfloat16, configuration.hiddenSize == 2304,
+            Device.defaultDevice().deviceType == .gpu,
+            CBv2MTPVerificationRowLimit.current == nil,
+            Inkling2Diagnostics.section == nil
+        else { return }
+        let prepared = _prepared.snapshot(for: self, dtype: dtype, hidden: configuration.hiddenSize)
+        Inkling2BytesProjection.PairedProjectionPlan.prime(prepared.layers)
+    }
+
     func invalidateDecodeProjections() {
         _prepared.invalidate()
         for layer in layers { layer.invalidatePreparedState() }
@@ -646,6 +656,7 @@ public final class Inkling2Model: Module, LLMModel {
                 first.mlp.gateSoftcap, first.mlp.upSoftcap)
         }
         Inkling2BytesProjection.warm(self)
+        model.primePairedPlans(dtype: activationDType)
         Inkling2NVFP4Scales5.warm(self)
         Inkling2Kernels.prepareThreeRowGateUp(self)
     }
