@@ -450,7 +450,8 @@ extension EngineLoopV2 {
                         !rejectionObserved && confirmed <= accepted && confirmed < k
                     mtp.observeFastAdaptiveAcceptance(
                         id: id, draftedDepth: k, acceptedDepth: observedAccepted,
-                        endedByTruncation: acceptanceTruncated)
+                        endedByTruncation: acceptanceTruncated,
+                        lookupRound: verify.skippedDrafter)
                     let committedDraftCount = min(accepted, max(0, confirmed - 1))
                     let hiddenColumn =
                         (siblingBranch2 && confirmed == siblingAt + 1)
@@ -1039,7 +1040,8 @@ extension EngineLoopV2 {
                         let rej = outcome.accepted < k && emittedCount > outcome.accepted
                         mtp.observeFastAdaptiveAcceptance(
                             id: outcome.metadata.id, draftedDepth: k, acceptedDepth: obs,
-                            endedByTruncation: !rej && emittedCount <= outcome.accepted && emittedCount < k)
+                            endedByTruncation: !rej && emittedCount <= outcome.accepted && emittedCount < k,
+                            lookupRound: verify.skippedDrafter)
                     }
                     fastAdaptiveObserved = true
                 }
@@ -1359,7 +1361,8 @@ extension EngineLoopV2 {
                     id: id,
                     draftedDepth: k,
                     acceptedDepth: observedAccepted,
-                    endedByTruncation: acceptanceTruncated)
+                    endedByTruncation: acceptanceTruncated,
+                    lookupRound: verify.skippedDrafter)
             }
 
             if let finishReason {
