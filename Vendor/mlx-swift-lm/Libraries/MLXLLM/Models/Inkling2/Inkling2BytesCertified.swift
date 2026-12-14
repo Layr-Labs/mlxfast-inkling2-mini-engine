@@ -4517,11 +4517,23 @@ for (int c=int(tid);c<lr;c+=NT) {
     private final class LaunchCache: @unchecked Sendable {
         private let lock = NSLock()
         private var cache: [LaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
+        private var front = Inkling2LaunchFront<LaunchKey, MLXFast.MLXFastKernel.Launch>()
         func launch(_ key: LaunchKey, _ make: () -> MLXFast.MLXFastKernel.Launch) -> MLXFast.MLXFastKernel.Launch {
             lock.withLock {
-                if let hit = cache[key] { return hit }
-                if cache.count > 1024 { cache.removeAll() }
-                let built = make(); cache[key] = built; return built
+                let hint = key.kind &+ (key.a &* 17) &+ (key.b &* 31) &+ key.d
+                if let hit = front.lookup(key, hint: hint) { return hit }
+                if let hit = cache[key] {
+                    front.record(key, hint: hint, value: hit)
+                    return hit
+                }
+                if cache.count > 1024 {
+                    cache.removeAll()
+                    front = .init()
+                }
+                let built = make()
+                cache[key] = built
+                front.record(key, hint: hint, value: built)
+                return built
             }
         }
     }

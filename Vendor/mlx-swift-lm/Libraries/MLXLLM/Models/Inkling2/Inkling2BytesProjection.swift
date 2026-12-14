@@ -1703,7 +1703,7 @@ const uint stride = threads_per_grid.x;
 const uint s2 = stride * 2u, s3 = stride * 3u, s4 = stride * 4u;
 threadgroup uint tg_eid[32];
 threadgroup uint tg_uniq[33];
-if (tid < 32u) {
+if (!READ_RANKS && tid < 32u) {
     const uint activeLen = min(uint(PRED_LEN >> 3), uint(max(1, predLiveRows[0]))) * 8u;
     const uint my_eid = (tid < activeLen) ? min(uint(predIds[tid]), uint(NUM_EXPERTS - 1)) : 0xFFFFu;
     uint my_key = 0u;
@@ -1765,28 +1765,60 @@ if (tid < 32u) {
     }
     if (tid == 0u) tg_uniq[32] = count;
 }
-threadgroup_barrier(mem_flags::mem_threadgroup);
-uint acc0 = 0u, acc1 = 0u, acc2 = 0u, acc3 = 0u;
-const uint count = tg_uniq[32];
-for (uint e = 0u; e < count; e++) {
-    const device uint4* src = base + size_t(tg_uniq[e]) * size_t(EXP_V4);
-    uint i = gid;
-    for (; i + s3 < uint(STEPS_PER_EXP); i += s4) {
-        const uint4 v0 = src[i * uint(STRIDE)];
-        const uint4 v1 = src[(i + stride) * uint(STRIDE)];
-        const uint4 v2 = src[(i + s2) * uint(STRIDE)];
-        const uint4 v3 = src[(i + s3) * uint(STRIDE)];
-        acc0 ^= v0.x ^ v0.y ^ v0.z ^ v0.w;
-        acc1 ^= v1.x ^ v1.y ^ v1.z ^ v1.w;
-        acc2 ^= v2.x ^ v2.y ^ v2.z ^ v2.w;
-        acc3 ^= v3.x ^ v3.y ^ v3.z ^ v3.w;
-    }
-    for (; i < uint(STEPS_PER_EXP); i += stride) {
-        const uint4 v = src[i * uint(STRIDE)];
-        acc0 ^= v.x ^ v.y ^ v.z ^ v.w;
+// The two equal spans share one prediction. Append its ordered IDs and
+// count to the first wave's checksums. Only group zero writes that suffix.
+const uint suffix = threads_per_grid.x / 32u;
+if constexpr (!READ_RANKS) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (WRITE_RANKS && threadgroup_position_in_grid.x == 0u && tid <= uint(N_EXP)) {
+        out[suffix + tid] = (tid < tg_uniq[32]) ? tg_uniq[tid] : tg_uniq[32];
     }
 }
-const uint acc = simd_xor((acc0 ^ acc1) ^ (acc2 ^ acc3));
+// At 8192 steps the eight-group grid covers each expert in four reads
+// per worker. Keep the original tail for all other grid sizes.
+uint acc;
+if constexpr (STEPS_PER_EXP == 8192) {
+    constexpr uint gap = (STEPS_PER_EXP / 4) * STRIDE;
+    const uint count = READ_RANKS ? uint(orderDep[suffix + N_EXP]) : tg_uniq[32];
+    const device uint4* laneBase = base + gid * uint(STRIDE);
+    uint4 even = 0u, odd = 0u;
+    uint e = 0u;
+    for (; e < count; ++e) {
+        const uint id0 = READ_RANKS ? uint(orderDep[suffix + e]) : tg_uniq[e];
+        const device uint4* a0 = laneBase + size_t(id0) * size_t(EXP_V4);
+        const uint4 x00 = a0[0u * gap];
+        const uint4 x01 = a0[1u * gap];
+        const uint4 x02 = a0[2u * gap];
+        const uint4 x03 = a0[3u * gap];
+        even ^= x00 ^ x02;
+        odd ^= x01 ^ x03;
+    }
+    const uint4 sum = even ^ odd;
+    acc = simd_xor(sum.x ^ sum.y ^ sum.z ^ sum.w);
+} else {
+    uint acc0 = 0u, acc1 = 0u, acc2 = 0u, acc3 = 0u;
+    const uint count = READ_RANKS ? uint(orderDep[suffix + N_EXP]) : tg_uniq[32];
+    for (uint e = 0u; e < count; e++) {
+        const uint expert = READ_RANKS ? uint(orderDep[suffix + e]) : tg_uniq[e];
+        const device uint4* src = base + size_t(expert) * size_t(EXP_V4);
+        uint i = gid;
+        for (; i + s3 < uint(STEPS_PER_EXP); i += s4) {
+            const uint4 v0 = src[i * uint(STRIDE)];
+            const uint4 v1 = src[(i + stride) * uint(STRIDE)];
+            const uint4 v2 = src[(i + s2) * uint(STRIDE)];
+            const uint4 v3 = src[(i + s3) * uint(STRIDE)];
+            acc0 ^= v0.x ^ v0.y ^ v0.z ^ v0.w;
+            acc1 ^= v1.x ^ v1.y ^ v1.z ^ v1.w;
+            acc2 ^= v2.x ^ v2.y ^ v2.z ^ v2.w;
+            acc3 ^= v3.x ^ v3.y ^ v3.z ^ v3.w;
+        }
+        for (; i < uint(STEPS_PER_EXP); i += stride) {
+            const uint4 v = src[i * uint(STRIDE)];
+            acc0 ^= v.x ^ v.y ^ v.z ^ v.w;
+        }
+    }
+    acc = simd_xor((acc0 ^ acc1) ^ (acc2 ^ acc3));
+}
 if (thread_index_in_simdgroup == 0u) {
     out[threadgroup_position_in_grid.x * 8u + simdgroup_index_in_threadgroup] = acc;
 }
@@ -2793,15 +2825,22 @@ public enum Inkling2BytesProjection {
     private final class LaunchCache: @unchecked Sendable {
         private let lock = NSLock()
         private var launches: [LaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
+        private var front = Inkling2LaunchFront<LaunchKey, MLXFast.MLXFastKernel.Launch>()
 
         func launch(_ key: LaunchKey, _ make: () -> MLXFast.MLXFastKernel.Launch)
             -> MLXFast.MLXFastKernel.Launch
         {
             lock.withLock {
-                if let cached = launches[key] { return cached }
-                let created = make()
-                launches[key] = created
-                return created
+                let hint = key.kind &+ (key.rows &* 17) &+ key.flags
+                if let hit = front.lookup(key, hint: hint) { return hit }
+                if let hit = launches[key] {
+                    front.record(key, hint: hint, value: hit)
+                    return hit
+                }
+                let built = make()
+                launches[key] = built
+                front.record(key, hint: hint, value: built)
+                return built
             }
         }
     }
@@ -2962,11 +3001,18 @@ public enum Inkling2BytesProjection {
         return n
     }()
 
+    enum TouchRanks: Int {
+        case independent, write, read
+    }
+
+    static let shareTouchRanks =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SHARE_TOUCH_RANKS"] != "0"
+
     /// Issues `slcTouchExpertsRankedKernel` (`1024 KB`/expert, `STRIDE=8`, `TGS=8`, live-row
     /// support-ranked top-`slcMoeExp` experts) concurrently with the MLP router/mix stage (0-ULP).
     static func slcTouchExpertsRanked(
         _ weights: MLXArray, experts: Int, predIds: MLXArray, predLiveRows: MLXArray,
-        orderDep: MLXArray, startKB: Int = 0, spanKB: Int = 1024
+        orderDep: MLXArray, startKB: Int = 0, spanKB: Int = 1024, ranks: TouchRanks = .independent
     ) -> MLXArray? {
         let reqExp = slcMoeExp
         let predLen = predIds.size
@@ -2985,18 +3031,23 @@ public enum Inkling2BytesProjection {
         guard stepsPerExp > 0 else { return nil }
         // One unrolled group of four strided loads per worker.
         let tgs = max(1, min(8, stepsPerExp / 1024))
+        let rankWords = tgs * 8 + nExp + 1
+        let read = ranks == .read && orderDep.dtype == .uint32 && orderDep.size == rankWords
+        let write = ranks == .write
+        // Stride is fixed at 8. Its two low bits distinguish the three signatures.
         let key = LaunchKey(
             kind: 22, k: stepsPerExp, rows: tgs, total: expV4, base: nExp, sk: experts,
             sizesHash: dtypeCode(weights.dtype), sourcesHash: dtypeCode(orderDep.dtype),
-            flags: effStride | (predLen << 5) | (startKB << 12))
+            flags: effStride | (read ? 2 : (write ? 1 : 0)) | (predLen << 5) | (startKB << 12))
         let launch = launches.launch(key) {
             Inkling2BytesRows.slcTouchExpertsRankedKernel.prepare(
                 template: [
                     ("FIRST_V4", firstV4), ("N_EXP", nExp), ("NUM_EXPERTS", experts), ("EXP_V4", expV4),
                     ("STEPS_PER_EXP", stepsPerExp), ("STRIDE", effStride), ("PRED_LEN", predLen),
+                    ("WRITE_RANKS", write), ("READ_RANKS", read),
                 ],
                 grid: (tgs * 256, 1, 1), threadGroup: (256, 1, 1),
-                outputShapes: [[tgs * 8]], outputDTypes: [.uint32])
+                outputShapes: [[write ? rankWords : tgs * 8]], outputDTypes: [.uint32])
         }
         return launch([weights, predIds, predLiveRows, orderDep])[0]
     }
@@ -3165,6 +3216,10 @@ public enum Inkling2BytesProjection {
             else { return nil }
             self.spec = spec
             self.planes = planes
+        }
+
+        func zeroPairs() -> MLXArray {
+            MLXArray.zeros([planes, 4, spec.k], dtype: .bfloat16)
         }
 
         func isReady(planes: Int, k: Int, rows: Int) -> Bool {

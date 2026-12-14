@@ -54,6 +54,9 @@ private final class Inkling2PreparedModelCell: @unchecked Sendable {
         set { lock.withLock { first = newValue } }
     }
     func invalidate() { lock.withLock { current = nil; first = nil } }
+    var preparedLayersForWarm: [Inkling2Kernels.PreparedLayer?]? {
+        lock.withLock { current?.layers }
+    }
 
     func snapshot(for model: Inkling2TextModel, dtype: DType, hidden: Int) -> Snapshot {
         let mq = model.messageInput.query
@@ -97,6 +100,12 @@ public final class Inkling2TextModel: Module {
     }
 
     func prepareFusedLayers(dtype: DType) { _prepared.prepare(for: self, dtype: dtype) }
+
+    /// Prepare shared and distinct QKV plans for supported speculative widths.
+    func warmPairedProjections(dtype: DType) {
+        guard let layers = _prepared.preparedLayersForWarm else { return }
+        Inkling2Kernels.warmPairedProjections(layers, dtype: dtype)
+    }
     func invalidateDecodeProjections() {
         _prepared.invalidate()
         for layer in layers { layer.invalidatePreparedState() }
@@ -306,9 +315,9 @@ public final class Inkling2TextModel: Module {
         return v > 0 ? GPU.CommandBufferLimits(operations: v, megabytes: 1 << 20) : nil
     }()
 
-    /// Periodic prefill flush cadence: stride (default 12; 0 = single flush at visit 8)
+    /// Periodic prefill flush cadence: stride (default 6; 0 = single flush at visit 8)
     /// and first visit (default 2 when periodic, 8 when single; 0 disables early flushes).
-    static let prefillEarlyStride: Int = max(0, envInt("DARKBLOOM_INKLING2_PREFILL_EARLY_STRIDE") ?? 12)
+    static let prefillEarlyStride: Int = max(0, envInt("DARKBLOOM_INKLING2_PREFILL_EARLY_STRIDE") ?? 6)
     static let prefillEarlyFirst: Int = {
         if let v = envInt("DARKBLOOM_INKLING2_PREFILL_EARLY_FIRST") { return max(0, v) }
         return prefillEarlyStride == 0 ? 8 : 2
@@ -646,6 +655,7 @@ public final class Inkling2Model: Module, LLMModel {
                 first.mlp.gateSoftcap, first.mlp.upSoftcap)
         }
         Inkling2BytesProjection.warm(self)
+        model.warmPairedProjections(dtype: activationDType)
         Inkling2NVFP4Scales5.warm(self)
         Inkling2Kernels.prepareThreeRowGateUp(self)
     }
