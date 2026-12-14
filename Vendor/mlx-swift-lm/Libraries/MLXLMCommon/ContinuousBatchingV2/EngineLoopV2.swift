@@ -1178,11 +1178,24 @@ public final class EngineLoopV2: @unchecked Sendable {
     /// avoid re-scanning all 48 KV layers four times per round.
     var mtpPlanSingleStorageEligible: (id: CBv2RequestID, eligible: Bool)?
     var mtpPlanStorageEligibleByID: [CBv2RequestID: Bool] = [:]
+    /// Cached single-row KV storage view for continuing lone decode steps.
+    /// Cleared on idle, preemption, multi-row plans, and any KV removal.
+    var fastHostSingleRow: CBv2SingleRowKV?
 
     func flushPendingMTPPostFinalize() {
         guard let work = pendingMTPPostFinalize else { return }
         pendingMTPPostFinalize = nil
         work()
+    }
+
+    func withEarlyPostFinalizeFlush<R>(_ body: () throws -> R) throws -> R {
+        guard pendingMTPPostFinalize != nil else { return try body() }
+        let once = CBv2EarlyFlushOnce()
+        return try CBv2EarlyFlushHook.$afterFirstFlush.withValue(
+            { [self] in
+                guard once.claim() else { return }
+                flushPendingMTPPostFinalize()
+            }, operation: body)
     }
 
     /// Telemetry / test hooks.
@@ -2848,6 +2861,7 @@ public final class EngineLoopV2: @unchecked Sendable {
     private func discardDeadlineRejectedRequest(_ id: CBv2RequestID) {
         _ = scheduler.finish(id: id, reason: .cancelled)
         capacity?.releaseAll(id: id)
+        if fastHostSingleRow?.id == id { fastHostSingleRow = nil }
         if let state = kvStates.removeValue(forKey: id) {
             backend.release(state)
         }
@@ -3317,6 +3331,7 @@ public final class EngineLoopV2: @unchecked Sendable {
                 // prefix credit no longer describes work that was skipped.
                 invalidateAdoptedPrefix(id)
                 mtp?.invalidateCarry(id)
+                if fastHostSingleRow?.id == id { fastHostSingleRow = nil }
                 guard let state = kvStates.removeValue(forKey: id) else { continue }
                 if previous.participants.contains(id) {
                     previous.deferredReleases.append(
@@ -3359,6 +3374,8 @@ public final class EngineLoopV2: @unchecked Sendable {
 
         guard scheduler.hasWork else {
             flushPendingMTPPostFinalize()
+            fastHostSingleRow = nil
+            CBv2FastHostCacheReset.resetAll()
             // Idle: no future step will rebind the eager caches, so drop
             // their row bindings now — otherwise the last batch's (retired)
             // rows stay strongly retained by the provider until some future
@@ -3399,6 +3416,8 @@ public final class EngineLoopV2: @unchecked Sendable {
             CBv2StepProfiler.record("v2.plan", seconds: CFAbsoluteTimeGetCurrent() - planStart)
         }
         if !plan.preemptions.isEmpty {
+            flushPendingMTPPostFinalize()
+            fastHostSingleRow = nil
             handlePreemptions(plan.preemptions, now: stepNow)
         }
         guard !plan.assignments.isEmpty else {
@@ -3412,7 +3431,17 @@ public final class EngineLoopV2: @unchecked Sendable {
         // gets a fresh progress window (its demotion-time window may have
         // expired during the stall-exempt queue wait). Idempotent for
         // continuing rows (a preempted requeue never re-arms admission).
-        markAdmitted(plan, now: stepNow, readmittedFrom: waitingBeforePlan)
+        if waitingBeforePlan.isEmpty, plan.preemptions.isEmpty,
+            plan.assignments.count == 1, let single = fastHostSingleRow,
+            single.admitted, single.id == plan.assignments[0].id
+        {
+            // Continuing lone row already marked admitted; no waiting changes.
+        } else {
+            markAdmitted(plan, now: stepNow, readmittedFrom: waitingBeforePlan)
+            if plan.assignments.count == 1, fastHostSingleRow?.id == plan.assignments[0].id {
+                fastHostSingleRow?.admitted = true
+            }
+        }
         // MTP round steps (1+k verify assignments and/or seed decodes)
         // branch BEFORE executeMixed — its rec.tokens slicing and samples
         // predicate are structurally wrong for speculative tokens.
@@ -3425,8 +3454,10 @@ public final class EngineLoopV2: @unchecked Sendable {
         releaseNativeCommit()
         do {
             let speculative = mtpRoundNeeded(plan)
-            let launched = try withDecodeCommandBuffers(plan, speculative: speculative) {
-                try (speculative ? executeMTPRound(plan) : executeMixed(plan))
+            let launched = try withEarlyPostFinalizeFlush {
+                try withDecodeCommandBuffers(plan, speculative: speculative) {
+                    try (speculative ? executeMTPRound(plan) : executeMixed(plan))
+                }
             }
             if let launched, let handle = retainNativeWork([], owners: [launched]) {
                 launched.nativeRootIDs.append(handle)
@@ -3890,6 +3921,7 @@ public final class EngineLoopV2: @unchecked Sendable {
                 recurrent.discardPendingAfterSynchronization()
                 releaseRecurrentState(recurrent)
             }
+            if fastHostSingleRow?.id == assignment.id { fastHostSingleRow = nil }
             if let state = kvStates.removeValue(forKey: assignment.id) {
                 if nativeShutdownState != nil {
                     nativeRetiredRowOwners[assignment.id, default: []].append(state)
@@ -6260,6 +6292,7 @@ public final class EngineLoopV2: @unchecked Sendable {
             rec.request.terminalPrecedesCheckpointPublication && nativeShutdownState == nil
         let publishedTerminal: (() -> Void)? = terminalPrecedesPublication ? nil : terminalDelivery
         if hybridPublication == nil { discardHybridCheckpoints(id) }
+        if fastHostSingleRow?.id == id { fastHostSingleRow = nil }
         if let state = kvStates.removeValue(forKey: id) {
             let donation = donationIntent(for: rec, reason: reason, state: state)
             if let inFlight, inFlight.participants.contains(id) {
@@ -6887,6 +6920,7 @@ public final class EngineLoopV2: @unchecked Sendable {
             lease.markPreempted(now: now)
             leasesByID[id] = lease
         }
+        if fastHostSingleRow?.id == id { fastHostSingleRow = nil }
         if let state = kvStates.removeValue(forKey: id) {
             backend.release(state)
         }

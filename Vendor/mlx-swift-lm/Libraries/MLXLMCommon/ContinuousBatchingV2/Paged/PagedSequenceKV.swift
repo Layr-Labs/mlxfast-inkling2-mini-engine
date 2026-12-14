@@ -363,6 +363,26 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
         pool.drainDeferredFrees()
     }
 
+    /// Finalize one request's MTP transaction across all its layers with direct
+    /// calls and a single pool-wide `drainDeferredFrees` instead of one per row.
+    static func finalizeSpeculativeRound(_ rows: [PagedSequenceKV], rollingBack rejected: Int) {
+        guard let pool = rows.first?.pool, !pool.usesStepOwnedAttention,
+            rows.allSatisfy({ $0.pool === pool })
+        else {
+            if rejected > 0 { for row in rows { row.rollback(rejected) } }
+            for row in rows { row.commitSpeculativeWrite() }
+            return
+        }
+        if rejected > 0 { for row in rows { row.rollback(rejected) } }
+        var committed = false
+        for row in rows where row.speculativeBase != nil {
+            row.speculativeBase = nil
+            row.nativeSpeculationOwner = nil
+            committed = true
+        }
+        if committed { pool.drainDeferredFrees() }
+    }
+
     /// Trap before a transaction writes further past its base than the ring
     /// can absorb.
     ///

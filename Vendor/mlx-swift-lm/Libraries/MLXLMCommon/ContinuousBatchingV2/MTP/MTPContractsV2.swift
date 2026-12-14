@@ -31,6 +31,58 @@
 import Foundation
 import MLX
 
+// MARK: - Fast host critical path
+
+/// Lets a model run the engine's deferred post-finalize bookkeeping right
+/// after its first early command-buffer submission of a step, while the GPU
+/// is already busy, instead of after the whole step graph is built.
+public enum CBv2EarlyFlushHook {
+    @TaskLocal public static var afterFirstFlush: (@Sendable () -> Void)?
+
+    @inline(__always)
+    public static func fire() { afterFirstFlush?() }
+}
+
+/// One-shot latch behind a bound `CBv2EarlyFlushHook.afterFirstFlush`.
+final class CBv2EarlyFlushOnce: @unchecked Sendable {
+    private var fired = false
+
+    func claim() -> Bool {
+        if fired { return false }
+        fired = true
+        return true
+    }
+}
+
+/// Weakly tracks model-side resolved-cache cells so going idle drops all
+/// strongly retained `[KVCache]` / `PagedLayerCache` references cleanly.
+public protocol CBv2ResolvedCacheResettable: AnyObject {
+    func resetResolvedCaches()
+}
+
+public enum CBv2FastHostCacheReset {
+    private struct WeakBox {
+        weak var value: (any CBv2ResolvedCacheResettable)?
+    }
+    private static let lock = NSLock()
+    private nonisolated(unsafe) static var boxes: [WeakBox] = []
+
+    public static func register(_ target: any CBv2ResolvedCacheResettable) {
+        lock.withLock {
+            boxes.removeAll { $0.value == nil || $0.value === target }
+            boxes.append(WeakBox(value: target))
+        }
+    }
+
+    public static func resetAll() {
+        let live: [any CBv2ResolvedCacheResettable] = lock.withLock {
+            boxes.removeAll { $0.value == nil }
+            return boxes.compactMap(\.value)
+        }
+        for target in live { target.resetResolvedCaches() }
+    }
+}
+
 // MARK: - Model seam (verify forward + capture geometry)
 
 /// Additive target capability for extracting exact top-two policy evidence

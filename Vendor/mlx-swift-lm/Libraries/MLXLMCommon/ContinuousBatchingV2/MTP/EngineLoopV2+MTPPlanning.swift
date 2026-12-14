@@ -185,6 +185,36 @@ extension EngineLoopV2 {
         state.allSatisfy { $0?.supportsSpeculativeWrites ?? true }
     }
 
+    /// Cached storage view for a lone continuing decode row, rebuilt whenever
+    /// the request or its KV state objects change and cleared on idle/removal.
+    func singleRowKV(for id: CBv2RequestID, state: [CBv2SequenceKV?]) -> CBv2SingleRowKV {
+        var anchor: CBv2SequenceKV?
+        for row in state {
+            if let row {
+                anchor = row
+                break
+            }
+        }
+        if let cached = fastHostSingleRow, cached.id == id, cached.anchor === anchor {
+            return cached
+        }
+        let storageRows = state.compactMap { $0 }
+        var paged: [PagedSequenceKV]? = []
+        paged!.reserveCapacity(storageRows.count)
+        for row in storageRows {
+            guard let typed = row as? PagedSequenceKV else {
+                paged = nil
+                break
+            }
+            paged!.append(typed)
+        }
+        let built = CBv2SingleRowKV(
+            id: id, anchor: anchor, storageRows: storageRows, pagedRows: paged,
+            storageEligible: Self.mtpStorageEligible(state))
+        fastHostSingleRow = built
+        return built
+    }
+
     private enum CBv2MTPPlanAction {
         case round(k: Int)
         case seed
@@ -525,9 +555,21 @@ extension EngineLoopV2 {
         }
         guard let mtp else { return }
         let rows = mtpPlanDecodeRows()
+        if rows.count != 1 { fastHostSingleRow = nil }
         if rows.count == 1 {
             let rec = rows[0]
-            let eligible = kvStates[rec.id].map(Self.mtpStorageEligible) ?? false
+            let eligible: Bool
+            if scheduler.runningCount == 1, scheduler.waitingCount == 0 {
+                if let state = kvStates[rec.id] {
+                    eligible = singleRowKV(for: rec.id, state: state).storageEligible
+                } else {
+                    fastHostSingleRow = nil
+                    eligible = false
+                }
+            } else {
+                fastHostSingleRow = nil
+                eligible = kvStates[rec.id].map(Self.mtpStorageEligible) ?? false
+            }
             mtpPlanSingleStorageEligible = (rec.id, eligible)
         } else if rows.count > 1 {
             for rec in rows {
@@ -673,4 +715,13 @@ extension EngineLoopV2 {
         return range.upperBound < promptCount
             || (range.upperBound == promptCount && range.count > 1)
     }
+}
+
+struct CBv2SingleRowKV {
+    let id: CBv2RequestID
+    let anchor: CBv2SequenceKV?
+    let storageRows: [CBv2SequenceKV]
+    let pagedRows: [PagedSequenceKV]?
+    let storageEligible: Bool
+    var admitted = false
 }

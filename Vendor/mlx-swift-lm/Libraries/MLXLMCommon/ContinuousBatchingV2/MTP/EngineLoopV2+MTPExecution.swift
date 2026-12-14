@@ -1096,10 +1096,14 @@ extension EngineLoopV2 {
             captured.reserveCapacity(2 * batch)
         }
 
+        let fastHostSingle =
+            verifyRows.count == 1 && scheduler.runningCount == 1 && scheduler.waitingCount == 0
         for row in verifyRows {
             let state = kvStates[row.rec.id]!
             let carry = row.carry!
-            let storageRows = state.compactMap { $0 }
+            let singleRow = fastHostSingle ? singleRowKV(for: row.rec.id, state: state) : nil
+            let storageRows = singleRow?.storageRows ?? state.compactMap { $0 }
+            let pagedStorageRows = singleRow?.pagedRows
             if let captureLayers = mtp.captureLayers, !mtp.usesRequestStatefulDrafter {
                 // Capture before target verification writes the speculative
                 // columns; paged storage is fenced below before those writes.
@@ -1121,6 +1125,10 @@ extension EngineLoopV2 {
                         anchor: fullRow.absoluteOffset))
                 captured.append((fullRow, fullSnapshot.keys, fullSnapshot.values))
                 captured.append((slidingRow, slidingSnapshot.keys, slidingSnapshot.values))
+            } else if let pagedStorageRows {
+                precondition(
+                    pagedStorageRows.allSatisfy { $0.absoluteOffset == carry.kvOffset },
+                    "CBv2 request-stateful MTP target KV is not aligned with its carry")
             } else {
                 precondition(
                     storageRows.allSatisfy { $0.absoluteOffset == carry.kvOffset },
@@ -1132,7 +1140,8 @@ extension EngineLoopV2 {
                     assistantState:
                         mtp.usesRequestStatefulDrafter
                         ? mtp.takeAssistantState(for: row.rec.id) : nil,
-                    freeSpan: mtpFreeSpan(row.rec)))
+                    freeSpan: mtpFreeSpan(row.rec),
+                    pagedStorageRows: pagedStorageRows))
             if let assistantState = rowMetadata.last?.assistantState,
                 mtp.drafter is any CBv2MTPRequestStatefulDrafter
             {
@@ -1370,7 +1379,11 @@ extension EngineLoopV2 {
         let verifyStart = CBv2StepProfiler.enabled ? CFAbsoluteTimeGetCurrent() : 0
         try CBv2NativePagedMTPWork.current?.beginVerification(rowMetadata, depth: k)
         for metadata in rowMetadata {
-            for sequence in metadata.storageRows { sequence.beginSpeculativeWrite() }
+            if let paged = metadata.pagedStorageRows {
+                for sequence in paged { sequence.beginSpeculativeWrite() }
+            } else {
+                for sequence in metadata.storageRows { sequence.beginSpeculativeWrite() }
+            }
         }
         let targetColumns =
             blockDraftIDs != nil

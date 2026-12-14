@@ -545,13 +545,23 @@ extension EngineLoopV2 {
                             }
                         }
                     }
-                    if siblingBranch2 && confirmed == siblingAt + 1 {
-                        PagedSequenceKV.promoteSiblingBranch(
-                            rows: metadata.storageRows, span: k - siblingAt)
-                    } else if rejected > 0 {
-                        for sequence in metadata.storageRows { sequence.rollback(rejected) }
+                    if let paged = metadata.pagedStorageRows {
+                        if siblingBranch2 && confirmed == siblingAt + 1 {
+                            PagedSequenceKV.promoteSiblingBranch(
+                                rows: metadata.storageRows, span: k - siblingAt)
+                            PagedSequenceKV.finalizeSpeculativeRound(paged, rollingBack: 0)
+                        } else {
+                            PagedSequenceKV.finalizeSpeculativeRound(paged, rollingBack: rejected)
+                        }
+                    } else {
+                        if siblingBranch2 && confirmed == siblingAt + 1 {
+                            PagedSequenceKV.promoteSiblingBranch(
+                                rows: metadata.storageRows, span: k - siblingAt)
+                        } else if rejected > 0 {
+                            for sequence in metadata.storageRows { sequence.rollback(rejected) }
+                        }
+                        for sequence in metadata.storageRows { sequence.commitSpeculativeWrite() }
                     }
-                    for sequence in metadata.storageRows { sequence.commitSpeculativeWrite() }
                     if !prelaunchedAssistantFinalized,
                         let stateful = mtp.drafter as? any CBv2MTPRequestStatefulDrafter,
                         let state = metadata.assistantState
@@ -578,14 +588,18 @@ extension EngineLoopV2 {
                             safeComputedEnd: min(launchedEnd, rec.numComputedTokens))
                     }
 
-                    rec.recordStepParticipation(step: step, batchRows: step.tokenProducingRows)
-                    rec.recordMTPRound(drafted: k, accepted: observedAccepted)
-                    rec.stampTokenConfirmation(readbackDoneNanos: step.readbackDoneNanos)
-                    step.forwardShapes?.confirmTokens(
-                        row: ObjectIdentifier(rec), firstToken: false,
-                        count: confirmed, nanos: step.readbackDoneNanos)
-                    rec.timing.decodeSteps &+= 1
-                    decodeRowsTotal = Self.saturatingAdd(decodeRowsTotal, 1)
+                    // Per-request stats feed only finish-time reports and gauges;
+                    // defer into the post-CB0 tail (always flushed inside this step).
+                    let deferredRowStats: () -> Void = { [self] in
+                        rec.recordStepParticipation(step: step, batchRows: step.tokenProducingRows)
+                        rec.recordMTPRound(drafted: k, accepted: observedAccepted)
+                        rec.stampTokenConfirmation(readbackDoneNanos: step.readbackDoneNanos)
+                        step.forwardShapes?.confirmTokens(
+                            row: ObjectIdentifier(rec), firstToken: false,
+                            count: confirmed, nanos: step.readbackDoneNanos)
+                        rec.timing.decodeSteps &+= 1
+                        decodeRowsTotal = Self.saturatingAdd(decodeRowsTotal, 1)
+                    }
 
                     if let state = metadata.assistantState {
                         mtp.restoreAssistantState(state, for: id)
@@ -662,25 +676,29 @@ extension EngineLoopV2 {
                         }
                     }
                     if Self.mtpPrebuildEnabled && !mtp.usesMarginalPolicy {
-                        // Emit now, audit strictly first. Non-blocking accounting
-                        // joins the deferred tail after verify r+1 submits.
-                        mtp.recordRound(
-                            drafted: k, accepted: observedAccepted, emitted: confirmed,
-                            audit: CBv2MTPRoundAuditRecord(
-                                requestID: id.raw, drafted: k,
-                                accepted: naturalAccepted, committed: confirmed))
-                        streamRef?.reserveEmission()
-                        enqueueDetokenization(owner: detokRef) {
-                            let text =
-                                emittedTokens.isEmpty ? "" : (detokRef?.push(emittedTokens) ?? "")
-                            streamRef?.emit(
-                                .delta(text: text, tokens: emittedTokens, logprobs: nil),
-                                consumingReservation: true)
+                        // Defer audit + emission + accounting into the post-CB0 tail
+                        // (audit still runs strictly before delta emission, always flushed inside this step).
+                        let deferredEmit: () -> Void = { [self] in
+                            mtp.recordRound(
+                                drafted: k, accepted: observedAccepted, emitted: confirmed,
+                                audit: CBv2MTPRoundAuditRecord(
+                                    requestID: id.raw, drafted: k,
+                                    accepted: naturalAccepted, committed: confirmed))
+                            streamRef?.reserveEmission()
+                            enqueueDetokenization(owner: detokRef) {
+                                let text =
+                                    emittedTokens.isEmpty ? "" : (detokRef?.push(emittedTokens) ?? "")
+                                streamRef?.emit(
+                                    .delta(text: text, tokens: emittedTokens, logprobs: nil),
+                                    consumingReservation: true)
+                            }
                         }
                         let deferredStep: AnyObject? = Self.deferRecurrentDropEnabled ? step : nil
                         pendingMTPPostFinalize = { [self, deferredRecurrentDrops, deferredStep] in
                             _ = deferredRecurrentDrops
                             _ = deferredStep
+                            deferredEmit()
+                            deferredRowStats()
                             let claimedSeedCost = mtp.claimPendingSeedCost(
                                 decodeRowBucket: decodeRowBucket,
                                 finalizedVerifyIDs: [id],
@@ -724,6 +742,7 @@ extension EngineLoopV2 {
                         pendingMTPPostFinalize = { [self, deferredRecurrentDrops, deferredStep] in
                         _ = deferredRecurrentDrops
                         _ = deferredStep
+                        deferredRowStats()
                         forwardShapes?.complete(
                             wallNanos: readbackDone >= wallStarted
                                 ? readbackDone - wallStarted : nil)
@@ -741,6 +760,7 @@ extension EngineLoopV2 {
                             _ = deferredRecurrentDrops
                             _ = deferredStep
                             commitRound()
+                            deferredRowStats()
                         forwardShapes?.complete(
                             wallNanos: readbackDone >= wallStarted
                                 ? readbackDone - wallStarted : nil)
