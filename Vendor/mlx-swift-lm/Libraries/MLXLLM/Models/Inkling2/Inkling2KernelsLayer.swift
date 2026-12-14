@@ -2308,8 +2308,17 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
     /// 16 = gate_tail_scale_reduce(_pairs) (row values, norm weights, eps before barrier; opt-in),
     /// 32 = given-rows mix + norms (queries and norm weights before the state reductions),
     /// 64 = Wave-2 liveRows deferral + router rbias/eps hoist + loop_messages hoist across 2|4|8|32.
+    /// Bit 16 is set by default here (126 = 16 | 110), completing the sweep of this mask.
+    /// Bits 1 and 16 are the two the tree marks opt-in; the public note history on this board
+    /// sweeps the family at 2, 4, 8, 32, 44 (= 32|8|4) and 108 (= 64|32|8|4) and ablates
+    /// 2/4/8/32, always with both opt-in bits clear. Bit 1 measured null here (2.16101268
+    /// against a 2.16037506 frontier, inside the noise), so it is left off and bit 16 is
+    /// measured against the same control rather than stacked on a null. Unlike bit 1, bit 16
+    /// has no row guard, so it applies at every verify-window width. Like every bit here it
+    /// only moves independent global loads ahead of the first threadgroup barrier and keeps
+    /// the accumulation order: same loads, same arithmetic in the same order, same bits.
     static let skHoist: Int =
-        Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SK_HOIST"] ?? "") ?? 110
+        Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SK_HOIST"] ?? "") ?? 126
 
     /// `DARKBLOOM_INKLING2_GATE_TAIL_LOADS_FIRST` (default 1): in the `ROWSPLIT` tail of
     /// `inkling2_gate_tail_flat` each lane reads `hg`/`m` (inputs) for all of its rows before its
