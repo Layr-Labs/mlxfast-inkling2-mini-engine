@@ -72,6 +72,7 @@ extension Inkling2Kernels {
     final class LocalLaunchCache {
         private static let threadKey = "darkbloom.inkling2.layerLaunchCache"
         private var table: [LaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
+        private var front = Inkling2LaunchFront<LaunchKey, MLXFast.MLXFastKernel.Launch>()
         static var current: LocalLaunchCache {
             let d = Thread.current.threadDictionary
             if let c = d[threadKey] as? LocalLaunchCache { return c }
@@ -79,8 +80,16 @@ extension Inkling2Kernels {
         }
         @inline(__always)
         func launch(_ key: LaunchKey, _ make: () -> MLXFast.MLXFastKernel.Launch) -> MLXFast.MLXFastKernel.Launch {
-            if let hit = table[key] { return hit }
-            let v = Inkling2Kernels.launches.launch(key, make); table[key] = v; return v
+            let hint = key.kernel &+ (key.b &* 17) &+ (key.c &* 31) &+ key.d
+            if let hit = front.lookup(key, hint: hint) { return hit }
+            if let hit = table[key] {
+                front.record(key, hint: hint, value: hit)
+                return hit
+            }
+            let built = Inkling2Kernels.launches.launch(key, make)
+            table[key] = built
+            front.record(key, hint: hint, value: built)
+            return built
         }
     }
 
@@ -663,6 +672,34 @@ if (valid && sub == 0) out[gid] = static_cast<OT>(total);
     enum TransformedInput {
         case gateTails(vals: MLXArray, parts: MLXArray, norms: [MLXArray], eps: Float)
         case outputGate(attended: MLXArray, products: MLXArray, offset: Int)
+    }
+
+    /// Prime the per-layer bindings after the coded banks exist. Warm both the
+    /// SLC-touch and non-touch Metal signatures across supported paired widths.
+    static func warmPairedProjections(_ layers: [PreparedLayer?], dtype: DType) {
+        guard dtype == .bfloat16, Device.defaultDevice().deviceType == .gpu,
+            Inkling2BytesProjection.active, Inkling2Diagnostics.section == nil
+        else { return }
+        let bytes = Inkling2BytesProjection.slcTouchQkvMB * 1024 * 1024
+        for layer in layers {
+            guard let layer else { continue }
+            var outputs = [MLXArray]()
+            for plan in [layer.pairedShared, layer.pairedDistinct] {
+                guard let plan else { continue }
+                let pairs = plan.zeroPairs()
+                let touch = bytes > 0 ? (bytes: bytes, orderDep: pairs) : nil
+                for rows in [3, 4] where Inkling2BytesProjection.pairedRows(rows) {
+                    if let product = plan.product(pairs, rows: rows, touch: touch) {
+                        outputs.append(product)
+                    }
+                    if touch != nil, let product = plan.product(pairs, rows: rows, touch: nil) {
+                        outputs.append(product)
+                    }
+                }
+            }
+            // Bound temporary storage and synchronize only once per layer.
+            if !outputs.isEmpty { eval(outputs) }
+        }
     }
 
     struct PreparedSegments {
@@ -4789,11 +4826,14 @@ extension Inkling2Kernels {
             } else {
                 moeTouchW = prep.gateUp.weight
             }
-            func touch(_ dep: MLXArray, _ startKB: Int, _ spanKB: Int) -> MLXArray? {
+            func touch(
+                _ dep: MLXArray, _ startKB: Int, _ spanKB: Int,
+                ranks: Inkling2BytesProjection.TouchRanks = .independent
+            ) -> MLXArray? {
                 guard let prediction else { return nil }
                 return Inkling2BytesProjection.slcTouchExpertsRanked(
                     moeTouchW, experts: prep.gateUp.experts, predIds: prediction.ids,
-                    predLiveRows: prediction.liveRows, orderDep: dep, startKB: startKB, spanKB: spanKB)
+                    predLiveRows: prediction.liveRows, orderDep: dep, startKB: startKB, spanKB: spanKB, ranks: ranks)
             }
             let waves = (b == 1 && ((rows == 3 && canPackPlan) || rows == 4) && mlpGate != nil && msg != nil
                 && prep.gateUp.format == .nvfp4 && moeTouchW.nbytes == 128 * 2304 * 1152)
@@ -4802,7 +4842,8 @@ extension Inkling2Kernels {
             if let mlpGate, let msg {
                 // Depends aliases the original input. The next kernel binds only
                 // that buffer. The touch and the mix both read the residual.
-                let early = waves > 1 ? touch(residual, 0, 768) : nil
+                let share = waves == 2
+                let early = waves > 1 ? touch(residual, 0, 768, ranks: share ? .write : .independent) : nil
                 let mixInput = early.map { depends(input: residual, dependencies: [$0]) } ?? residual
                 let postDown = rowMixDown(
                     partial: mixInput, convolved: nil, blocks: mlpBlocks, queries: prep.mlpQueryFP32, norms: prep.mlpNorms,
@@ -4818,7 +4859,9 @@ extension Inkling2Kernels {
                 // The last span retains the existing direct dependency into gate/up.
                 // Its predecessor has already crossed a mix or gate buffer barrier.
                 if let early {
-                    moeSlcDep = touch(middle ?? early, middle == nil ? 768 : 1152, 768)
+                    moeSlcDep = touch(
+                        middle ?? early, middle == nil ? 768 : 1152, 768,
+                        ranks: share ? .read : .independent)
                 }
                 if rows >= 2, let fr = messageGatesFlatScaleAndRouter(
                     mlpGate, pre: postDown == nil ? post[0] : nil, down: postDown?[1],
