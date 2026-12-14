@@ -341,6 +341,9 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                         for r in CBv2PrewarmAll.promptRows {
                             Inkling2Model.prewarmFeaturesOneCopy(rows: r, width: c.featureWidth / 4)
                         }
+                        for r in [5, 6, 7] where r <= c.draftTokens + 1 {
+                            Inkling2Model.prewarmFeaturesOneCopy(rows: r, width: c.featureWidth / 4)
+                        }
                         model.prewarmShortlistTouch()
                     }
                     if model.canUseFusedContiguousSDPA {
@@ -359,7 +362,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                             let wv = (0 ..< 3).map { _ in MLXArray.zeros([1, c.numKeyValueHeads, 16, c.headDim], dtype: .bfloat16) }
                             eval(wk + wv)
                             let ep = target.dsparkEmbeddingParameters
-                            for kWarm in [2, 3, 4] where kWarm <= c.draftTokens {
+                            for kWarm in [2, 3, 4, 5, 6] where kWarm <= c.draftTokens {
                                 let fs = model.fusedSpecPreambleAndContextKV(
                                     targets: MLXArray.zeros([1, kWarm + 1], dtype: .int32),
                                     drafts: MLXArray.zeros([1, kWarm], dtype: .int32),

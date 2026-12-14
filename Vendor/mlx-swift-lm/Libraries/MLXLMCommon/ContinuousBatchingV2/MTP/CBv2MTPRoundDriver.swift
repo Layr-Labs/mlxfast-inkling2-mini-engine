@@ -965,7 +965,7 @@ final class CBv2MTPRoundDriver {
             && config.maxSpeculativeBatch == 1 && config.acceptance == .exact
             && config.verificationMode == .rectangularExact
             && usesRequestStatefulDrafter && drafter is any CBv2MTPExternalDraftBypassing
-            && EngineLoopV2.mtpLookupExtendK <= 3
+            && EngineLoopV2.mtpLookupExtendK < CBv2PagedSpeculation.maxSpeculativeSpan
     }
 
     private static func burstDepth(_ run: Int) -> Int {

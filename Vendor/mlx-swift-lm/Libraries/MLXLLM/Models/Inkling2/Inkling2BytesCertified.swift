@@ -2085,12 +2085,15 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             const uint nhb = (i + 1 < NI) ? uint(hBlk[(i + 1) * 32]) : 0u;
             const uint xIdx = uint(i) * 64u + lane * 2u;
             const uint p0 = cur.x, p1 = cur.y;
-            if constexpr (R_CONST <= 2) {
+            if constexpr (R_CONST <= 3) {
                 half4 x0[R_CONST], x1[R_CONST];
+                const device uint4* x8 = (const device uint4*)xRot;
+                const uint x8Idx = uint(i) * 32u + lane;
                 #pragma unroll
                 for (int r = 0; r < R_CONST; ++r) {
-                    x0[r] = x4[size_t(r) * (K / 4) + xIdx];
-                    x1[r] = x4[size_t(r) * (K / 4) + xIdx + 1u];
+                    const uint4 xp = x8[size_t(r) * (K / 8) + x8Idx];
+                    x0[r] = as_type<half4>(xp.xy);
+                    x1[r] = as_type<half4>(xp.zw);
                 }
                 #define DSVQ_ROW_R(T, I0, I1) { \
                     const half4 w0 = as_type<half4>(INK2_DSVQ[(I0)]); \
@@ -2249,7 +2252,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                 w0 & 0xFFFFFFu, w1 & 0xFFFFFFu, w2 & 0xFFFFFFu,
                 (w0 >> 24) | ((w1 >> 16) & 0xFF00u) | ((w2 >> 8) & 0xFF0000u)
             };
-            if constexpr (R_CONST <= 2) {
+            if constexpr (R_CONST <= 3) {
                 half4 x0[R_CONST], x1[R_CONST];
                 #pragma unroll
                 for (int r = 0; r < R_CONST; r++) ink2_u4_f16(x4[size_t(r) * CW + idx], x0[r], x1[r]);
@@ -5632,7 +5635,7 @@ for (int c=int(tid);c<lr;c+=NT) {
         let v = inputRows.dim(0), outCols = q3.list.dim(0)
         let blks = (outCols + 3) / 4
         if q3.isVQ225, let wBar = naxWBar {
-            let bm = Self.dsparkQ3BM, groups = (blks + bm - 1) / bm, threads = 32 * bm
+            let bm = Self.dsparkQ3BM == 2 ? 4 : Self.dsparkQ3BM, groups = (blks + bm - 1) / bm, threads = 32 * bm
             let prep = Self.launchCache.launch(LaunchKey(kind: 61, a: v, b: columns, c: 0, d: 0)) {
                 Self.prepShortlistFWHTKernel.prepare(
                     template: [("K", columns)],
@@ -5649,7 +5652,7 @@ for (int c=int(tid);c<lr;c+=NT) {
             }([q3.codes3, q3.scales3, q3.rowScale3, prep[0], prep[1]])[0]
         }
         let p2 = Self.dsparkQ3P2Lut
-        let bm = Self.dsparkQ3BM, groups = (blks + bm - 1) / bm, threads = 32 * bm
+        let bm = Self.dsparkQ3BM == 2 ? 4 : Self.dsparkQ3BM, groups = (blks + bm - 1) / bm, threads = 32 * bm
         let lowReg = Self.dsparkQ3LowReg && (v == 3 || v == 4)
         return Self.launchCache.launch(
             LaunchKey(kind: 10, a: v, b: outCols, c: columns, d: (bm << 2) | (p2 ? 2 : 0) | (lowReg ? 1 : 0))
