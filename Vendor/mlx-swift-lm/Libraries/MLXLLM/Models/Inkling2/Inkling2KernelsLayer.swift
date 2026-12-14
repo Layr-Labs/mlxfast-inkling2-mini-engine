@@ -72,6 +72,7 @@ extension Inkling2Kernels {
     final class LocalLaunchCache {
         private static let threadKey = "darkbloom.inkling2.layerLaunchCache"
         private var table: [LaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
+        private var front = Inkling2LaunchFront<LaunchKey, MLXFast.MLXFastKernel.Launch>()
         static var current: LocalLaunchCache {
             let d = Thread.current.threadDictionary
             if let c = d[threadKey] as? LocalLaunchCache { return c }
@@ -79,8 +80,16 @@ extension Inkling2Kernels {
         }
         @inline(__always)
         func launch(_ key: LaunchKey, _ make: () -> MLXFast.MLXFastKernel.Launch) -> MLXFast.MLXFastKernel.Launch {
-            if let hit = table[key] { return hit }
-            let v = Inkling2Kernels.launches.launch(key, make); table[key] = v; return v
+            let hint = key.kernel &+ (key.b &* 17) &+ (key.c &* 31) &+ key.d
+            if let hit = front.lookup(key, hint: hint) { return hit }
+            if let hit = table[key] {
+                front.record(key, hint: hint, value: hit)
+                return hit
+            }
+            let built = Inkling2Kernels.launches.launch(key, make)
+            table[key] = built
+            front.record(key, hint: hint, value: built)
+            return built
         }
     }
 
@@ -663,6 +672,32 @@ if (valid && sub == 0) out[gid] = static_cast<OT>(total);
     enum TransformedInput {
         case gateTails(vals: MLXArray, parts: MLXArray, norms: [MLXArray], eps: Float)
         case outputGate(attended: MLXArray, products: MLXArray, offset: Int)
+    }
+
+    /// Prime the per-layer bindings after the coded banks exist. The touch input
+    /// changes the Metal function signature, so warm the same variant as decode.
+    static func warmPairedProjections(_ layers: [PreparedLayer?], dtype: DType) {
+        guard dtype == .bfloat16, Device.defaultDevice().deviceType == .gpu,
+            Inkling2BytesProjection.active, Inkling2Diagnostics.section == nil,
+            ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_WARM_PAIRED_PROJ"] != "0"
+        else { return }
+        let bytes = Inkling2BytesProjection.slcTouchQkvMB * 1024 * 1024
+        for layer in layers {
+            guard let layer else { continue }
+            var outputs = [MLXArray]()
+            for plan in [layer.pairedShared, layer.pairedDistinct] {
+                guard let plan else { continue }
+                let pairs = plan.zeroPairs()
+                let touch = bytes > 0 ? (bytes: bytes, orderDep: pairs) : nil
+                for rows in [3, 4] where Inkling2BytesProjection.pairedRows(rows) {
+                    if let product = plan.product(pairs, rows: rows, touch: touch) {
+                        outputs.append(product)
+                    }
+                }
+            }
+            // Bound temporary storage and synchronize only once per layer.
+            if !outputs.isEmpty { eval(outputs) }
+        }
     }
 
     struct PreparedSegments {
@@ -4363,6 +4398,65 @@ extension Inkling2Kernels {
         private var prevExpertIdsBySlot: [Int: ExpertIdRecord] = [:]
         private var lastExpertIds: ExpertIdRecord?
 
+        final class ExpertResolved: @unchecked Sendable {
+            let gateUpPS: Inkling2NVFP4Scales5Bank?
+            let downPS: Inkling2NVFP4Scales5Bank?
+            let gateUpTile: Inkling2ExpertWeightTiles.WeightEntry?
+            let downTile: Inkling2ExpertWeightTiles.WeightEntry?
+            let gateUpP6: Inkling2MX8Pair6Bank?
+            let downP6: Inkling2MX8Pair6Bank?
+            let gateUpMxPlane: MLXArray?
+            let downMxPlane: MLXArray?
+            let touchW: MLXArray
+
+            init(
+                gateUpPS: Inkling2NVFP4Scales5Bank?, downPS: Inkling2NVFP4Scales5Bank?,
+                gateUpTile: Inkling2ExpertWeightTiles.WeightEntry?, downTile: Inkling2ExpertWeightTiles.WeightEntry?,
+                gateUpP6: Inkling2MX8Pair6Bank?, downP6: Inkling2MX8Pair6Bank?,
+                gateUpMxPlane: MLXArray?, downMxPlane: MLXArray?, touchW: MLXArray
+            ) {
+                self.gateUpPS = gateUpPS; self.downPS = downPS
+                self.gateUpTile = gateUpTile; self.downTile = downTile
+                self.gateUpP6 = gateUpP6; self.downP6 = downP6
+                self.gateUpMxPlane = gateUpMxPlane; self.downMxPlane = downMxPlane
+                self.touchW = touchW
+            }
+        }
+        private var cachedExpertResolved: ExpertResolved?
+
+        func resolveExperts(hidden: Int) -> ExpertResolved? {
+            if let hit = cachedExpertResolved { return hit }
+            guard let guSc = gateUp.scales, let dnSc = downBank.scales else { return nil }
+            let inter = gateUp.outputs / 2
+            guard let guPS = Inkling2NVFP4Scales5.lookup(guSc, format: gateUp.format, k: hidden),
+                let dnPS = Inkling2NVFP4Scales5.lookup(dnSc, format: downBank.format, k: inter)
+            else { return nil }
+            let guTile = !guPS.isMX && Inkling2ExpertWeightTiles.upEnabled
+                ? Inkling2ExpertWeightTiles.lookupEntry(gateUp.weight) : nil
+            let dnTile = !dnPS.isMX && (Inkling2ExpertWeightTiles.downEnabled || Inkling2ExpertWeightTiles.bitrevMode >= 1)
+                ? Inkling2ExpertWeightTiles.lookupEntry(downBank.weight) : nil
+            let moeBit4 = (Inkling2Kernels.expertMoeR2Opt & 4) != 0
+            let guP6 = (guPS.isMX && Inkling2Kernels.expertMxPair6MaxB >= 1)
+                ? Inkling2MX8Pair6.lookup(gateUp.weight) : nil
+            let dnP6 = (dnPS.isMX && Inkling2Kernels.expertMxPair6MaxB >= 1 && Inkling2Kernels.expertMxPair6Down)
+                ? Inkling2MX8Pair6.lookup(downBank.weight) : nil
+            let guMxP = guPS.isMX && moeBit4 && guP6 == nil ? Inkling2MXPlane.decode(gateUp.weight) : nil
+            let dnMxP = dnPS.isMX && moeBit4 && dnP6 == nil ? Inkling2MXPlane.decode(downBank.weight) : nil
+            let tw: MLXArray
+            if gateUp.format == .mxfp8 && moeBit4 && Inkling2Kernels.expertMxPair6MaxB == 0 {
+                tw = guMxP ?? gateUp.weight
+            } else if gateUp.format == .nvfp4 && Inkling2ExpertWeightTiles.upEnabled {
+                tw = guTile?.packed ?? gateUp.weight
+            } else {
+                tw = gateUp.weight
+            }
+            let res = ExpertResolved(
+                gateUpPS: guPS, downPS: dnPS, gateUpTile: guTile, downTile: dnTile,
+                gateUpP6: guP6, downP6: dnP6, gateUpMxPlane: guMxP, downMxPlane: dnMxP, touchW: tw)
+            cachedExpertResolved = res
+            return res
+        }
+
         func predictedExpertIds(slot: Int, preferPrevPass: Bool) -> (ids: MLXArray, liveRows: MLXArray)? {
             slcLock.withLock {
                 if preferPrevPass, let prev = lastExpertIds { return (prev.ids, prev.liveRows) }
@@ -4779,8 +4873,11 @@ extension Inkling2Kernels {
             postAttnState = fusedPost.convState
             let prediction = moeSlcActive
                 ? prep.predictedExpertIds(slot: slot, preferPrevPass: msg != nil) : nil
+            let resolvedExp = prep.resolveExperts(hidden: h)
             let moeTouchW: MLXArray
-            if prediction != nil && prep.gateUp.format == .mxfp8 && (expertMoeR2Opt & 4) != 0
+            if let resolvedExp {
+                moeTouchW = resolvedExp.touchW
+            } else if prediction != nil && prep.gateUp.format == .mxfp8 && (expertMoeR2Opt & 4) != 0
                 && expertMxPair6MaxB == 0
             {
                 moeTouchW = Inkling2MXPlane.decode(prep.gateUp.weight) ?? prep.gateUp.weight
@@ -4789,11 +4886,14 @@ extension Inkling2Kernels {
             } else {
                 moeTouchW = prep.gateUp.weight
             }
-            func touch(_ dep: MLXArray, _ startKB: Int, _ spanKB: Int) -> MLXArray? {
+            func touch(
+                _ dep: MLXArray, _ startKB: Int, _ spanKB: Int,
+                ranks: Inkling2BytesProjection.TouchRanks = .independent
+            ) -> MLXArray? {
                 guard let prediction else { return nil }
                 return Inkling2BytesProjection.slcTouchExpertsRanked(
                     moeTouchW, experts: prep.gateUp.experts, predIds: prediction.ids,
-                    predLiveRows: prediction.liveRows, orderDep: dep, startKB: startKB, spanKB: spanKB)
+                    predLiveRows: prediction.liveRows, orderDep: dep, startKB: startKB, spanKB: spanKB, ranks: ranks)
             }
             let waves = (b == 1 && ((rows == 3 && canPackPlan) || rows == 4) && mlpGate != nil && msg != nil
                 && prep.gateUp.format == .nvfp4 && moeTouchW.nbytes == 128 * 2304 * 1152)
@@ -4802,7 +4902,8 @@ extension Inkling2Kernels {
             if let mlpGate, let msg {
                 // Depends aliases the original input. The next kernel binds only
                 // that buffer. The touch and the mix both read the residual.
-                let early = waves > 1 ? touch(residual, 0, 768) : nil
+                let share = waves == 2 && Inkling2BytesProjection.shareTouchRanks
+                let early = waves > 1 ? touch(residual, 0, 768, ranks: share ? .write : .independent) : nil
                 let mixInput = early.map { depends(input: residual, dependencies: [$0]) } ?? residual
                 let postDown = rowMixDown(
                     partial: mixInput, convolved: nil, blocks: mlpBlocks, queries: prep.mlpQueryFP32, norms: prep.mlpNorms,
@@ -4818,7 +4919,9 @@ extension Inkling2Kernels {
                 // The last span retains the existing direct dependency into gate/up.
                 // Its predecessor has already crossed a mix or gate buffer barrier.
                 if let early {
-                    moeSlcDep = touch(middle ?? early, middle == nil ? 768 : 1152, 768)
+                    moeSlcDep = touch(
+                        middle ?? early, middle == nil ? 768 : 1152, 768,
+                        ranks: share ? .read : .independent)
                 }
                 if rows >= 2, let fr = messageGatesFlatScaleAndRouter(
                     mlpGate, pre: postDown == nil ? post[0] : nil, down: postDown?[1],
@@ -4975,26 +5078,26 @@ extension Inkling2Kernels {
         let writeRT = engine == nil || Inkling2Diagnostics.section != nil
         let postMLPGated = (b == 1 && capture && convKernel == 4 && (2 ... 8).contains(l))
         // Capture verify visits: let the NVFP4 down launch fold in the 1D capture post-MLP.
+        let needLiveRows = (fusedDownPostEnabled && postMLPGated && postMLPCapture1DActive) || moeSlcActive
+        let curLiveRows = needLiveRows ? liveRowsScalar(allowSkip: true) : nil
         let fusedPost: FusedPostRequest? =
             fusedDownPostEnabled && postMLPGated && postMLPCapture1DActive
             ? FusedPostRequest(
                 indices: indices, routeWeights: routeWeights, postMLPPrev: postMLPPrev,
                 convFlat: prep.postMLPConvFlat, residual: residual, postAttnState: postAttnState,
-                liveRows: liveRowsScalar(allowSkip: true),
+                liveRows: curLiveRows!,
                 sibling: (l == 3 || l == 4 ? Inkling2SiblingVerify.current : nil) ?? Inkling2SiblingVerify.zero,
                 rows: l, writeRT: writeRT, referenceRounding: referenceRounding)
             : nil
-        if moeSlcActive {
-            let curLiveRows = liveRowsScalar(allowSkip: true)
+        if moeSlcActive, let curLiveRows {
             prep.recordExpertIds(indices, liveRows: curLiveRows, slot: slot)
         }
-        guard let expertOutputs = Self.$fusedPostRequest.withValue(fusedPost, operation: {
-            expertsUpDown(
-                mlpInput, indices: indices, gateUp: prep.gateUp, down: prep.downBank,
-                gateCap: layer.mlp.gateSoftcap, upCap: layer.mlp.upSoftcap,
-                skipDeadZero: postMLPGated && Inkling2Diagnostics.section == nil,
-                slcDep: moeSlcDep, launchCache: lc)
-        })
+        guard let expertOutputs = expertsUpDown(
+            mlpInput, indices: indices, gateUp: prep.gateUp, down: prep.downBank,
+            gateCap: layer.mlp.gateSoftcap, upCap: layer.mlp.upSoftcap,
+            skipDeadZero: postMLPGated && Inkling2Diagnostics.section == nil,
+            slcDep: moeSlcDep, launchCache: lc, fusedPost: fusedPost,
+            resolved: prep.resolveExperts(hidden: h))
         else { preconditionFailure("Inkling2 fused layer: experts not covered") }
 
         let finished: [MLXArray]

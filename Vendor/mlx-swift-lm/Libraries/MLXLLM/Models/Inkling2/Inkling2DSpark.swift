@@ -583,11 +583,23 @@ public final class Inkling2DSparkModel: Module {
     private final class LaunchCache: @unchecked Sendable {
         private let lock = NSLock()
         private var cache: [LaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
+        private var front = Inkling2LaunchFront<LaunchKey, MLXFast.MLXFastKernel.Launch>()
         func launch(_ key: LaunchKey, _ make: () -> MLXFast.MLXFastKernel.Launch) -> MLXFast.MLXFastKernel.Launch {
             lock.withLock {
-                if let hit = cache[key] { return hit }
-                if cache.count > 2048 { cache.removeAll() }
-                let built = make(); cache[key] = built; return built
+                let hint = key.kind &+ (key.a &* 17) &+ (key.b &* 31) &+ key.d
+                if let hit = front.lookup(key, hint: hint) { return hit }
+                if let hit = cache[key] {
+                    front.record(key, hint: hint, value: hit)
+                    return hit
+                }
+                if cache.count > 2048 {
+                    cache.removeAll()
+                    front = .init()
+                }
+                let built = make()
+                cache[key] = built
+                front.record(key, hint: hint, value: built)
+                return built
             }
         }
     }
@@ -5791,7 +5803,7 @@ public final class Inkling2DSparkModel: Module {
             let touchVectors = min(dsparkSlcBytes, o?.weight.nbytes ?? 0) / 128
             let attendedFlat: MLXArray
             var dsparkODep: MLXArray?
-            if touchVectors > 0, let o, o.fastKind == 7, c.headDim == 128 {
+            if touchVectors > 0, let o, (o.fastKind == 6 || o.fastKind == 7), c.headDim == 128 {
                 attendedFlat = Self.runCached(209, qRows, c.numAttentionHeads, touchVectors, sk,
                     [part[0], part[1], part[2], o.weight]) {
                     Self.sdpaMergeTouchKernel.prepare(
