@@ -603,6 +603,62 @@ public final class Inkling2BytesRows: @unchecked Sendable {
                     bytes_pre_mma_esc_row(a1, wA.w, wB.x, wB.y, b2, correction, esc, offs, row0 + d1, k0, ub, vb);
                 }
             }
+            inline void bytes_pre_mma_interleaved(
+                thread simdgroup_float8x8& a0, thread simdgroup_float8x8& a1,
+                uint4 wA, uint2 wB, uint tag, uint fallback, const device uint* esc, const device uint* offs,
+                uint row0, uint d1, uint k0, uint b2, bfloat4 ub, bfloat4 vb) {
+                // The tag is uniform in a SIMD group. Only the search tag
+                // needs side lists. For the other tags, interleave the two
+                // accumulator chains, retaining x, y, z, w order in each.
+                if (__builtin_expect(tag == fallback, 0)) {
+                    bytes_pre_mma_esc_row(a0, wA.x, wA.y, wA.z, b2, 0u, esc, offs, row0, k0, ub, vb);
+                    bytes_pre_mma_esc_row(a1, wA.w, wB.x, wB.y, b2, 0u, esc, offs, row0 + d1, k0, ub, vb);
+                    return;
+                }
+                const uint4 raw0 = uint4(wA.xyz & 0x87FF87FFu, bytes_pre_q67(wA.x, wA.y, wA.z));
+                const uint4 raw1 = uint4(uint3(wA.w, wB) & 0x87FF87FFu, bytes_pre_q67(wA.w, wB.x, wB.y));
+                uint4 p0 = raw0 + b2, p1 = raw1 + b2;
+                if (__builtin_expect(tag != 0u, 0)) {
+                    // Only code 15 carries into bit 11 in either half of each word.
+                    const uint correction = 15u + tag;
+                    p0 -= (((raw0 + 0x00800080u) & 0x08000800u) >> 4u) * correction;
+                    p1 -= (((raw1 + 0x00800080u) & 0x08000800u) >> 4u) * correction;
+                }
+                bytes_mma_1pair(a0, p0.x, ub.x, vb.x);
+                bytes_mma_1pair(a1, p1.x, ub.x, vb.x);
+                bytes_mma_1pair(a0, p0.y, ub.y, vb.y);
+                bytes_mma_1pair(a1, p1.y, ub.y, vb.y);
+                bytes_mma_1pair(a0, p0.z, ub.z, vb.z);
+                bytes_mma_1pair(a1, p1.z, ub.z, vb.z);
+                bytes_mma_1pair(a0, p0.w, ub.w, vb.w);
+                bytes_mma_1pair(a1, p1.w, ub.w, vb.w);
+            }
+
+            // Paired QKV and prepacked output projection have equal-length
+            // splits. Index directly so every iteration has the same loads,
+            // including the last. Each block has 192 uints and 8 input uint4s.
+            template <int NSB, int SK>
+            inline void bytes_pre_paired_split(
+                thread simdgroup_float8x8& a0, thread simdgroup_float8x8& a1,
+                const device uint* tile, const device uint4* pairs, uint lane, uint em,
+                const device uint* esc, const device uint* offs,
+                uint row0, uint d1, uint k0, uint b2) {
+                constexpr uint bits = NSB <= 10 * SK ? 3u : 2u;
+                constexpr uint search = (1u << bits) - 1u;
+                #pragma clang loop unroll_count(2)
+                for (uint i = 0; i < NSB / SK; ++i) {
+                    const device uint* wp = tile + i * (SK * 192u);
+                    const uint4 wA = ((const device uint4*)wp)[lane];
+                    const uint2 wB = ((const device uint2*)(wp + 128u))[lane];
+                    const uint4 xy = pairs[i * (SK * 8u)];
+                    const bfloat4 ub = as_type<bfloat4>(ushort4(xy));
+                    const bfloat4 vb = as_type<bfloat4>(ushort4(xy >> 16u));
+                    bytes_pre_mma_interleaved(a0, a1, wA, wB, em & search, search, esc, offs,
+                        row0, d1, k0 + i * (SK * 32u), b2, ub, vb);
+                    em >>= bits;
+                }
+            }
+
             inline void bytes_mma_4x_bf16(
                 thread simdgroup_float8x8& acc, uint4 wp, bfloat4 ub, bfloat4 vb) {
                 const bfloat2 q0 = as_type<bfloat2>(wp.x), q1 = as_type<bfloat2>(wp.y);
@@ -1532,7 +1588,11 @@ constexpr int STRIDE = SEG_COMPACT == 1 ? 48 : (SEG_COMPACT == 2 ? 64 : 128);
 alignas(16) threadgroup float buf[SK * STRIDE];
 simdgroup_float8x8 a0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 simdgroup_float8x8 a1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-if (ks < NSB) {
+if constexpr (PAIRED_X && SK == 8 && K == 2304) {
+    const device uint* tile = packed + (size_t(gtile) * NSB + ks) * 192u;
+    bytes_pre_paired_split<NSB, SK>(a0, a1, tile, pairInput, lane, em, esc, offs,
+        wrow0, d1, uint(ks) * 32u + sub * 8u, B2);
+} else if (ks < NSB) {
     const device uint* tp = packed + (size_t(gtile) * NSB + ks) * 192u;
     uint4 wA = ((const device uint4*)tp)[lane];
     uint2 wB = ((const device uint2*)(tp + 128u))[lane];
@@ -2169,7 +2229,13 @@ if constexpr (O_WAVE) {
 }
 simdgroup_float8x8 a0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 simdgroup_float8x8 a1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-if (ks < NSB) {
+if constexpr (PREPACKED && SK == 8 && K == 3072 && O_WAVE && \(wave4 ? "true" : "false")) {
+    const device uint* tile = packed + (size_t(gtile) * NSB + ks) * 192u;
+    const device uint4* pairAtt = (const device uint4*)(att + (fn != 0u ? 2u * uint(K) : 0u))
+        + uint(ks) * 8u + fm;
+    bytes_pre_paired_split<NSB, SK>(a0, a1, tile, pairAtt, lane, em, esc, offs,
+        wrow0, 8u, uint(ks) * 32u + sub * 8u, B2);
+} else if (ks < NSB) {
     const device uint* tp = packed + (size_t(gtile) * NSB + ks) * 192u;
     uint4 wA = ((const device uint4*)tp)[lane];
     uint2 wB = ((const device uint2*)(tp + 128u))[lane];
