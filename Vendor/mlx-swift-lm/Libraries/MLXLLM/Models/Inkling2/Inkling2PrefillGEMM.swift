@@ -332,7 +332,8 @@ enum Inkling2PrefillGEMM {
 
     static func fastMatmul3(
         _ xQ: MLXArray, _ xK: MLXArray, _ xV: MLXArray,
-        wQ: MLXArray, pwQ: MLXArray?, wK: MLXArray, wV: MLXArray
+        wQ: MLXArray, pwQ: MLXArray?, wK: MLXArray, wV: MLXArray,
+        pwK: MLXArray? = nil, pwV: MLXArray? = nil
     ) -> (MLXArray, MLXArray, MLXArray)? {
         guard groupedCtrlQkvEnabled, fastActive, !Inkling2RowExact.active, !Inkling2RowExact.invariantPrefill,
             all64Enabled, !envFastConfig.forced,
@@ -340,18 +341,23 @@ enum Inkling2PrefillGEMM {
             xQ.dtype == .bfloat16, xK.dtype == .bfloat16, xV.dtype == .bfloat16
         else { return nil }
         let shape = xQ.shape, k = shape.last!, m = xQ.size / max(k, 1)
-        let qw = pwQ ?? wQ
-        let nq = qw.dim(0), nk = wK.dim(0), nv = wV.dim(0)
-        guard k == 2304, m >= 256, m % 64 == 0, nq == 6592, nk == 1024, nv == 1024,
-            qw.dim(1) == k, wK.dim(1) == k, wV.dim(1) == k,
-            qw.dtype == .bfloat16, wK.dtype == .bfloat16, wV.dtype == .bfloat16
+        let qw = pwQ ?? wQ, kw = pwK ?? wK, vw = pwV ?? wV
+        let nq = qw.dim(0), nk = kw.dim(0), nv = vw.dim(0)
+        guard k == 2304, m >= 256, m % 64 == 0,
+            nq % 64 == 0, nq >= 1024, (nk == 1024 || nk == 1088), (nv == 1024 || nv == 1088),
+            qw.dim(1) == k, kw.dim(1) == k, vw.dim(1) == k,
+            qw.dtype == .bfloat16, kw.dtype == .bfloat16, vw.dtype == .bfloat16
         else { return nil }
         // Trigger boot warmup parity verification on the three shapes so their LaunchKeys stay warm.
-        // Gate on the parity-verified pp64x64 pin: a timed alternate is bit-identical to it, and the
-        // single grouped launch replaces all three per-shape launches.
-        guard fastResolver.verified(m: m, weight: qw, dtype: .bfloat16) == pp64x64,
-            fastResolver.verified(m: m, weight: wK, dtype: .bfloat16) == pp64x64,
-            fastResolver.verified(m: m, weight: wV, dtype: .bfloat16) == pp64x64
+        // Gate on the parity-verified pp64x64 / refillConfig pin: all execute identical ascending
+        // K-16 dg::mma<T> into FP32 accumulators (0-ULP), and the single grouped launch replaces
+        // all three per-shape launches (including NK=NV=1088 full-attention visits).
+        let vQ = fastResolver.verified(m: m, weight: qw, dtype: .bfloat16)
+        let vK = fastResolver.verified(m: m, weight: kw, dtype: .bfloat16)
+        let vV = fastResolver.verified(m: m, weight: vw, dtype: .bfloat16)
+        guard vQ == pp64x64,
+            (vK == pp64x64 || vK == refillConfig),
+            (vV == pp64x64 || vV == refillConfig)
         else { return nil }
         let tilesM = m / 64, tilesTot = (nq + nk + nv) / 64
         let swiz = tilesM >= 8 ? 3 : 2
@@ -361,13 +367,13 @@ enum Inkling2PrefillGEMM {
             let span = 1 << swiz
             let built = ppGrouped3Kernel.prepare(
                 template: [("T", DType.bfloat16), ("NQ", nq), ("NK", nk), ("NV", nv), ("K", k), ("SWIZ", swiz)],
-                grid: ((tilesTot * span) * 128, (tilesM + span - 1) / span, 1), threadGroup: (128, 1, 1),
+                grid: ((tilesTot * span) * 64, (tilesM + span - 1) / span, 1), threadGroup: (64, 1, 1),
                 outputShapes: [[m, nq], [m, nk], [m, nv]],
                 outputDTypes: [.bfloat16, .bfloat16, .bfloat16])
             grouped3Cache[key] = built
             return built
         }
-        let out = launch([xQ.reshaped(m, k), xK.reshaped(m, k), xV.reshaped(m, k), qw, wK, wV])
+        let out = launch([xQ.reshaped(m, k), xK.reshaped(m, k), xV.reshaped(m, k), qw, kw, vw])
         let baseShape = Array(shape.dropLast())
         return (out[0].reshaped(baseShape + [nq]), out[1].reshaped(baseShape + [nk]), out[2].reshaped(baseShape + [nv]))
     }
@@ -1282,47 +1288,43 @@ const int N_use = (arm == 0) ? NQ : ((arm == 1) ? NK : NV);
 const device T* x = (arm == 0) ? xq : ((arm == 1) ? xk : xv);
 const device T* w = (arm == 0) ? wq : ((arm == 1) ? wk : wv);
 device T* y = (arm == 0) ? yq : ((arm == 1) ? yk : yv);
-const int r0 = ty * 64 + int(sg / 2) * 32, c0 = local_tx * 64 + int(sg % 2) * 32;
+const int r0 = ty * 64 + int(sg) * 32, c0 = local_tx * 64;
 if (r0 >= M || c0 >= N_use) return;
 const short2 fc = dg::coord(lane);
 const device T* ap = x + size_t(r0 + int(fc.y)) * K + int(fc.x);
 const device T* bp = w + size_t(c0 + int(fc.y)) * K + int(fc.x);
-const int ao0 = 0, ao1 = 8 * K, ao2 = 16 * K, ao3 = 24 * K;
-const int bo0 = 0, bo1 = 8 * K, bo2 = 16 * K, bo3 = 24 * K;
-vec<float, 8> c00 = 0.0f, c01 = 0.0f, c10 = 0.0f, c11 = 0.0f;
-vec<T, 8> a0, a1, b0_0, b0_1, b1_0, b1_1;
-dg::load_pair(a0, a1, ap, ao0, ao1, ao2, ao3);
-dg::load_pair(b0_0, b0_1, bp, bo0, bo1, bo2, bo3);
+vec<float, 8> c00a = 0.0f, c00b = 0.0f;
+vec<float, 8> c01a = 0.0f, c01b = 0.0f;
+vec<float, 8> c10a = 0.0f, c10b = 0.0f;
+vec<float, 8> c11a = 0.0f, c11b = 0.0f;
+vec<T, 8> a0, a1, b0a, b0b, b1a, b1b;
 _Pragma("clang loop unroll(disable)")
-for (int k0 = 0; k0 < K - 32; k0 += 32) {
-    dg::load_pair(b1_0, b1_1, bp + 16, bo0, bo1, bo2, bo3);
-    dg::mma<T>(c00, c01, a0, b0_0, b0_1);
-    dg::load_frag(a0, ap + 16, ao0, ao1);
-    dg::mma<T>(c10, c11, a1, b0_0, b0_1);
-    dg::load_frag(a1, ap + 16, ao2, ao3);
-    ap += 32; bp += 32;
-    dg::load_pair(b0_0, b0_1, bp, bo0, bo1, bo2, bo3);
-    dg::mma<T>(c00, c01, a0, b1_0, b1_1);
-    dg::load_frag(a0, ap, ao0, ao1);
-    dg::mma<T>(c10, c11, a1, b1_0, b1_1);
-    dg::load_frag(a1, ap, ao2, ao3);
+for (int k = 0; k < K; k += 16) {
+    dg::load_pair(b0a, b0b, bp + 0, 0 * K, 8 * K, 16 * K, 24 * K);
+    dg::load_frag(a0, ap + 0, 0 * K, 8 * K);
+    dg::mma<T>(c00a, c00b, a0, b0a, b0b);
+    dg::load_frag(a1, ap + 0, 16 * K, 24 * K);
+    dg::mma<T>(c10a, c10b, a1, b0a, b0b);
+    dg::load_pair(b1a, b1b, bp + 0, 32 * K, 40 * K, 48 * K, 56 * K);
+    dg::mma<T>(c01a, c01b, a0, b1a, b1b);
+    dg::mma<T>(c11a, c11b, a1, b1a, b1b);
+    ap += 16; bp += 16;
 }
-dg::load_pair(b1_0, b1_1, bp + 16, bo0, bo1, bo2, bo3);
-dg::mma<T>(c00, c01, a0, b0_0, b0_1);
-dg::load_frag(a0, ap + 16, ao0, ao1);
-dg::mma<T>(c10, c11, a1, b0_0, b0_1);
-dg::load_frag(a1, ap + 16, ao2, ao3);
-dg::mma<T>(c00, c01, a0, b1_0, b1_1);
-dg::mma<T>(c10, c11, a1, b1_0, b1_1);
 if (arm == 0) {
-    dg::store_frag16x32<T, NQ, true, true>(y, M, r0, c0, fc, c00, c01);
-    dg::store_frag16x32<T, NQ, true, true>(y, M, r0 + 16, c0, fc, c10, c11);
+    dg::store_frag16x32<T, NQ, true, true>(y, M, r0 + 0, c0 + 0, fc, c00a, c00b);
+    dg::store_frag16x32<T, NQ, true, true>(y, M, r0 + 0, c0 + 32, fc, c01a, c01b);
+    dg::store_frag16x32<T, NQ, true, true>(y, M, r0 + 16, c0 + 0, fc, c10a, c10b);
+    dg::store_frag16x32<T, NQ, true, true>(y, M, r0 + 16, c0 + 32, fc, c11a, c11b);
 } else if (arm == 1) {
-    dg::store_frag16x32<T, NK, true, true>(y, M, r0, c0, fc, c00, c01);
-    dg::store_frag16x32<T, NK, true, true>(y, M, r0 + 16, c0, fc, c10, c11);
+    dg::store_frag16x32<T, NK, true, true>(y, M, r0 + 0, c0 + 0, fc, c00a, c00b);
+    dg::store_frag16x32<T, NK, true, true>(y, M, r0 + 0, c0 + 32, fc, c01a, c01b);
+    dg::store_frag16x32<T, NK, true, true>(y, M, r0 + 16, c0 + 0, fc, c10a, c10b);
+    dg::store_frag16x32<T, NK, true, true>(y, M, r0 + 16, c0 + 32, fc, c11a, c11b);
 } else {
-    dg::store_frag16x32<T, NV, true, true>(y, M, r0, c0, fc, c00, c01);
-    dg::store_frag16x32<T, NV, true, true>(y, M, r0 + 16, c0, fc, c10, c11);
+    dg::store_frag16x32<T, NV, true, true>(y, M, r0 + 0, c0 + 0, fc, c00a, c00b);
+    dg::store_frag16x32<T, NV, true, true>(y, M, r0 + 0, c0 + 32, fc, c01a, c01b);
+    dg::store_frag16x32<T, NV, true, true>(y, M, r0 + 16, c0 + 0, fc, c10a, c10b);
+    dg::store_frag16x32<T, NV, true, true>(y, M, r0 + 16, c0 + 32, fc, c11a, c11b);
 }
 """#,
         header: header, ensureRowContiguous: true)
