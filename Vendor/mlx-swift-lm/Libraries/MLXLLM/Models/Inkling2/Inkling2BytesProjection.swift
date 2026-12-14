@@ -603,6 +603,62 @@ public final class Inkling2BytesRows: @unchecked Sendable {
                     bytes_pre_mma_esc_row(a1, wA.w, wB.x, wB.y, b2, correction, esc, offs, row0 + d1, k0, ub, vb);
                 }
             }
+            inline void bytes_pre_mma_interleaved(
+                thread simdgroup_float8x8& a0, thread simdgroup_float8x8& a1,
+                uint4 wA, uint2 wB, uint tag, uint fallback, const device uint* esc, const device uint* offs,
+                uint row0, uint d1, uint k0, uint b2, bfloat4 ub, bfloat4 vb) {
+                // The tag is uniform in a SIMD group. Only the search tag
+                // needs side lists. For the other tags, interleave the two
+                // accumulator chains, retaining x, y, z, w order in each.
+                if (__builtin_expect(tag == fallback, 0)) {
+                    bytes_pre_mma_esc_row(a0, wA.x, wA.y, wA.z, b2, 0u, esc, offs, row0, k0, ub, vb);
+                    bytes_pre_mma_esc_row(a1, wA.w, wB.x, wB.y, b2, 0u, esc, offs, row0 + d1, k0, ub, vb);
+                    return;
+                }
+                const uint4 raw0 = uint4(wA.xyz & 0x87FF87FFu, bytes_pre_q67(wA.x, wA.y, wA.z));
+                const uint4 raw1 = uint4(uint3(wA.w, wB) & 0x87FF87FFu, bytes_pre_q67(wA.w, wB.x, wB.y));
+                uint4 p0 = raw0 + b2, p1 = raw1 + b2;
+                if (__builtin_expect(tag != 0u, 0)) {
+                    // Only code 15 carries into bit 11 in either half of each word.
+                    const uint correction = 15u + tag;
+                    p0 -= (((raw0 + 0x00800080u) & 0x08000800u) >> 4u) * correction;
+                    p1 -= (((raw1 + 0x00800080u) & 0x08000800u) >> 4u) * correction;
+                }
+                bytes_mma_1pair(a0, p0.x, ub.x, vb.x);
+                bytes_mma_1pair(a1, p1.x, ub.x, vb.x);
+                bytes_mma_1pair(a0, p0.y, ub.y, vb.y);
+                bytes_mma_1pair(a1, p1.y, ub.y, vb.y);
+                bytes_mma_1pair(a0, p0.z, ub.z, vb.z);
+                bytes_mma_1pair(a1, p1.z, ub.z, vb.z);
+                bytes_mma_1pair(a0, p0.w, ub.w, vb.w);
+                bytes_mma_1pair(a1, p1.w, ub.w, vb.w);
+            }
+
+            // Paired QKV and prepacked output projection have equal-length
+            // splits. Index directly so every iteration has the same loads,
+            // including the last. Each block has 192 uints and 8 input uint4s.
+            template <int NSB, int SK>
+            inline void bytes_pre_paired_split(
+                thread simdgroup_float8x8& a0, thread simdgroup_float8x8& a1,
+                const device uint* tile, const device uint4* pairs, uint lane, uint em,
+                const device uint* esc, const device uint* offs,
+                uint row0, uint d1, uint k0, uint b2) {
+                constexpr uint bits = NSB <= 10 * SK ? 3u : 2u;
+                constexpr uint search = (1u << bits) - 1u;
+                #pragma clang loop unroll_count(2)
+                for (uint i = 0; i < NSB / SK; ++i) {
+                    const device uint* wp = tile + i * (SK * 192u);
+                    const uint4 wA = ((const device uint4*)wp)[lane];
+                    const uint2 wB = ((const device uint2*)(wp + 128u))[lane];
+                    const uint4 xy = pairs[i * (SK * 8u)];
+                    const bfloat4 ub = as_type<bfloat4>(ushort4(xy));
+                    const bfloat4 vb = as_type<bfloat4>(ushort4(xy >> 16u));
+                    bytes_pre_mma_interleaved(a0, a1, wA, wB, em & search, search, esc, offs,
+                        row0, d1, k0 + i * (SK * 32u), b2, ub, vb);
+                    em >>= bits;
+                }
+            }
+
             inline void bytes_mma_4x_bf16(
                 thread simdgroup_float8x8& acc, uint4 wp, bfloat4 ub, bfloat4 vb) {
                 const bfloat2 q0 = as_type<bfloat2>(wp.x), q1 = as_type<bfloat2>(wp.y);
@@ -1532,7 +1588,11 @@ constexpr int STRIDE = SEG_COMPACT == 1 ? 48 : (SEG_COMPACT == 2 ? 64 : 128);
 alignas(16) threadgroup float buf[SK * STRIDE];
 simdgroup_float8x8 a0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 simdgroup_float8x8 a1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-if (ks < NSB) {
+if constexpr (PAIRED_X && SK == 8 && K == 2304) {
+    const device uint* tile = packed + (size_t(gtile) * NSB + ks) * 192u;
+    bytes_pre_paired_split<NSB, SK>(a0, a1, tile, pairInput, lane, em, esc, offs,
+        wrow0, d1, uint(ks) * 32u + sub * 8u, B2);
+} else if (ks < NSB) {
     const device uint* tp = packed + (size_t(gtile) * NSB + ks) * 192u;
     uint4 wA = ((const device uint4*)tp)[lane];
     uint2 wB = ((const device uint2*)(tp + 128u))[lane];
@@ -1753,17 +1813,45 @@ if (tid < 32u) {
             }
         }
     }
+    // The existing unique key uses at most 24 bits (support <= 4).
+    // Append the id below the lane tie-breaker. A zero key stays inactive.
+    constexpr bool inlineID = NUM_EXPERTS > 0 && NUM_EXPERTS <= 128;
+    if constexpr (inlineID) {
+        my_key = my_key ? ((my_key << 7u) | my_eid) : 0u;
+    }
     uint count = 0u;
+    // The first two-wave touch exports three bytes per word. Byte 0xff
+    // terminates a short list and is outside the 128-expert vocabulary.
+    uint lo = 0xffffffffu, hi = 0xffffffffu;
     for (uint sel = 0u; sel < uint(N_EXP); sel++) {
         const uint top_key = simd_max(my_key);
         if (top_key == 0u) break;
-        const uint win_lane = 31u - (top_key & 31u);
-        const uint win_eid = simd_shuffle(my_eid, ushort(win_lane));
-        if (tid == 0u) tg_uniq[sel] = win_eid;
-        if (tid == win_lane) my_key = 0u;
+        uint win_eid;
+        if constexpr (inlineID) {
+            win_eid = top_key & 127u;
+        } else {
+            win_eid = simd_shuffle(my_eid, ushort(31u - (top_key & 31u)));
+        }
+        if (tid == 0u) {
+            tg_uniq[sel] = win_eid;
+            if constexpr (EXPORT_SIX) {
+                // Clearing the complement leaves unused bytes at 0xff.
+                if (sel < 3u) lo ^= (255u ^ win_eid) << (8u * sel);
+                else hi ^= (255u ^ win_eid) << (8u * (sel - 3u));
+            }
+        }
+        if (my_key == top_key) my_key = 0u;
         count = sel + 1u;
     }
-    if (tid == 0u) tg_uniq[32] = count;
+    if (tid == 0u) {
+        tg_uniq[32] = count;
+        if constexpr (EXPORT_SIX) {
+            if (threadgroup_position_in_grid.x == 0u) {
+                out[48] = lo;
+                out[49] = hi;
+            }
+        }
+    }
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
 uint acc0 = 0u, acc1 = 0u, acc2 = 0u, acc3 = 0u;
@@ -1787,6 +1875,40 @@ for (uint e = 0u; e < count; e++) {
     }
 }
 const uint acc = simd_xor((acc0 ^ acc1) ^ (acc2 ^ acc3));
+if (thread_index_in_simdgroup == 0u) {
+    out[threadgroup_position_in_grid.x * 8u + simdgroup_index_in_threadgroup] = acc;
+}
+""",
+        ensureRowContiguous: false)
+
+    // The ranked first wave already precedes the second in the graph.
+    // Read its suffix directly, with no second ballot, threadgroup memory
+    // or barrier. Only the two 768 KiB spans of the NVFP4 revisit use it.
+    fileprivate static let slcTouchSixContinuation = MLXFast.metalKernel(
+        name: "inkling2_bytes_slc_touch_six_continuation",
+        inputNames: ["weights", "ranked"],
+        outputNames: ["out"],
+        source: """
+const uint lo = ranked[48], hi = ranked[49];
+const uint gid = thread_position_in_grid.x;
+const uint stride = threads_per_grid.x;
+const device uint4* base = (const device uint4*)weights + FIRST_V4;
+uint4 fold = uint4(0u);
+#pragma unroll
+for (uint e = 0u; e < 6u; ++e) {
+    const uint word = e < 3u ? lo : hi;
+    const uint shift = 8u * (e < 3u ? e : e - 3u);
+    const uint expert = (word >> shift) & 255u;
+    if (expert < 128u) {
+        const device uint4* src = base + expert * uint(EXP_V4) + gid * 8u;
+        const uint4 a = src[0];
+        const uint4 b = src[stride * 8u];
+        const uint4 c = src[stride * 16u];
+        const uint4 d = src[stride * 24u];
+        fold ^= (a ^ b) ^ (c ^ d);
+    }
+}
+const uint acc = simd_xor((fold.x ^ fold.y) ^ (fold.z ^ fold.w));
 if (thread_index_in_simdgroup == 0u) {
     out[threadgroup_position_in_grid.x * 8u + simdgroup_index_in_threadgroup] = acc;
 }
@@ -2169,7 +2291,13 @@ if constexpr (O_WAVE) {
 }
 simdgroup_float8x8 a0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 simdgroup_float8x8 a1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-if (ks < NSB) {
+if constexpr (PREPACKED && SK == 8 && K == 3072 && O_WAVE && \(wave4 ? "true" : "false")) {
+    const device uint* tile = packed + (size_t(gtile) * NSB + ks) * 192u;
+    const device uint4* pairAtt = (const device uint4*)(att + (fn != 0u ? 2u * uint(K) : 0u))
+        + uint(ks) * 8u + fm;
+    bytes_pre_paired_split<NSB, SK>(a0, a1, tile, pairAtt, lane, em, esc, offs,
+        wrow0, 8u, uint(ks) * 32u + sub * 8u, B2);
+} else if (ks < NSB) {
     const device uint* tp = packed + (size_t(gtile) * NSB + ks) * 192u;
     uint4 wA = ((const device uint4*)tp)[lane];
     uint2 wB = ((const device uint2*)(tp + 128u))[lane];
@@ -2966,7 +3094,7 @@ public enum Inkling2BytesProjection {
     /// support-ranked top-`slcMoeExp` experts) concurrently with the MLP router/mix stage (0-ULP).
     static func slcTouchExpertsRanked(
         _ weights: MLXArray, experts: Int, predIds: MLXArray, predLiveRows: MLXArray,
-        orderDep: MLXArray, startKB: Int = 0, spanKB: Int = 1024
+        orderDep: MLXArray, startKB: Int = 0, spanKB: Int = 1024, shareSix: Bool = false
     ) -> MLXArray? {
         let reqExp = slcMoeExp
         let predLen = predIds.size
@@ -2985,8 +3113,26 @@ public enum Inkling2BytesProjection {
         guard stepsPerExp > 0 else { return nil }
         // One unrolled group of four strided loads per worker.
         let tgs = max(1, min(8, stepsPerExp / 1024))
+        // One four-load iteration per worker, six groups of eight SIMD
+        // groups. The two extra words are private to this dependency edge.
+        let useSix = shareSix && experts == 128 && nExp == 6 && expV4 == 165_888
+            && spanKB == 768 && stepsPerExp == 6144 && tgs == 6
+        let publish = useSix && startKB == 0
+        if useSix && startKB == 768 && orderDep.dtype == .uint32 && orderDep.shape == [50] {
+            let key = LaunchKey(
+                kind: 24, k: stepsPerExp, rows: tgs, total: expV4, base: nExp, sk: experts,
+                sizesHash: dtypeCode(weights.dtype), sourcesHash: dtypeCode(orderDep.dtype),
+                flags: firstV4)
+            let launch = launches.launch(key) {
+                Inkling2BytesRows.slcTouchSixContinuation.prepare(
+                    template: [("FIRST_V4", firstV4), ("EXP_V4", expV4)],
+                    grid: (tgs * 256, 1, 1), threadGroup: (256, 1, 1),
+                    outputShapes: [[tgs * 8]], outputDTypes: [.uint32])
+            }
+            return launch([weights, orderDep])[0]
+        }
         let key = LaunchKey(
-            kind: 22, k: stepsPerExp, rows: tgs, total: expV4, base: nExp, sk: experts,
+            kind: publish ? 23 : 22, k: stepsPerExp, rows: tgs, total: expV4, base: nExp, sk: experts,
             sizesHash: dtypeCode(weights.dtype), sourcesHash: dtypeCode(orderDep.dtype),
             flags: effStride | (predLen << 5) | (startKB << 12))
         let launch = launches.launch(key) {
@@ -2994,9 +3140,10 @@ public enum Inkling2BytesProjection {
                 template: [
                     ("FIRST_V4", firstV4), ("N_EXP", nExp), ("NUM_EXPERTS", experts), ("EXP_V4", expV4),
                     ("STEPS_PER_EXP", stepsPerExp), ("STRIDE", effStride), ("PRED_LEN", predLen),
+                    ("EXPORT_SIX", publish),
                 ],
                 grid: (tgs * 256, 1, 1), threadGroup: (256, 1, 1),
-                outputShapes: [[tgs * 8]], outputDTypes: [.uint32])
+                outputShapes: [[tgs * 8 + (publish ? 2 : 0)]], outputDTypes: [.uint32])
         }
         return launch([weights, predIds, predLiveRows, orderDep])[0]
     }
