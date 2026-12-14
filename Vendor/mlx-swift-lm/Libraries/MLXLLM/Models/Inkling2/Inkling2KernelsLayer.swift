@@ -2308,8 +2308,14 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
     /// 16 = gate_tail_scale_reduce(_pairs) (row values, norm weights, eps before barrier; opt-in),
     /// 32 = given-rows mix + norms (queries and norm weights before the state reductions),
     /// 64 = Wave-2 liveRows deferral + router rbias/eps hoist + loop_messages hoist across 2|4|8|32.
+    /// Bit 1 is set by default here (111 = 1 | 110). Bit 1 is the only bit of this mask the
+    /// public note history on this board never sets: the family is swept at 2, 4, 8, 32,
+    /// 44 (= 32|8|4) and 108 (= 64|32|8|4), and ablated at 2/4/8/32, always with bit 1 clear.
+    /// Its five siblings are default-on, so the mask's own shape says bit 1 is unproven rather
+    /// than refuted. Like every bit here it only moves independent global loads ahead of the
+    /// first threadgroup barrier: same loads, same arithmetic in the same order, same bits.
     static let skHoist: Int =
-        Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SK_HOIST"] ?? "") ?? 110
+        Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SK_HOIST"] ?? "") ?? 111
 
     /// `DARKBLOOM_INKLING2_GATE_TAIL_LOADS_FIRST` (default 1): in the `ROWSPLIT` tail of
     /// `inkling2_gate_tail_flat` each lane reads `hg`/`m` (inputs) for all of its rows before its
