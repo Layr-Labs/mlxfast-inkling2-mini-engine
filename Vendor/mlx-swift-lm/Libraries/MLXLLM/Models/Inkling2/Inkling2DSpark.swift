@@ -494,10 +494,10 @@ public final class Inkling2DSparkModel: Module {
     }()
     /// Quantization bit-width for DSpark layer-0 MLP weights (`INKLING2_DSPARK_BITS`: 4, 5, 6, 8, or 16; default 6).
     static let dsparkBits: Int = parseBitsEnv("INKLING2_DSPARK_BITS", allowed: [4, 5, 6, 8, 16], default: 5)
-    /// Quantization bit-width for deeper DSpark layers (L1..L2) MLP weights (`INKLING2_DSPARK_DEEP_MLP_BITS`: 4, 5, 6, 8, or 16; default `dsparkBits` = 6).
+    /// Quantization bit-width for deeper DSpark layers (L1..L2) MLP weights (`INKLING2_DSPARK_DEEP_MLP_BITS`: 4, 5, 6, 8, or 16; default 4).
     static let dsparkDeepMlpBits: Int = parseBitsEnv(
         "INKLING2_DSPARK_DEEP_MLP_BITS", allowed: [4, 5, 6, 8, 16],
-        default: dsparkBits)
+        default: explicitDsparkBits ?? 4)
     /// Mixed-precision `gateUp` (`DARKBLOOM_INKLING2_DSPARK_GU4`, default ON -> 4-bit 2-step LS aff-Q4; 0 -> layer `mlpBits`).
     static let dsparkGateUpBits: Int? = {
         if let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_GU4"] {
@@ -506,8 +506,9 @@ public final class Inkling2DSparkModel: Module {
         }
         return explicitDsparkBits == nil ? 4 : nil
     }()
-    /// Quantization bit-width for DSpark attention and context projections (`INKLING2_DSPARK_ATTN_BITS`: 4, 6, 8, or 16; default 6).
-    static let dsparkAttnBits: Int = parseBitsEnv("INKLING2_DSPARK_ATTN_BITS", allowed: [4, 6, 8, 16], default: 6)
+    /// Quantization bit-width for DSpark attention QKV/O projections (`INKLING2_DSPARK_ATTN_BITS`: 4, 5, 6, 8, or 16; default 4 NAX).
+    /// `kvContext` stays at symQ6 (overlapped by `earlyContextProjection`).
+    static let dsparkAttnBits: Int = parseBitsEnv("INKLING2_DSPARK_ATTN_BITS", allowed: [4, 5, 6, 8, 16], default: 4)
     /// Quantization bit-width for `foldWeight` (`INKLING2_DSPARK_FOLD_BITS`: 2, 4, 8, or 16; default 4 for 1TPR shortlist).
     static let dsparkFoldBits: Int = parseBitsEnv("INKLING2_DSPARK_FOLD_BITS", allowed: [2, 4, 8, 16], default: 2)
     /// Bit-width for DSpark base logits (`INKLING2_DSPARK_BASE_BITS`: 4, 6, 8, or 16; default 6).
@@ -4533,23 +4534,24 @@ public final class Inkling2DSparkModel: Module {
                 let guBits = Self.dsparkGateUpBits ?? mlpBits
                 let qkvW = concatenated(
                     [attn.qProj.weight, attn.kProj.weight, attn.vProj.weight], axis: 0)
-                let qkvQ = Self.quantizeWeight(qkvW, bits: attnBits, tiled: true)
+                let useNaxAttn = Self.dsparkNaxMlpActive && (attnBits == 4 || attnBits == 5)
+                let qkvQ = Self.quantizeWeight(qkvW, bits: attnBits, tiled: true, nax: useNaxAttn && qkvW.dim(0) % 32 == 0)
                 let qOnlyQ: QuantizedLinearWeights? = nil
                 let kvOnlyQ: QuantizedLinearWeights? = nil
-                let oQ = Self.quantizeWeight(attn.oProj.weight, bits: attnBits, tiled: !isLast)
+                let oQ = Self.quantizeWeight(attn.oProj.weight, bits: attnBits, tiled: !isLast, nax: useNaxAttn && !isLast && attn.oProj.weight.dim(0) % 32 == 0)
                 let kvCtxW = concatenated(
                     [attn.kProjContext.weight, attn.vProjContext.weight], axis: 0)
                 kvCtxBF16List.append(kvCtxW)
-                let kvCtxQ = Self.quantizeWeight(kvCtxW, bits: attnBits, tiled: true)
+                let kvCtxQ = Self.quantizeWeight(kvCtxW, bits: 6, tiled: true)
                 // Interleave [gate[0], up[0], gate[1], up[1], ...] for single-pass fused SwiGLU.
                 // Pre-tile all M=8 projections (`qkv`, `o` L0/L1, `gateUp` L0/L1, `down` L0..L1, `kvContext` L0..L2)
                 // for 100% coalesced 256B MMA bursts; keep L2 `o`, `gateUp`, and (when Q5_OPT>0) `down` row-major for fast M<=4 GEMV.
                 let guW = stacked([layer.mlp.gateProj.weight, layer.mlp.upProj.weight], axis: 1)
                     .reshaped(2 * c.intermediateSize, c.hiddenSize)
                 let useNaxQ4 = Self.dsparkNaxMlpActive && !isLast && guBits == 4 && (2 * c.intermediateSize) % 32 == 0
-                let useNaxQ5 = Self.dsparkNaxMlpActive && !isLast && mlpBits == 5 && c.hiddenSize % 32 == 0
+                let useNaxDown = Self.dsparkNaxMlpActive && !isLast && (mlpBits == 5 || mlpBits == 4) && c.hiddenSize % 32 == 0
                 let guQ = Self.quantizeWeight(guW, bits: guBits, tiled: !isLast, nax: useNaxQ4)
-                let downQ = Self.quantizeWeight(layer.mlp.downProj.weight, bits: mlpBits, tiled: !isLast, nax: useNaxQ5)
+                let downQ = Self.quantizeWeight(layer.mlp.downProj.weight, bits: mlpBits, tiled: !isLast, nax: useNaxDown)
                 for q in [qkvQ, qOnlyQ, kvOnlyQ, oQ, guQ, downQ, kvCtxQ].compactMap({ $0 }) {
                     toEval += [q.weight, q.scales, q.biases]
                 }
@@ -5324,7 +5326,7 @@ public final class Inkling2DSparkModel: Module {
             }
         }
         let hidden = addNorm(down, residual, norm.weight, writeSum: false).0
-        guard canTouch(down, rows: 2), let prepared = shortlistTouchWeights else { return hidden }
+        guard (canTouch(down, rows: 2) || canTouch(down, rows: 3)), let prepared = shortlistTouchWeights else { return hidden }
         let touch = Inkling2CertifiedHead.touchDSparkShortlist(prepared.weights, after: down)
         // The hidden input carries the touch into Q3 without a dispatch. The normal
         // norm-to-consumer buffer barrier covers both producers on the concurrent encoder.
@@ -5338,7 +5340,7 @@ public final class Inkling2DSparkModel: Module {
 
     private func qkvTouchTarget(layer index: Int, after down: MLXArray) -> MLXArray? {
         guard canTouch(down, rows: 8), Self.slcTouchQKV, (1 ... 2).contains(index), index < derivedLayers.count,
-            let qkv = derivedLayers[index].qkv, qkv.fastKind == 7, derivedLayers[index].q == nil
+            let qkv = derivedLayers[index].qkv, (qkv.fastKind == 7 || qkv.fastKind == 13 || qkv.fastKind == 15), derivedLayers[index].q == nil
         else { return nil }
         return qkv.weight
     }
