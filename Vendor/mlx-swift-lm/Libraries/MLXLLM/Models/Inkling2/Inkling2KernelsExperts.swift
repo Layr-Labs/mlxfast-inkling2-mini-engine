@@ -3,6 +3,7 @@
 import Foundation
 import MLX
 import MLXLMCommon
+import os
 
 /// One expert bank as stored: dense `[E, out, in]`, or the checkpoint's packed
 /// NVFP4 / MXFP8 bytes viewed as `uint32` with `uint8` block scales and, for
@@ -4833,7 +4834,9 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
         _ x: MLXArray, indices: MLXArray, gateUp: Inkling2ExpertWeights,
         down: Inkling2ExpertWeights, gateCap: Float, upCap: Float,
         skipDeadZero: Bool = false, slcDep: MLXArray? = nil, planeProbe: GateUpPlaneProbe? = nil,
-        launchCache: LocalLaunchCache? = nil
+        launchCache: LocalLaunchCache? = nil,
+        fusedPost: FusedPostRequest? = nil,
+        resolved: PreparedLayer.ExpertResolved? = nil
     ) -> MLXArray? {
         let localLaunches = launchCache ?? LocalLaunchCache.current
         guard active, x.ndim == 2, indices.ndim == 2, indices.dim(0) == x.dim(0),
@@ -5079,20 +5082,23 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
             // Packed `W=4` plans use the 30-bit layout (count bits 7..9, pairs from bit 10).
             let packW4 = packedPlan && rows == 4
             let singleBlock = block > 0 && tileAt == 0 && rows <= maxPairs
-            func packedScaleBank(_ bank: Inkling2ExpertWeights, n: Int, k: Int, needGru1: Bool)
-                -> Inkling2NVFP4Scales5Bank?
-            {
+            func packedScaleBank(
+                _ bank: Inkling2ExpertWeights, n: Int, k: Int, needGru1: Bool,
+                preResolved: Inkling2NVFP4Scales5Bank? = nil
+            ) -> Inkling2NVFP4Scales5Bank? {
                 guard tileAt == 0, block > 0, groupPlanned, !needGru1 || gru == 1, maxPairs <= 4,
                     n % 4 == 0, expertSK(k) == 8, inOrder(bank),
                     let sc = bank.scales
                 else { return nil }
+                if let preResolved { return preResolved }
                 return Inkling2NVFP4Scales5.lookup(sc, format: bank.format, k: k)
             }
             let activated: MLXArray
-            if let ps = packedScaleBank(gateUp, n: gateUp.outputs, k: hidden, needGru1: true) {
+            if let ps = packedScaleBank(gateUp, n: gateUp.outputs, k: hidden, needGru1: true, preResolved: resolved?.gateUpPS) {
                 let isMx = ps.isMX
-                let wtEntry = !isMx && Inkling2ExpertWeightTiles.upEnabled
-                    ? Inkling2ExpertWeightTiles.lookupEntry(gateUp.weight) : nil
+                let wtEntry = resolved != nil ? resolved?.gateUpTile
+                    : (!isMx && Inkling2ExpertWeightTiles.upEnabled
+                        ? Inkling2ExpertWeightTiles.lookupEntry(gateUp.weight) : nil)
                 let useWTile = wtEntry?.isTiled ?? false
                 let useBitrev = wtEntry?.isBitrev ?? false
                 let useSwShift = !isMx && expertDecSwShift
@@ -5102,8 +5108,10 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                     && gateCap.isFinite && gateCap > 0 && upCap.isFinite && upCap > 0
                 let pf = isMx ? expertMxSc3UpPrefetch : expertSc5UpPrefetch
                 let mpOpt = isMx ? expertMxfp8MultiPairOpt : expertSc5MultiPairOpt
-                let p6 = (isMx && expertMxPair6MaxB >= 1) ? Inkling2MX8Pair6.lookup(gateUp.weight) : nil
-                let mxPlane = isMx && moeBit4 && p6 == nil ? Inkling2MXPlane.decode(gateUp.weight) : nil
+                let p6 = resolved != nil ? resolved?.gateUpP6
+                    : ((isMx && expertMxPair6MaxB >= 1) ? Inkling2MX8Pair6.lookup(gateUp.weight) : nil)
+                let mxPlane = resolved != nil ? resolved?.gateUpMxPlane
+                    : (isMx && moeBit4 && p6 == nil ? Inkling2MXPlane.decode(gateUp.weight) : nil)
                 let layoutFlags = flags + (mxPlane != nil ? 3_000_000 : 0)
                 let weight = mxPlane ?? wtEntry?.packed ?? gateUp.weight
                 let p6B = p6 != nil ? expertMxPair6MaxB : 0
@@ -5179,10 +5187,11 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                 activated = upLaunch(
                     [x] + groupRouting + inputs(gateUp) + [constants.caps(gateCap, upCap)])[0]
             }
-            if let ps = packedScaleBank(down, n: hidden, k: intermediate, needGru1: false) {
+            if let ps = packedScaleBank(down, n: hidden, k: intermediate, needGru1: false, preResolved: resolved?.downPS) {
                 let isMx = ps.isMX
-                let wtEntry = !isMx && (Inkling2ExpertWeightTiles.downEnabled || Inkling2ExpertWeightTiles.bitrevMode >= 1)
-                    ? Inkling2ExpertWeightTiles.lookupEntry(down.weight) : nil
+                let wtEntry = resolved != nil ? resolved?.downTile
+                    : (!isMx && (Inkling2ExpertWeightTiles.downEnabled || Inkling2ExpertWeightTiles.bitrevMode >= 1)
+                        ? Inkling2ExpertWeightTiles.lookupEntry(down.weight) : nil)
                 let useWTile = wtEntry?.isTiled ?? false
                 let useBitrev = wtEntry?.isBitrev ?? false
                 let useSwShift = !isMx && expertDecSwShift
@@ -5190,8 +5199,10 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                 let moeBit4 = (expertMoeR2Opt & 4) != 0
                 let pf = isMx ? expertMxSc3DownPrefetch : expertSc5DownPrefetch
                 let mpOpt = isMx ? expertMxfp8MultiPairOpt : expertSc5MultiPairOpt
-                let p6 = (isMx && expertMxPair6MaxB >= 1 && expertMxPair6Down) ? Inkling2MX8Pair6.lookup(down.weight) : nil
-                let mxPlane = isMx && moeBit4 && p6 == nil ? Inkling2MXPlane.decode(down.weight) : nil
+                let p6 = resolved != nil ? resolved?.downP6
+                    : ((isMx && expertMxPair6MaxB >= 1 && expertMxPair6Down) ? Inkling2MX8Pair6.lookup(down.weight) : nil)
+                let mxPlane = resolved != nil ? resolved?.downMxPlane
+                    : (isMx && moeBit4 && p6 == nil ? Inkling2MXPlane.decode(down.weight) : nil)
                 let layoutFlags = flags + (mxPlane != nil ? 3_000_000 : 0)
                 let weight = mxPlane ?? wtEntry?.packed ?? down.weight
                 let p6B = p6 != nil ? expertMxPair6MaxB : 0
@@ -5209,7 +5220,7 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                 let pIn = expertRoutingInputs(
                     p6.map { [weight, ps.packed, down.scales!, $0.packed, $0.warpOff, $0.escapes, $0.lut32] }
                         ?? (isMx ? [weight, ps.packed, down.scales!] : [weight, ps.packed, down.scales!, down.globalScale ?? constants.one]))
-                if !isMx, fusedDownPostEnabled, Inkling2RowSkip.enabled, let req = fusedPostRequest,
+                if !isMx, fusedDownPostEnabled, Inkling2RowSkip.enabled, let req = fusedPost ?? fusedPostRequest,
                     req.rows == rows, groupRouting.count == 2, slots * downThreads <= 1024,
                     downThreads % 32 == 0, hidden % downPerTile == 0
                 {
@@ -5258,7 +5269,7 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                     return outs[0]
                 }
                 if isMx, p6 == nil, w20MxFusedDownPostEnabled, fusedDownPostEnabled, Inkling2RowSkip.enabled,
-                    let req = fusedPostRequest, let mxFusedKernel = fusedDownPostMxSc3Kernel,
+                    let req = fusedPost ?? fusedPostRequest, let mxFusedKernel = fusedDownPostMxSc3Kernel,
                     req.rows == rows, groupRouting.count == 2, slots * downThreads <= 1024,
                     downThreads % 32 == 0, hidden % downPerTile == 0
                 {
@@ -6263,12 +6274,12 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
             // Held so the stream's identity is not reused while its entry lives.
             let stream: MLX.Stream
         }
-        private let lock = NSLock()
+        private let lock = OSAllocatedUnfairLock()
         private var entries: [Key: Entry] = [:]
 
         func next(_ router: Inkling2Router, stream: MLX.Stream) -> (counters: MLXArray, slot: Int) {
             let key = Key(router: ObjectIdentifier(router), stream: ObjectIdentifier(stream))
-            let (counters, slot, fresh): (MLXArray, Int, Bool) = lock.withLock {
+            let (counters, slot, fresh): (MLXArray, Int, Bool) = lock.withLockUnchecked {
                 // Bounded: a workspace in use stays alive in its graph.
                 if entries.count > 4096, entries[key] == nil { entries.removeAll() }
                 if var entry = entries[key] {
@@ -6305,7 +6316,7 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
             let slots: Int
             let packed: Bool
         }
-        private let lock = NSLock()
+        private let lock = OSAllocatedUnfairLock()
         private var entries: [ObjectIdentifier: Entry] = [:]
 
         func store(
@@ -6313,7 +6324,7 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
             experts: Int, topK: Int, rows: Int, slots: Int, packed: Bool = false
         ) {
             let id = ObjectIdentifier(indices)
-            lock.withLock {
+            lock.withLockUnchecked {
                 if entries.count >= 256 {
                     entries = entries.filter { $0.value.indices != nil }
                     if entries.count >= 256 { entries.removeAll(keepingCapacity: true) }
@@ -6328,7 +6339,7 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
             -> (routing: [MLXArray], packed: Bool)?
         {
             let id = ObjectIdentifier(indices)
-            return lock.withLock {
+            return lock.withLockUnchecked {
                 guard let e = entries[id], e.indices === indices,
                     e.experts == experts, e.topK == topK, e.rows == rows, e.slots == slots
                 else { return nil }
@@ -6719,27 +6730,97 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
         return true
     }
 
-    /// Builds & GPU-verifies `MX8-Pair6-CF1B` expert banks (`L20-23`) and pre-warms all decode
-    /// expert PSOs (`Sc5`, `MxP6`, `MxSc3`, `planKernel`) for `rows = 1...8` via lazy graph build.
+    /// Builds & GPU-verifies `MX8-Pair6-CF1B` expert banks (`L20-23`) and pre-warms all scored decode
+    /// expert PSOs (`Sc5`, `MxP6`, `MxSc3`, `directDownPostSc5`, `fusedDownPostMxSc3`, `planKernel`,
+    /// `slcTouchExpertsRanked` 1-wave and 2-wave shared-rank variants) for `rows = 1...4` at load time.
     static func warmExpertDecodeCodecs(_ model: Inkling2Model) {
         guard active else { return }
         if expertMxPair6MaxB >= 1 { Inkling2MX8Pair6.warm(model) }
-        var seen = Set<String>(), outs: [MLXArray] = []
+        var seen = Set<String>(), seenTouch = Set<String>(), outs: [MLXArray] = []
+        let dummySlc = MLXArray.zeros([1], dtype: .uint32)
+        let dummyBF16 = MLXArray.zeros([1], dtype: .bfloat16)
         for layer in model.model.layers {
             guard let gu = weights(of: layer.mlp.experts.gateUp),
                 let dn = weights(of: layer.mlp.experts.down),
                 let psU = gu.scales.flatMap({ Inkling2NVFP4Scales5.lookup($0) }),
                 let psD = dn.scales.flatMap({ Inkling2NVFP4Scales5.lookup($0) })
             else { continue }
-            if !seen.insert("\(psU.mode)_\(psU.allFit)_\(psD.mode)_\(psD.allFit)").inserted { continue }
+            if seenTouch.insert("\(gu.format)").inserted {
+                let moeTouchW: MLXArray
+                if gu.format == .mxfp8 {
+                    moeTouchW = Inkling2MXPlane.decode(gu.weight) ?? gu.weight
+                } else if gu.format == .nvfp4 && Inkling2ExpertWeightTiles.upEnabled {
+                    moeTouchW = Inkling2ExpertWeightTiles.lookup(gu.weight) ?? gu.weight
+                } else {
+                    moeTouchW = gu.weight
+                }
+                for predLen in [16, 24, 32] {
+                    let pIds = MLXArray.zeros([predLen], dtype: .uint32)
+                    let pLive = MLXArray([Int32(predLen / 8)])
+                    if gu.format == .nvfp4 && moeTouchW.nbytes == 128 * 2304 * 1152
+                        && Inkling2BytesProjection.expertTouchWaves == 2
+                    {
+                        if let w1 = Inkling2BytesProjection.slcTouchExpertsRanked(
+                            moeTouchW, experts: gu.experts, predIds: pIds, predLiveRows: pLive,
+                            orderDep: dummyBF16, startKB: 0, spanKB: 768, ranks: .write)
+                        {
+                            outs.append(w1)
+                            if let w2 = Inkling2BytesProjection.slcTouchExpertsRanked(
+                                moeTouchW, experts: gu.experts, predIds: pIds, predLiveRows: pLive,
+                                orderDep: w1, startKB: 768, spanKB: 768, ranks: .read)
+                            {
+                                outs.append(w2)
+                            }
+                        }
+                    }
+                    if let w0 = Inkling2BytesProjection.slcTouchExpertsRanked(
+                        moeTouchW, experts: gu.experts, predIds: pIds, predLiveRows: pLive,
+                        orderDep: dummyBF16, startKB: 0, spanKB: 1024, ranks: .independent)
+                    {
+                        outs.append(w0)
+                    }
+                }
+            }
+            if !seen.insert("\(psU.mode)_\(psU.allFit)_\(psU.plane3Enabled)_\(psD.mode)_\(psD.allFit)").inserted { continue }
             let h = gu.inputs, tk = layer.mlp.router.topK
-            for rows in 1 ... 8 {
+            let convFlat = layer.postMLPConvolution.weight.reshaped(-1)
+            let postMLPPrev = MLXArray.zeros([1, 3, h], dtype: .bfloat16)
+            for rows in 1 ... 4 {
                 let x = MLXArray.zeros([rows, h], dtype: .bfloat16)
                 let idx = MLXArray((0 ..< rows * tk).map { UInt32($0 % tk) }, [rows, tk])
                 if let y = expertsUpDown(x, indices: idx, gateUp: gu, down: dn, gateCap: 4, upCap: 25) { outs.append(y) }
+                if rows >= 2, fusedDownPostEnabled, Inkling2RowSkip.enabled,
+                    canUsePackedPlan(dtype: .bfloat16, rows: rows, experts: gu.experts, topK: tk, gateUp: gu, down: dn)
+                {
+                    let pairs = rows * tk
+                    let shift = rows == 4 ? 10 : 9
+                    let packedItems = MLXArray((0 ..< pairs).map { Int32((1 << 7) | ($0 << shift)) }, [pairs])
+                    let dummyOrder = MLXArray.zeros([pairs], dtype: .int32)
+                    let idxP = MLXArray((0 ..< pairs).map { UInt32($0 % tk) }, [rows, tk])
+                    let wts = MLXArray.zeros([rows, tk], dtype: .float32)
+                    let res = MLXArray.zeros([rows, h], dtype: .bfloat16)
+                    let postAttn = MLXArray.zeros([rows, 3, h], dtype: .bfloat16)
+                    for (touchDep, writeRT): (MLXArray?, Bool) in [(nil, false), (dummySlc, true)] {
+                        storeFusedPlan(
+                            indices: idxP, items: packedItems, order: dummyOrder,
+                            experts: gu.experts, topK: tk, rows: rows, slots: pairs, packed: true)
+                        let req = FusedPostRequest(
+                            indices: idxP, routeWeights: wts, postMLPPrev: postMLPPrev,
+                            convFlat: convFlat, residual: res, postAttnState: postAttn,
+                            liveRows: Inkling2RowSkip.unlimited, sibling: Inkling2SiblingVerify.zero,
+                            rows: rows, writeRT: writeRT, referenceRounding: false)
+                        _ = Self.$fusedPostRequest.withValue(req) {
+                            expertsUpDown(
+                                x, indices: idxP, gateUp: gu, down: dn, gateCap: 4, upCap: 25,
+                                slcDep: touchDep)
+                        }
+                        if let r = req.result { outs.append(contentsOf: r) }
+                    }
+                }
             }
         }
         if !outs.isEmpty { eval(outs) }
+        Memory.clearCache()
     }
 }
 

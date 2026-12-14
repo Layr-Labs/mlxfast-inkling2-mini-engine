@@ -314,6 +314,13 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                         warmStep.append(contentsOf: pf.keys + pf.values)
                     }
                     eval(warmStep)
+                    if CBv2PrewarmAll.enabled, model.canUseFusedPrefillCtx3 {
+                        // One aligned M tile builds the context GEMM used by the 512-row prompt.
+                        let pf = model.fusedPrefillContextKV(
+                            features: MLXArray.zeros([128, c.featureWidth], dtype: .bfloat16),
+                            start: 0, cap: 128)
+                        eval(pf.keys + pf.values)
+                    }
                     if Self.warmContextKVEnabled {
                         var ctxWarm: [MLXArray] = []
                         for li in 0 ..< c.numHiddenLayers {
@@ -345,6 +352,11 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                     }
                     if model.canUseFusedContiguousSDPA {
                         let kDummy = MLXArray.zeros([1, c.numKeyValueHeads, 512, c.headDim], dtype: .bfloat16)
+                        let ep = target.dsparkEmbeddingParameters
+                        let hasSeed = model.hasSeedTable(ep)
+                        let dummySeed = hasSeed ? model.seedQKV(MLXArray([Int32(0)]).reshaped(1, 1), ep) : nil
+                        let dummyPre: (h: MLXArray?, residual: MLXArray)? =
+                            hasSeed ? (h: nil, residual: MLXArray.zeros([1, c.blockSize, c.hiddenSize], dtype: .bfloat16)) : nil
                         for warmCtx in [64, 192, 512] {
                             let ctxs = (0 ..< c.numHiddenLayers).map { _ in
                                 (keys: kDummy, values: kDummy, startSlot: 0, ctxLen: warmCtx)
@@ -352,22 +364,31 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                             for dWarm in [2, 3, 4] where dWarm <= c.draftTokens {
                                 eval(model.blockHiddenContiguous(
                                     anchor: wf, position: warmCtx, contexts: ctxs, activeDepth: dWarm))
+                                if let dummySeed, let dummyPre, warmCtx == 512 {
+                                    eval(model.blockHiddenContiguous(
+                                        anchor: wf, position: warmCtx, contexts: ctxs, activeDepth: dWarm,
+                                        devicePositions: MLXArray([Int32(warmCtx)]),
+                                        preInit: dummyPre, seeded: dummySeed))
+                                }
                             }
                         }
                         if model.canUseFusedSpec3 {
                             let wk = (0 ..< 3).map { _ in MLXArray.zeros([1, c.numKeyValueHeads, 16, c.headDim], dtype: .bfloat16) }
                             let wv = (0 ..< 3).map { _ in MLXArray.zeros([1, c.numKeyValueHeads, 16, c.headDim], dtype: .bfloat16) }
                             eval(wk + wv)
-                            let ep = target.dsparkEmbeddingParameters
+                            let skipNorm = hasSeed
                             for kWarm in [2, 3, 4] where kWarm <= c.draftTokens {
                                 let fs = model.fusedSpecPreambleAndContextKV(
                                     targets: MLXArray.zeros([1, kWarm + 1], dtype: .int32),
                                     drafts: MLXArray.zeros([1, kWarm], dtype: .int32),
                                     features: MLXArray.zeros([kWarm + 1, c.featureWidth], dtype: .bfloat16),
                                     start: 0, slots: (0, 0, 0), kBufs: wk, vBufs: wv, depth: kWarm,
-                                    embedParams: ep)
+                                    embedParams: ep, skipBlockNorm: skipNorm)
                                 var toEval = [fs.seedToken, fs.position, fs.markovFeat] + fs.metas
-                                if let bi = fs.blockInit { toEval.append(contentsOf: [bi.h, bi.residual]) }
+                                if let bi = fs.blockInit {
+                                    if let h = bi.h { toEval.append(h) }
+                                    toEval.append(bi.residual)
+                                }
                                 eval(toEval)
                                 if CBv2PrewarmAll.enabled, (kWarm == 2 || kWarm == 3) {
                                     // Speculated rounds pass the sibling flag directly (HAS_SIB variant).
@@ -376,9 +397,12 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                                         drafts: MLXArray.zeros([1, kWarm], dtype: .int32),
                                         features: MLXArray.zeros([kWarm + 1, c.featureWidth], dtype: .bfloat16),
                                         start: 0, slots: (0, 0, 0), kBufs: wk, vBufs: wv, depth: kWarm,
-                                        embedParams: ep, siblingFlag: MLXArray([Int32(0)]))
+                                        embedParams: ep, siblingFlag: MLXArray([Int32(0)]), skipBlockNorm: skipNorm)
                                     var e2 = [fsS.seedToken, fsS.position, fsS.markovFeat] + fsS.metas
-                                    if let bi = fsS.blockInit { e2.append(contentsOf: [bi.h, bi.residual]) }
+                                    if let bi = fsS.blockInit {
+                                        if let h = bi.h { e2.append(h) }
+                                        e2.append(bi.residual)
+                                    }
                                     eval(e2)
                                     if Self.earlyContextEnabled {
                                         let x = MLXArray.zeros([kWarm + 1, c.featureWidth], dtype: .bfloat16)
@@ -389,8 +413,13 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                                                     drafts: MLXArray.zeros([1, kWarm], dtype: .int32),
                                                     features: x, start: 0, slots: (0, 0, 0),
                                                     kBufs: wk, vBufs: wv, depth: kWarm, embedParams: ep,
-                                                    siblingFlag: sibling, earlyContext: kv)
-                                                eval([early.seedToken, early.markovFeat] + early.metas)
+                                                    siblingFlag: sibling, earlyContext: kv, skipBlockNorm: skipNorm)
+                                                var e3 = [early.seedToken, early.position, early.markovFeat] + early.metas
+                                                if let bi = early.blockInit {
+                                                    if let h = bi.h { e3.append(h) }
+                                                    e3.append(bi.residual)
+                                                }
+                                                eval(e3)
                                             }
                                         }
                                     }
@@ -1417,6 +1446,44 @@ extension Inkling2DSparkDrafter: CBv2MTPEarlyProjecting {
 
     static let earlyContextEnabled = environmentSwitchDefaultOn("DARKBLOOM_INKLING2_EARLY_CTX")
 
+    /// Warm the full post-verify graph after the seed table and shortlist touch are ready.
+    func prewarmPostVerify() {
+        guard CBv2PrewarmAll.enabled, Self.postVerifySpeculationEnabled,
+            Self.contiguousKVEnabled, !benchmarkNullDrafts, model.canUseFusedContiguousSDPA
+        else { return }
+        let c = configuration
+        let cap = 32
+        let shape = [1, c.numKeyValueHeads, cap, c.headDim]
+        let keys = (0 ..< c.numHiddenLayers).map { _ in MLXArray.zeros(shape, dtype: model.dtype) }
+        let values = (0 ..< c.numHiddenLayers).map { _ in MLXArray.zeros(shape, dtype: model.dtype) }
+        eval(keys + values)
+        let siblingZero = MLXArray([Int32(0)])
+        for k in [2, 3] where k <= draftLimit {
+            let width = k + 1
+            let targets = MLXArray.zeros([1, width], dtype: .int32)
+            let drafts = MLXArray.zeros([1, k], dtype: .int32)
+            let features = MLXArray.zeros([1, width, c.featureWidth], dtype: model.dtype)
+            let early = Self.earlyContextEnabled ? model.earlyContextProjection(features, k: k) : nil
+            for afterLookup in [false, true] {
+                let contiguous = ContiguousState(configuration: c, dtype: model.dtype, maximumSequenceLength: cap)
+                contiguous.keys = keys
+                contiguous.values = values
+                contiguous.written = 16
+                let state = State(owner: ObjectIdentifier(self))
+                state.contiguous = contiguous
+                state.stagedInputCount = k
+                state.siblingFlag = afterLookup ? nil : siblingZero
+                let roots = CBv2MTPLookupSpeculation.$exactAfterLookup.withValue(afterLookup) {
+                    speculateNextRound(
+                        targetTokens: targets, targetHidden: features, draftTokens: drafts,
+                        depth: k, draftDepth: k, requestState: state, earlyContext: afterLookup ? nil : early)
+                }
+                eval(roots)
+                releaseRequestState(state)
+            }
+        }
+    }
+
     public func projectVerifyFeatures(
         _ hidden: MLXArray, depth k: Int, requestState: any CBv2MTPRequestState
     ) -> MLXArray? {
@@ -1539,17 +1606,19 @@ extension Inkling2DSparkDrafter: CBv2MTPEarlyProjecting {
                 let s0 = start - contiguous.basePositions[0], s1 = start - contiguous.basePositions[1], s2 = start - contiguous.basePositions[2]
                 let kBufs = contiguous.keys, vBufs = contiguous.values
                 let ep = target.dsparkEmbeddingParameters
+                let hasSeed = model.hasSeedTable(ep)
                 let fused = model.fusedSpecPreambleAndContextKV(
                     targets: targets, drafts: drafts, features: features,
                     start: start, slots: (s0, s1, s2), kBufs: kBufs, vBufs: vBufs, depth: k,
                     embedParams: ep,
-                    siblingFlag: curSib, earlyContext: earlyContext)
+                    siblingFlag: curSib, earlyContext: earlyContext,
+                    skipBlockNorm: hasSeed)
                 let anchor = fused.blockInit?.residual ?? target.dsparkNormedEmbedding(fused.seedToken).reshaped(1, c.hiddenSize)
                 let contexts = [(kBufs[0], vBufs[0], 0, s0 + 1), (kBufs[1], vBufs[1], 0, s1 + 1), (kBufs[2], vBufs[2], 0, s2 + 1)]
                 let rows = model.blockHiddenContiguous(
                     anchor: anchor, position: start + 1, contexts: contexts, activeDepth: depth,
                     devicePositions: fused.position, contextMetas: fused.metas,
-                    preInit: fused.blockInit, seeded: model.seedQKV(fused.seedToken, ep))
+                    preInit: fused.blockInit, seeded: hasSeed ? model.seedQKV(fused.seedToken, ep) : nil)
                 let ids = finishDraft(rows: rows, markovFeat: fused.markovFeat, seed: fused.seedToken)
                 s.speculation = State.Speculation(
                     verifyDepth: k, blockDepth: depth, startWritten: start, ids: ids,

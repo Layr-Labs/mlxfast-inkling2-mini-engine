@@ -4,6 +4,7 @@
 // rows run in the same step.
 import Foundation
 import MLX
+import os
 
 /// Row-exact kernels for steps that run under `Inkling2RowExact.active`.
 ///
@@ -40,17 +41,24 @@ public enum Inkling2Kernels {
 
     /// Prepared launches keyed by kernel, template and shape.
     final class LaunchCache: @unchecked Sendable {
-        private let lock = NSLock()
+        private let lock = OSAllocatedUnfairLock()
         private var launches: [LaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
+        private var front = Inkling2LaunchFront<LaunchKey, MLXFast.MLXFastKernel.Launch>()
 
         func launch(_ key: LaunchKey, _ make: () -> MLXFast.MLXFastKernel.Launch)
             -> MLXFast.MLXFastKernel.Launch
         {
-            lock.withLock {
-                if let launch = launches[key] { return launch }
-                let launch = make()
-                launches[key] = launch
-                return launch
+            lock.withLockUnchecked {
+                let hint = key.kernel &+ (key.b &* 17) &+ (key.c &* 31) &+ key.d
+                if let hit = front.lookup(key, hint: hint) { return hit }
+                if let hit = launches[key] {
+                    front.record(key, hint: hint, value: hit)
+                    return hit
+                }
+                let built = make()
+                launches[key] = built
+                front.record(key, hint: hint, value: built)
+                return built
             }
         }
     }
@@ -740,4 +748,22 @@ public enum Inkling2Kernels {
         }
 
         """
+}
+
+/// Small direct-mapped index in front of an existing launch dictionary.
+/// The hint only selects a slot. The complete launch key must compare equal.
+/// Owned by the same thread or lock as the dictionary it accelerates.
+struct Inkling2LaunchFront<Key: Equatable, Value> {
+    private var entries = [(key: Key, value: Value)?](repeating: nil, count: 128)
+
+    @inline(__always)
+    func lookup(_ key: Key, hint: Int) -> Value? {
+        guard let entry = entries[hint & 127], entry.key == key else { return nil }
+        return entry.value
+    }
+
+    @inline(__always)
+    mutating func record(_ key: Key, hint: Int, value: Value) {
+        entries[hint & 127] = (key, value)
+    }
 }
