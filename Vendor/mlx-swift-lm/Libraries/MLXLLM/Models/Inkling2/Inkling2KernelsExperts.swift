@@ -290,10 +290,14 @@ extension Inkling2Kernels {
     /// row of `items`; `ink2_list` lists the expert's pairs in ascending order
     /// (`auto`: MLX binds a pair list of fewer than eight entries as `constant`).
     /// `PACK_W4` (packed `W=4` plans): 3-bit count at bits 7..9, pairs from bit 10.
-    private static let plannedGroupPreamble = """
+    private static let plannedGroupPreamble = plannedGroupHeader(
+        "const int ink2_iy = int(threadgroup_position_in_grid.y);")
+
+    private static func plannedGroupHeader(_ coordinates: String) -> String {
+        """
         const uint tid = thread_index_in_threadgroup;
         const uint nt = threads_per_threadgroup.x;
-        const int ink2_iy = int(threadgroup_position_in_grid.y);
+        \(coordinates)
         uint ink2_pw = 0u;
         int expert = -1, pairs = 0, ink2_off = 0;
         if constexpr (PACK_PLAN) {
@@ -318,6 +322,7 @@ extension Inkling2Kernels {
         }
         const auto ink2_list = ink2e_make_pair_list<PACK_PLAN, PACK_W4>(order, ink2_pw, ink2_off);
         """
+    }
 
     /// One simdgroup's MMA product of a work item's tile with RB blocks of
     /// eight pair columns, guarded by `if constexpr (MAXRB ...)` so small row
@@ -3661,6 +3666,22 @@ inline void ink2e_mxp6_dot_r1(
         header: expertsGemvHeader)
 
     /// NVFP4 planned grouped gate/up using preloaded 5-bit warp-coalesced scales (0 K-loop scale loads).
+    private static let stripedGateUpPreamble = plannedGroupHeader("""
+        // One group per expert and column tile. Each pair of Z bands
+        // covers the two halves of the packed plan in complementary orders.
+        const uint px = threadgroup_position_in_grid.x;
+        const uint py = threadgroup_position_in_grid.y;
+        const uint pz = threadgroup_position_in_grid.z;
+        constexpr uint halfSlots = ROWS == 3 ? 12u : 16u;
+        constexpr uint burst = ROWS == 3 ? 4u : 1u;
+        constexpr uint strips = 288u / burst;
+        const uint band = pz / strips;
+        const uint item = ROWS == 3 ? (band * halfSlots + py) : ((band ^ (py & 1u)) * halfSlots + py);
+        const uint col = (pz % strips) * burst + px;
+        const int ink2_iy = int(INTERLEAVE ? item : py);
+        const uint tileId = INTERLEAVE ? col : px;
+        """)
+
     private static let plannedGateUpGroupBlocksSc5Kernel = makePlannedGateUpSc5Kernel(withTouch: false)
     private static let plannedGateUpGroupBlocksSc5TouchKernel = makePlannedGateUpSc5Kernel(withTouch: true)
     private static func makePlannedGateUpSc5Kernel(withTouch: Bool) -> MLXFast.MLXFastKernel {
@@ -3668,13 +3689,13 @@ inline void ink2e_mxp6_dot_r1(
             name: withTouch ? "inkling2_experts_gate_up_group_blocks_sc5_touch" : "inkling2_experts_gate_up_group_blocks_sc5",
             inputNames: (withTouch ? ["slcDep"] : []) + ["x", "items", "order", "w", "sc5", "sc", "gs", "caps"],
             outputNames: ["out"],
-            source: (withTouch ? "(void)slcDep;\n" : "") + plannedGroupPreamble + """
+            source: (withTouch ? "(void)slcDep;\n" : "") + stripedGateUpPreamble + """
 
             const int sub = int(tid) % SK;
             const int local = int(tid) / SK;
             const int hsel = local % 2;
             const int perTile = int(nt) / SK / 2;
-            const int i = int(threadgroup_position_in_grid.x) * perTile + local / 2;
+            const int i = int(tileId) * perTile + local / 2;
             const bool valid = i < N / 2;
             const uint row = uint(2 * (valid ? i : 0) + hsel);
             const size_t r0 = size_t(expert) * uint(N) + row;
@@ -4992,6 +5013,9 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                 let p6 = (isMx && expertMxPair6MaxB >= 1) ? Inkling2MX8Pair6.lookup(gateUp.weight) : nil
                 let p6B = p6 != nil ? expertMxPair6MaxB : 0
                 let hasTouch = slcDep != nil
+                let interleave = !isMx && topK == 8 && ((rows == 3 && packedPlan) || (rows == 4 && packedPlan && packW4))
+                    && upThreads == 64 && upPerTile == 4 && slots == rows * topK
+                    && intermediate == 1152 && hidden == 2304 && gateUp.outputs == 2304
                 let usePlane3 = !isMx && rows == 3 && topK == 8 && hidden == 2304
                     && x.dtype == .bfloat16 && packedPlan
                     && (planeProbe?.enabled ?? (ps.plane3Enabled && ps.plane3Weight === gateUp.weight))
@@ -5002,7 +5026,8 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                         + (actTable ? 400_000 : 0) + 1_000_000 * upThreads + 1_000_000_000 * p6B + (moeBit4 ? 4_000_000_000 : 0)
                         + (useWTile ? 16_000_000_000 : 0) + (usePlane3 ? 32_000_000_000 : 0) + (packedPlan ? 1_000_000_000_000 : 0)
                         + (!isMx ? 4_000_000_000_000 * expertDecUnpack + (useBitrev ? 128_000_000_000_000 : 0)
-                            + (useSwShift ? 512_000_000_000_000 : 0) + (useNarrow ? 1_024_000_000_000_000 : 0) : 0),
+                            + (useSwShift ? 512_000_000_000_000 : 0) + (useNarrow ? 1_024_000_000_000_000 : 0) : 0)
+                        + (interleave ? 2_048_000_000_000_000 : 0),
                     b: gateUp.outputs, c: hidden, d: experts, e: topK, f: rows)
                 let upLaunch = localLaunches.launch(upKey) {
                     var extra: [(String, any KernelTemplateArg)] =
@@ -5012,7 +5037,7 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                             ? [("MXOPT", mpOpt), ("MX_U4", moeBit4)]
                             : [("MPOPT", mpOpt), ("SPLIT", expertSc5Split), ("NP4_OPT", moeBit4), ("WTILE", useWTile),
                                ("DEC_UNPACK", expertDecUnpack), ("DEC_BITREV", useBitrev), ("SW_SHIFT", useSwShift),
-                               ("NARROW_MUL", useNarrow), ("UP_PLANE3", usePlane3)])
+                               ("NARROW_MUL", useNarrow), ("UP_PLANE3", usePlane3), ("INTERLEAVE", interleave)])
                     if p6 != nil { extra.append(("P6_MAXB", p6B)) }
                     let kern = p6 != nil
                         ? (hasTouch ? plannedGateUpGroupBlocksMxP6TouchKernel : plannedGateUpGroupBlocksMxP6Kernel)
@@ -5021,8 +5046,11 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                                 ? (hasTouch ? plannedGateUpGroupBlocksMxSc3SublaneTouchKernel : plannedGateUpGroupBlocksMxSc3SublaneKernel)
                                 : (hasTouch ? plannedGateUpGroupBlocksMxSc3TouchKernel : plannedGateUpGroupBlocksMxSc3Kernel))
                             : (hasTouch ? plannedGateUpGroupBlocksSc5TouchKernel : plannedGateUpGroupBlocksSc5Kernel))
+                    let upGrid = interleave
+                        ? (rows == 3 ? 4 * upThreads : upThreads, slots / 2, rows == 3 ? 144 : 576)
+                        : ((intermediate + upPerTile - 1) / upPerTile * upThreads, slots, 1)
                     return kern.prepare(template: template(gateUp, n: gateUp.outputs, k: hidden, pf: 1, shared: true) + extra,
-                        grid: ((intermediate + upPerTile - 1) / upPerTile * upThreads, slots, 1),
+                        grid: upGrid,
                         threadGroup: (upThreads, 1, 1), outputShapes: [[pairs, intermediate]], outputDTypes: [x.dtype])
                 }
                 let pIn = expertRoutingInputs(

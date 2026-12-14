@@ -2821,9 +2821,10 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
 
     private static let gateUpGridLock = NSLock()
     /// Boot-time prefill gate/up grid traversal tune (ported from submission `e426eca7`):
-    /// `columnsFirst` / `tilesFirst` / `bands16` / `colBand2` visit the same (tile, column-block) items in a
-    /// different dispatch order. An alternative is kept only if it is bit-identical (`uint16`) to the
-    /// baseline on two synthetic 24x/40x-occupancy plans and >= 4% faster (median of 8 ABBA pairs).
+    /// These traversals visit the same (tile, column-block) pairs in different orders.
+    /// Require bitwise agreement with the baseline at both 24 and 40 pairs per expert.
+    /// Try nine-column bands first. The remaining alternatives still need six wins
+    /// in eight comparisons and a median time at most 96% of the baseline on each plan.
     /// `DARKBLOOM_INKLING2_PF_UP_TRAVERSAL_TUNE=0` (or legacy `INK2_PREFILL_TUNE_GRID=0`) disables.
     private static let tuneGateUpGrid = ProcessInfo.processInfo.environment["INK2_PREFILL_TUNE_GRID"] != "0"
         && ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PF_UP_TRAVERSAL_TUNE"] != "0"
@@ -2883,9 +2884,9 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                 let caps = constants.activationFactors(mlp.gateSoftcap, mlp.upSoftcap)
                 let baseline: GateUpTraversal = regNaxConfig(up: true).gridXY ? .columnsFirst : .tilesFirst
                 let opposite: GateUpTraversal = baseline == .columnsFirst ? .tilesFirst : .columnsFirst
-                // Keep a two-column weight band hot across adjacent expert tiles.
-                // Only try this ordering if neither existing alternative qualified.
-                let selected = [opposite, .bands16, .colBand2].first { other in
+                // Try the two equal bands from 448eb16d, retaining the original product width.
+                // Keep the existing search if this order fails either sample.
+                let selected = [GateUpTraversal.colBand9, opposite, .bands16, .colBand2].first { other in
                     samples.allSatisfy { sample in
                         prefersAlternateGrid(sample: sample, bank: bank, pack: pack, caps: caps,
                             baseline: baseline, other: other)
@@ -2933,7 +2934,11 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
             ratios.append(first == baseline ? b / a : a / b)
         }
         ratios.sort()
-        return ratios[5] < 1 && (ratios[3] + ratios[4]) * 0.5 <= 0.96
+        let median = (ratios[3] + ratios[4]) * 0.5
+        // Fall back when the original order wins at least six of eight
+        // comparisons and clears the median margin on either plan.
+        if other == .colBand9 { return ratios[2] <= 1.0 || median <= 1.015 }
+        return ratios[5] < 1 && median <= 0.96
     }
 
     private struct DownGridSample {
@@ -3951,10 +3956,14 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         let dnEnvOverride = GateUpTraversal.fromEnv(
             isMx ? Inkling2PrefillOpt.preDnColBandMX : Inkling2PrefillOpt.preDnColBandNV)
         let dnTuned = !up && pairs >= 16 * bank.experts
-        let traversal = traversalOverride
+        let requested = traversalOverride
             ?? (up
                 ? (tuned ? pack.gateUpTraversal : nil)
                 : (dnTuned ? (dnEnvOverride ?? pack.downTraversal) : nil))
+        // The nine-column up trial covers the adaptive tiles only.
+        // Alternative strip and direct layouts keep their native grid.
+        let keepGrid = up && requested == .colBand9 && (share48 || wideScales != nil || directHalf)
+        let traversal = keepGrid ? nil : requested
         let colBand = traversal?.colBand ?? 0
         let gridXY = traversal.map { $0 != .tilesFirst && $0.colBand == 0 } ?? cfg.gridXY
         let banded = traversal == .bands16

@@ -70,6 +70,15 @@ enum Inkling2PrefillGEMM {
         var threads: Int { 32 * wm * wn }
     }
 
+    // Aligned candidates for the same 16-channel accumulation sequence.
+    // The resolver compares every eligible shape to its original kernel.
+    private static let squarePair = FastConfig(
+        name: "m221s2", bm: 64, bn: 32, bk: 16, wm: 2, wn: 1, swizMax: 2)
+    private static let tallSharedB = FastConfig(
+        name: "b11s2", bm: 64, bn: 32, bk: 16, wm: 1, wn: 1, swizMax: 2)
+    private static let squareSingle = FastConfig(
+        name: "m411s3", bm: 32, bn: 32, bk: 16, wm: 1, wn: 1, swizMax: 3)
+
     private static let pp64x128 = FastConfig(
         name: "pp_64x128_2x4", bm: 64, bn: 128, bk: 32, wm: 2, wn: 4, swizMax: 2)
     private static let pp64x64 = FastConfig(
@@ -153,7 +162,10 @@ enum Inkling2PrefillGEMM {
                     grid: (gx, gy, 1), threadGroup: (effConfig.threads, 1, 1),
                     outputShapes: [[m, n]], outputDTypes: [xFlat.dtype])
             }
-            let kernel = effConfig == wide96 ? wideKernel
+            let kernel = effConfig == squarePair ? squarePairKernel
+                : effConfig == tallSharedB ? tallSharedBKernel
+                : effConfig == squareSingle ? squareSingleKernel
+                : effConfig == wide96 ? wideKernel
                 : (effConfig == paired64 || effConfig == paired32) ? pairedKernel
                 : ((effConfig == compact64 || effConfig == compact32) ? compactKernel : ppFastKernel)
             return kernel.prepare(
@@ -242,6 +254,33 @@ enum Inkling2PrefillGEMM {
             }
             defer { Memory.clearCache() }
             guard ok else { return nil }
+            // The complete tiles below have the same 16-channel K progression.
+            // Check each schedule against the MLX-verified output, using this
+            // weight and shape, before caching it. Preserve explicit overrides.
+            if aligned, !Inkling2PrefillGEMM.envFastConfig.forced, benchM % 64 == 0,
+                original == Inkling2PrefillGEMM.pp64x64 || original == Inkling2PrefillGEMM.pp32x64
+            {
+                let family = GPU.deviceInfo().architecture
+                if family.hasSuffix("17s") || family.hasSuffix("17d") {
+                    let preferred: FastConfig?
+                    switch (n, k) {
+                    case (2304, 3072): preferred = Inkling2PrefillGEMM.squarePair
+                    case (6592, 2304): preferred = Inkling2PrefillGEMM.tallSharedB
+                    case (8640, 2304): preferred = Inkling2PrefillGEMM.squareSingle
+                    default: preferred = nil
+                    }
+                    if let preferred {
+                        let y = Inkling2PrefillGEMM.runFast(xSynth, weight: w, config: preferred)
+                        let same = (out.view(dtype: .uint16) .== y.view(dtype: .uint16)).all()
+                        let finite = all(isFinite(y))
+                        eval(y, same, finite)
+                        if finite.item(Bool.self), same.item(Bool.self) {
+                            return Resolution(verified: original, chosen: preferred)
+                        }
+                    }
+                }
+            }
+
             guard aligned, n >= 96, benchM % 64 == 0, GPU.deviceInfo().architecture.hasSuffix("17s"),
                 original == Inkling2PrefillGEMM.pp64x64 || original == Inkling2PrefillGEMM.pp32x64
             else { return Resolution(verified: original, chosen: original) }
@@ -405,10 +444,14 @@ enum Inkling2PrefillGEMM {
         let psz = splitPartitionSize(k: k)
         if split2RegEnabled && np == 2 && k - psz >= 32 && (k - psz) % 32 == 0 {
             let tilesM = (m + 31) / 32, tilesN = (n + 63) / 64
-            let swiz = (tilesM >= 8 && tilesN >= 2) ? 3 : ((tilesM >= 4 && tilesN >= 4) ? 2 : 0)
+            let useSquare = xFlat.dtype == .bfloat16 && m >= 128 && m % 32 == 0
+                && n == 1024 && k == 2304 && psz == 2048
+            let swiz = useSquare ? 2
+                : ((tilesM >= 8 && tilesN >= 2) ? 3 : ((tilesM >= 4 && tilesN >= 4) ? 2 : 0))
             let launch = splitLaunches.launch(SplitKey(m: m, n: n, k: k, np: np, dtype: xFlat.dtype)) {
                 let span = 1 << swiz
-                return ppSplit2RegKernel.prepare(
+                let kernel = useSquare ? squareSplitKernel : ppSplit2RegKernel
+                return kernel.prepare(
                     template: [
                         ("T", xFlat.dtype), ("N", n), ("K", k), ("SWIZ", swiz), ("PSZ", psz),
                         ("ALIGN_M", m % 32 == 0), ("ALIGN_N", n % 64 == 0),
@@ -1011,6 +1054,80 @@ if (part == 0 && valid) {
 """#,
         header: header, ensureRowContiguous: true)
 
+    // Aligned K/V projection. Each SIMD group covers 32 rows and 32 channels.
+    // Keep the two FP32 partial products separate until their final addition,
+    // matching the split at PSZ and the order of the 16-channel products.
+    private static let squareSplitKernel = MLXFast.metalKernel(
+        name: "inkling2_prefill_split_square",
+        inputNames: ["x", "w"], outputNames: ["y"],
+        source: #"""
+const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+const uint M = uint(x_shape[0]);
+const uint tx = threadgroup_position_in_grid.x >> 2u;
+const uint ty = (threadgroup_position_in_grid.y << 2u) + (threadgroup_position_in_grid.x & ((1u << 2u) - 1u));
+const uint r0 = ty * 32u;
+const uint c0 = (tx * 2u + sg) * 32u;
+if (r0 >= M || c0 >= N) return;
+const short2 fc = dg::coord(lane);
+const size_t ai = size_t(r0 + uint(fc.y)) * K + uint(fc.x);
+const size_t bi = size_t(c0 + uint(fc.y)) * K + uint(fc.x);
+constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+    32, 32, 16, false, true, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+auto ta = op.template get_left_input_cooperative_tensor<T, T, float>();
+auto tb = op.template get_right_input_cooperative_tensor<T, T, float>();
+auto tc = op.template get_destination_cooperative_tensor<
+    metal::remove_addrspace_t<decltype(ta)>, metal::remove_addrspace_t<decltype(tb)>, float>();
+_Pragma("clang loop unroll(full)")
+for (ushort i = 0; i < 32; i++) tc[i] = 0.0f;
+auto tail = op.template get_destination_cooperative_tensor<
+    metal::remove_addrspace_t<decltype(ta)>, metal::remove_addrspace_t<decltype(tb)>, float>();
+_Pragma("clang loop unroll(full)")
+for (ushort i = 0; i < 32; i++) tail[i] = 0.0f;
+_Pragma("clang loop unroll_count(4)")
+for (uint k = 0; k < uint(PSZ); k += 16) {
+    _Pragma("clang loop unroll(full)")
+    for (ushort r = 0; r < 4; ++r) {
+        const auto v = *reinterpret_cast<const device vec<T, 4>*>(w + bi + r * (K * 8u) + k);
+        _Pragma("clang loop unroll(full)")
+        for (ushort u = 0; u < 4; ++u) tb[4 * r + u] = v[u];
+    }
+    _Pragma("clang loop unroll(full)")
+    for (ushort r = 0; r < 4; ++r) {
+        const auto v = *reinterpret_cast<const device vec<T, 4>*>(x + ai + r * (K * 8u) + k);
+        _Pragma("clang loop unroll(full)")
+        for (ushort u = 0; u < 4; ++u) ta[4 * r + u] = v[u];
+    }
+    op.run(ta, tb, tc);
+}
+_Pragma("clang loop unroll_count(4)")
+for (uint k = uint(PSZ); k < uint(K); k += 16) {
+    _Pragma("clang loop unroll(full)")
+    for (ushort r = 0; r < 4; ++r) {
+        const auto v = *reinterpret_cast<const device vec<T, 4>*>(w + bi + r * (K * 8u) + k);
+        _Pragma("clang loop unroll(full)")
+        for (ushort u = 0; u < 4; ++u) tb[4 * r + u] = v[u];
+    }
+    _Pragma("clang loop unroll(full)")
+    for (ushort r = 0; r < 4; ++r) {
+        const auto v = *reinterpret_cast<const device vec<T, 4>*>(x + ai + r * (K * 8u) + k);
+        _Pragma("clang loop unroll(full)")
+        for (ushort u = 0; u < 4; ++u) ta[4 * r + u] = v[u];
+    }
+    op.run(ta, tb, tail);
+}
+_Pragma("clang loop unroll(full)")
+for (ushort i = 0; i < 32; ++i) tc[i] += tail[i];
+_Pragma("clang loop unroll(full)")
+for (ushort r = 0; r < 2; ++r) {
+    vec<float,8> a, b;
+    _Pragma("clang loop unroll(full)")
+    for (ushort j = 0; j < 8; j++) { a[j] = tc[16 * r + j]; b[j] = tc[16 * r + 8 + j]; }
+    dg::store_frag16x32<T, N, true, true>(y, M, r0 + r * 16u, c0, fc, a, b);
+}
+"""#,
+        header: header, ensureRowContiguous: true)
+
     private static let ppSplit2RegKernel = MLXFast.metalKernel(
         name: "inkling2_prefill_gemm_split2_reg",
         inputNames: ["x", "w"], outputNames: ["y"],
@@ -1326,6 +1443,118 @@ if (arm == 0) {
 }
 """#,
         header: header, ensureRowContiguous: true)
+
+
+    // A subgroup owns 32 rows by 32 output channels. Each step adds
+    // exactly sixteen consecutive K products, in the original order.
+    private static func squareKernel(name: String, unroll: Int) -> MLXFast.MLXFastKernel {
+        MLXFast.metalKernel(
+            name: name,
+            inputNames: ["x", "w"], outputNames: ["y"],
+            source: #"""
+const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+const uint M = uint(x_shape[0]);
+const uint tx = threadgroup_position_in_grid.x >> SWIZ;
+const uint ty = (threadgroup_position_in_grid.y << SWIZ) + (threadgroup_position_in_grid.x & ((1u << SWIZ) - 1u));
+const uint r0 = (ty * WM + sg / WN) * 32u;
+const uint c0 = (tx * WN + sg % WN) * 32u;
+if (r0 >= M || c0 >= N) return;
+const short2 fc = dg::coord(lane);
+const size_t ai = size_t(r0 + uint(fc.y)) * K + uint(fc.x);
+const size_t bi = size_t(c0 + uint(fc.y)) * K + uint(fc.x);
+constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+    32, 32, 16, false, true, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+auto ta = op.template get_left_input_cooperative_tensor<T, T, float>();
+auto tb = op.template get_right_input_cooperative_tensor<T, T, float>();
+auto tc = op.template get_destination_cooperative_tensor<
+    metal::remove_addrspace_t<decltype(ta)>, metal::remove_addrspace_t<decltype(tb)>, float>();
+_Pragma("clang loop unroll(full)")
+for (ushort i = 0; i < 32; i++) tc[i] = 0.0f;
+_Pragma("clang loop unroll_count(\#(unroll))")
+for (uint k = 0; k < uint(K); k += 16) {
+    _Pragma("clang loop unroll(full)")
+    for (ushort r = 0; r < 4; ++r) {
+        const auto v = *reinterpret_cast<const device vec<T, 4>*>(w + bi + r * (K * 8u) + k);
+        _Pragma("clang loop unroll(full)")
+        for (ushort u = 0; u < 4; ++u) tb[4 * r + u] = v[u];
+    }
+    _Pragma("clang loop unroll(full)")
+    for (ushort r = 0; r < 4; ++r) {
+        const auto v = *reinterpret_cast<const device vec<T, 4>*>(x + ai + r * (K * 8u) + k);
+        _Pragma("clang loop unroll(full)")
+        for (ushort u = 0; u < 4; ++u) ta[4 * r + u] = v[u];
+    }
+    op.run(ta, tb, tc);
+}
+_Pragma("clang loop unroll(full)")
+for (ushort r = 0; r < 2; ++r) {
+    vec<float,8> a, b;
+    _Pragma("clang loop unroll(full)")
+    for (ushort j = 0; j < 8; j++) { a[j] = tc[16 * r + j]; b[j] = tc[16 * r + 8 + j]; }
+    dg::store_frag16x32<T, N, true, true>(y, M, r0 + r * 16u, c0, fc, a, b);
+}
+"""#,
+            header: header, ensureRowContiguous: true)
+    }
+
+    private static let squarePairKernel = squareKernel(name: "inkling2_prefill_m221s2", unroll: 2)
+    private static let squareSingleKernel = squareKernel(name: "inkling2_prefill_m411s3", unroll: 4)
+
+    // The taller tile loads each B fragment once for four row fragments.
+    private static let tallSharedBKernel = MLXFast.metalKernel(
+        name: "inkling2_prefill_b11s2",
+        inputNames: ["x", "w"], outputNames: ["y"],
+        source: #"""
+const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+const uint M = uint(x_shape[0]);
+const uint tx = threadgroup_position_in_grid.x >> SWIZ;
+const uint ty = (threadgroup_position_in_grid.y << SWIZ) + (threadgroup_position_in_grid.x & ((1u << SWIZ) - 1u));
+const uint r0 = (ty * WM + sg / WN) * 64u;
+const uint c0 = (tx * WN + sg % WN) * 32u;
+if (r0 >= M || c0 >= N) return;
+const short2 fc = dg::coord(lane);
+const size_t ai = size_t(r0 + uint(fc.y)) * K + uint(fc.x);
+const size_t bi = size_t(c0 + uint(fc.y)) * K + uint(fc.x);
+vec<T, 8> a0;
+vec<T, 8> a1;
+vec<T, 8> a2;
+vec<T, 8> a3;
+vec<T, 8> b0a, b0b;
+vec<float, 8> c00a = 0.0f, c00b = 0.0f;
+vec<float, 8> c10a = 0.0f, c10b = 0.0f;
+vec<float, 8> c20a = 0.0f, c20b = 0.0f;
+vec<float, 8> c30a = 0.0f, c30b = 0.0f;
+dg::load_pair(b0a, b0b, w + bi + 0, 0*K, 8*K, 16*K, 24*K);
+dg::load_frag(a0, x + ai + 0, 0*K, 8*K);
+dg::load_frag(a1, x + ai + 0, 16*K, 24*K);
+dg::load_frag(a2, x + ai + 0, 32*K, 40*K);
+dg::load_frag(a3, x + ai + 0, 48*K, 56*K);
+_Pragma("clang loop unroll(disable)")
+for (uint k = 16; k < uint(K); k += 16) {
+    vec<T, 8> zb0a, zb0b;
+    dg::load_pair(zb0a, zb0b, w + bi + k, 0*K, 8*K, 16*K, 24*K);
+    dg::mma<T>(c00a, c00b, a0, b0a, b0b);
+    dg::load_frag(a0, x + ai + k, 0*K, 8*K);
+    dg::mma<T>(c10a, c10b, a1, b0a, b0b);
+    dg::load_frag(a1, x + ai + k, 16*K, 24*K);
+    dg::mma<T>(c20a, c20b, a2, b0a, b0b);
+    dg::load_frag(a2, x + ai + k, 32*K, 40*K);
+    dg::mma<T>(c30a, c30b, a3, b0a, b0b);
+    dg::load_frag(a3, x + ai + k, 48*K, 56*K);
+    b0a = zb0a; b0b = zb0b;
+}
+dg::mma<T>(c00a, c00b, a0, b0a, b0b);
+dg::mma<T>(c10a, c10b, a1, b0a, b0b);
+dg::mma<T>(c20a, c20b, a2, b0a, b0b);
+dg::mma<T>(c30a, c30b, a3, b0a, b0b);
+dg::store_frag16x32<T, N, true, true>(y, M, r0 + 0, c0 + 0, fc, c00a, c00b);
+dg::store_frag16x32<T, N, true, true>(y, M, r0 + 16, c0 + 0, fc, c10a, c10b);
+dg::store_frag16x32<T, N, true, true>(y, M, r0 + 32, c0 + 0, fc, c20a, c20b);
+dg::store_frag16x32<T, N, true, true>(y, M, r0 + 48, c0 + 0, fc, c30a, c30b);
+"""#,
+        header: header, ensureRowContiguous: true)
+
 
     private static let ppFastKernel = MLXFast.metalKernel(
         name: "inkling2_prefill_gemm_pp64x128",
