@@ -462,16 +462,15 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
         // overwritten before they can re-enter any attendable range.
     }
 
-    /// Promote the sibling (last physical slot, `absoluteOffset - 1`) into its logical
-    /// slot `pos + s` (`absoluteOffset - 1 - span`) in physical KV storage (SWA-wrap and
-    /// segment-pool safe), then retreat `absoluteOffset` by `span` via `rollback(span)`.
-    /// `span = k - s`: 1 for W=3, 2 for the W=4 root fork, 1 for the W=4 depth-1 fork.
-    public func promoteSiblingBranch(span: Int) {
+    /// Promote W=3 sibling branch 2 (`pos + 2` at `absoluteOffset - 1`) into `pos + 1`
+    /// (`absoluteOffset - 2`) in physical KV storage (SWA-wrap and segment-pool safe),
+    /// then retreat `absoluteOffset` by 1 via `rollback(1)`.
+    public func promoteSiblingBranch2() {
         let srcPos = absoluteOffset - 1
-        let dstPos = absoluteOffset - 1 - span
+        let dstPos = absoluteOffset - 2
         precondition(
-            span >= 1 && dstPos >= baseOffset,
-            "[PagedSequenceKV] promoteSiblingBranch underflow (\(absoluteOffset), span \(span))")
+            dstPos >= baseOffset && srcPos > dstPos,
+            "[PagedSequenceKV] promoteSiblingBranch2 underflow (\(absoluteOffset))")
         let (kSrc, vSrc) = gatherRange(start: srcPos, count: 1)
         let s = pool.config.pageSize
         let dstLogical = dstPos / s
@@ -480,7 +479,7 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
         pool.writeTokens(
             group: groupKey, slots: [dstSlot],
             keys: kSrc.squeezed(axis: 0), values: vSrc.squeezed(axis: 0))
-        rollback(span)
+        rollback(1)
     }
 
     /// `DARKBLOOM_INKLING2_SIB_PROMOTE_BATCH` (default on; 0 = off): promote every
@@ -493,21 +492,21 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
     }()
 
-    /// `promoteSiblingBranch(span:)` for a set of rows. Rows that share a segmented,
+    /// `promoteSiblingBranch2` for a set of rows. Rows that share a segmented,
     /// unquantized, symmetric group are copied together: all source slots are
     /// gathered in one dispatch per segment behind the group's write fence,
-    /// then written to their destination slots; each row then rolls back `span`.
+    /// then written to their destination slots; each row then rolls back 1.
     /// Every other row takes the per-row path.
-    public static func promoteSiblingBranch(rows: [any CBv2SequenceKV], span: Int) {
+    public static func promoteSiblingBranch2(rows: [any CBv2SequenceKV]) {
         guard siblingPromotionBatched else {
-            for row in rows { row.promoteSiblingBranch(span: span) }
+            for row in rows { row.promoteSiblingBranch2() }
             return
         }
         var batches: [ObjectIdentifier: (pool: PagedKVPool, key: PagedKVGroupKey, rows: [PagedSequenceKV])] = [:]
         var order: [ObjectIdentifier] = []
         for row in rows {
-            guard let paged = row as? PagedSequenceKV, paged.batchedPromotionEligible(span: span) else {
-                row.promoteSiblingBranch(span: span)
+            guard let paged = row as? PagedSequenceKV, paged.batchedPromotionEligible else {
+                row.promoteSiblingBranch2()
                 continue
             }
             let id = ObjectIdentifier(paged.pool.group(paged.groupKey))
@@ -520,7 +519,7 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
         for id in order {
             let batch = batches[id]!
             if batch.rows.count == 1 {
-                batch.rows[0].promoteSiblingBranch(span: span)
+                batch.rows[0].promoteSiblingBranch2()
                 continue
             }
             var sources: [Int32] = []
@@ -529,7 +528,7 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
             targets.reserveCapacity(batch.rows.count)
             for row in batch.rows {
                 let src = row.absoluteOffset - 1
-                let dst = row.absoluteOffset - 1 - span
+                let dst = row.absoluteOffset - 2
                 sources.append(row.physicalSlot(position: src))
                 targets.append(row.physicalSlot(position: dst))
             }
@@ -537,18 +536,19 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
             batch.pool.writeTokens(
                 group: batch.key, slots: targets,
                 keys: gathered[0].squeezed(axis: 0), values: gathered[1].squeezed(axis: 0))
-            for row in batch.rows { row.rollback(span) }
+            for row in batch.rows { row.rollback(1) }
         }
     }
 
     /// Unquantized symmetric segmented row outside step-owned attention, whose
     /// promotion source and destination are resident (gatherRange's checks).
-    func batchedPromotionEligible(span: Int) -> Bool {
-        let dstPos = absoluteOffset - 1 - span
+    var batchedPromotionEligible: Bool {
+        let srcPos = absoluteOffset - 1
+        let dstPos = absoluteOffset - 2
         return groupKey.quantization == nil && !groupKey.isAsymmetric
             && !pool.usesStepOwnedAttention
             && pool.group(groupKey).segmentLayout != nil
-            && span >= 1 && dstPos >= baseOffset
+            && dstPos >= baseOffset && srcPos > dstPos
             && dstPos >= oldestValidPosition
     }
 

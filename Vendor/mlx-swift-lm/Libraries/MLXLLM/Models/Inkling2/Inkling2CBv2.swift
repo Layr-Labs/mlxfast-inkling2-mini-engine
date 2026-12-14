@@ -137,8 +137,6 @@ enum Inkling2EarlySubmit {
 }
 
 final class Inkling2EngineStepState: Inkling2StepState {
-    var firstVisitProducts: MLXArray?
-
     struct PackedConvSlot {
         let conv, postAttention, postMLP: MLXArray
         fileprivate var keyValue: (key: MLXArray, value: MLXArray)?
@@ -495,8 +493,7 @@ extension Inkling2Model {
         recurrentState: [CBv2RecurrentStateEvaluation], positionIds: MLXArray?,
         capture: Set<Int> = [], capturesPositions: Bool = false, lastRowOnly: Bool = false
     ) -> (hidden: MLXArray, captured: Inkling2CapturedHidden) {
-        let first = capturesPositions && inputEmbedding == nil ? model.firstVisit(tokens) : nil
-        let embeddings = inputEmbedding ?? first?.hidden ?? model.embed(tokens)
+        let embeddings = inputEmbedding ?? model.embed(tokens)
         Inkling2Diagnostics.step(
             self, Inkling2PrefillStep.active ? "prefill" : "forward", embeddings.dim(1))
         let (attending, kvs, paged) = resolveCaches(cache)
@@ -506,7 +503,6 @@ extension Inkling2Model {
             recurrentState: recurrentState, length: embeddings.dim(1), positionIds: positionIds,
             core: pagedAttentionCore, dtype: activationDType,
             capturesPositions: capturesPositions)
-        state.firstVisitProducts = first?.products
         let usePrefillLimits =
             Inkling2PrefillStep.active && embeddings.dim(1) > 16 && Inkling2Diagnostics.section == nil
         let runModel = {

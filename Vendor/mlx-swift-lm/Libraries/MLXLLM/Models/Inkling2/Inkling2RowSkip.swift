@@ -39,8 +39,7 @@ enum Inkling2RowSkip {
         let four = MLXArray([Int32(4)])
         let five = MLXArray([Int32(5)])
         let unlimited = MLXArray([Int32(1 << 20)])
-        // `[flag, candidate token, candidate p bits, candidate mode]`: no candidate, mode 0 (off).
-        let emptySibling = MLXArray([Int32(0), Int32(-1), Int32(0), Int32(0)])
+        let emptySibling = MLXArray([Int32(-1), Int32(0)])
         init() { eval(one, oneRow, three, four, five, unlimited, emptySibling) }
     }
     private static let constants = Constants()

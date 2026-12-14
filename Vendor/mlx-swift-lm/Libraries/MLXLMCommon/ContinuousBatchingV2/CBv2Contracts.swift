@@ -478,12 +478,9 @@ public protocol CBv2SequenceKV: AnyObject {
     /// Rollback the last `n` tokens (speculative rejection). Must scrub
     /// un-confirmed tail state so it can never be attended to.
     func rollback(_ n: Int)
-    /// Promote the sibling (physical slot `offset - 1`, logical `pos + s`, `s` = sibling
-    /// slot) into `offset - 1 - span` and retreat the cursor by `span` (`span = k - s`:
-    /// 1 for W=3 `[carry, d0_top1, d0_top2]`, 2 for W=4 `[carry, d0_top1, d1, d0_top2]`,
-    /// 1 for the W=4 depth-1 fork `[carry, d0_top1, d1_top1, d1_top2]`),
-    /// preserving exact KV history when the sibling wins.
-    func promoteSiblingBranch(span: Int)
+    /// Promote W=3 sibling branch 2 (physical slot `offset - 1`) into `offset - 2`
+    /// and retreat cursor by 1, preserving exact KV history when branch 2 wins.
+    func promoteSiblingBranch2()
 
     // MARK: Speculative (MTP) writes
 
@@ -538,7 +535,7 @@ extension CBv2SequenceKV {
     public var supportsSpeculativeWrites: Bool { false }
     /// Default: no-op (rows whose plain rollback is already value-exact).
     public func beginSpeculativeWrite() {}
-    public func promoteSiblingBranch(span: Int) { rollback(span) }
+    public func promoteSiblingBranch2() { rollback(1) }
     /// Default: no-op.
     public func commitSpeculativeWrite() {}
 }

@@ -17,8 +17,7 @@ public extension CBv2MTPSiblingFlagProvider {
     func speculationSupportsSibling(requestState: any CBv2MTPRequestState) -> Bool { false }
 }
 
-/// Device-resident `[1]` int32 flag (`0` = linear `[carry, d0, d1]`, `1` = root-fork sibling
-/// `[carry, d0_top1, (d1,) d0_top2]`, `2` = W=4 depth-1 fork `[carry, d0_top1, d1_top1, d1_top2]`).
+/// Device-resident `[1]` int32 flag (`0` = linear `[carry, d0, d1]`, `1` = sibling `[carry, d0_top1, d0_top2]`).
 public enum CBv2MTPSiblingVerifyFlag {
     public struct Value: @unchecked Sendable {
         public let array: MLXArray
