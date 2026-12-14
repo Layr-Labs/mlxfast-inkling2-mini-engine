@@ -3313,8 +3313,7 @@ enum Inkling2PagedAttentionMetal {
 
     /// `OGATE`: the oProj output gate applied once here, bit-exactly as `bytes_load_og_bf16`
     /// (`bf16(float(bf16 attn) * ink2_sigmoid(float(gate)))`, gate = `prod[row, OGO + h * D + d]`).
-    /// `PPACK`: stores directly in W3 pair layout `[4, QH * D]` consumed by `oProjPostAttnConvPreKernel`
-    /// with one `uint4` load per lane/K32 and zero SIMD shuffles (`0-ULP` exact).
+    /// PPACK stores four rows in the paired or ordered K layout for the fused O projection.
     private static let fusedPrepGatedOutStore = #"""
                     if constexpr (OGATE) {
                         const device T* gp = prod + (size_t)(b * L + sg_qi) * NTOT + OGO + sg_h * D + lane * E;
@@ -3333,6 +3332,20 @@ enum Inkling2PagedAttentionMetal {
                         _Pragma("clang loop unroll(full)")
                         for (int e = 0; e < E; e++) {
                             const uint col = col0 + uint(e);
+                            // Match the projection's four-row K32 layout. PPACK is
+                            // enabled only after the matching bank passes verification.
+                            if (\#(Inkling2BytesProjection.orderedNaxEnabled ? "true" : "false")
+                                && QH * D == 3072 && (L == 3 || L == 4)) {
+                                const uint slot = (col & ~31u) | ((col & 6u) << 2)
+                                    | ((col >> 2) & 6u) | (col & 1u);
+                                out[uint(pRow) * pK + slot] = ov[e];
+                                if (pRow + 1 == pLive) {
+                                    if (pLive == 1) out[pK + slot] = ov[e];
+                                    if (pLive <= 2) out[2u * pK + slot] = ov[e];
+                                    if (pLive <= 3) out[3u * pK + slot] = ov[e];
+                                }
+                                continue;
+                            }
                             const uint pos = (col & ~7u) + ((col & 1u) << 2) + ((col >> 1) & 3u);
                             device T* pBase = out + 2u * pos;
                             const T val = ov[e];

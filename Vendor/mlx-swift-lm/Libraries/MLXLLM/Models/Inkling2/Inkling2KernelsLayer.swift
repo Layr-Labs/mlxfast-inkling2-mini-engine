@@ -1278,6 +1278,19 @@ extension Inkling2Kernels {
         template<typename T>
         inline void ink2_store_projection_pair(device T* pairs, size_t plane, int k, int row,
                                               int live, int e, T value) {
+            if constexpr (\(Inkling2BytesProjection.orderedNaxEnabled ? "true" : "false")) {
+                // The K32 permutation exchanges the two 2-bit fields around bit 0.
+                const uint col = uint(e);
+                const uint slot = (col & ~31u) | ((col & 6u) << 2) | ((col >> 2) & 6u) | (col & 1u);
+                device T* p = pairs + plane * 4u * uint(k) + slot;
+                p[uint(row)*uint(k)] = value;
+                if (row + 1 == live) {
+                    if (live == 1) p[k] = value;
+                    if (live <= 2) p[2*k] = value;
+                    if (live <= 3) p[3*k] = value;
+                }
+                return;
+            }
             const uint position = (uint(e) & ~7u) + ((uint(e) & 1u) << 2) + ((uint(e) >> 1) & 3u);
             device T* base = pairs + plane * 4u * uint(k) + 2u * position;
             base[(uint(row) >> 1) * 2u * uint(k) + (uint(row) & 1u)] = value;
@@ -3816,7 +3829,7 @@ extension Inkling2Kernels {
         let normType = norms[0].dtype, partialType = partial?.dtype ?? .float32, messageType = messages?.dtype ?? .float32
         let gateInputType: DType = referenceRounding ? dtype : .float32
         let ks = convKernel ?? convolved?.weight.dim(-1) ?? 0
-        let pairs = onProjectionPairs != nil && convolved == nil && !gates && rows == 3 && dtype == .bfloat16 && hidden % 32 == 0
+        let pairs = onProjectionPairs != nil && convolved == nil && !gates && (rows == 3 || rows == 4) && dtype == .bfloat16 && hidden % 32 == 0
         let onlyPairs = pairs && pairsOnly
         let mixHoist = (skHoist & 32) != 0 && convolved == nil && !gates
         let mixHoistV2 = mixHoist && (skHoist & 64) != 0
@@ -3936,7 +3949,7 @@ extension Inkling2Kernels {
         onVals?(vals)
         let ln = nn - 1
         var skey = LaunchKey(kernel: 62, dtype: dtype, weightType: norms[0].dtype, a: hidden, b: rows); skey.c = nn
-        let pairs = onProjectionPairs != nil && rows == 3 && dtype == .bfloat16 && hidden % 32 == 0
+        let pairs = onProjectionPairs != nil && (rows == 3 || rows == 4) && dtype == .bfloat16 && hidden % 32 == 0
         let onlyPairs = pairs && pairsOnly
         let scaleHoist = (skHoist & 16) != 0
         skey.d = (pairs ? 1 : 0) + (scaleHoist ? 2 : 0) + (onlyPairs ? 4 : 0)
@@ -4416,8 +4429,12 @@ extension Inkling2Kernels {
 
         var projectionPairs: MLXArray?
         let keepPairs: ((MLXArray) -> Void)?
-        if b == 1 && rows == 3 && h % 32 == 0 && dtype == .bfloat16
-            && Inkling2BytesProjection.projectionPairsEnabled {
+        if b == 1 && (rows == 3 || rows == 4) && h % 32 == 0 && dtype == .bfloat16
+            && Inkling2BytesProjection.projectionPairsEnabled
+            && (Inkling2BytesProjection.orderedNaxEnabled
+                ? Inkling2BytesProjection.orderedShape(k: h, sizes: prep.projShared?.sizes ?? [])
+                : rows == 3)
+        {
             keepPairs = { projectionPairs = $0 }
         } else {
             keepPairs = nil
@@ -4425,7 +4442,7 @@ extension Inkling2Kernels {
         let expectedPlanes = (prep.attnGateModules != nil && msg != nil) ? prep.tailNorms.count : prep.inputNorms.count
         let expectedPairedPlan = (expectedPlanes > 1) ? prep.pairedDistinct : prep.pairedShared
         let usePairsOnly = pairsOnlyEnabled && keepPairs != nil && Inkling2Diagnostics.section == nil
-            && (expectedPairedPlan?.isReady(planes: expectedPlanes, k: h) ?? false)
+            && (expectedPairedPlan?.isReady(planes: expectedPlanes, k: h, rows: rows) ?? false)
         let normed: MLXArray
         var tailInputs: (partial: [MLXArray], norms: [MLXArray])?
         if let gateModules = prep.attnGateModules, let msg {
@@ -4476,7 +4493,7 @@ extension Inkling2Kernels {
         let pairedPlan = distinct ? prep.pairedDistinct : prep.pairedShared
         let products: MLXArray
         if let transformed { products = transformed }
-        else if let projectionPairs, let paired = pairedPlan?.product(projectionPairs, touch: qkvTouch) {
+        else if let projectionPairs, let paired = pairedPlan?.product(projectionPairs, rows: rows, touch: qkvTouch) {
             products = paired
         } else {
             let viaScale = tailInputs.map { gateTailScale($0.partial, norms: $0.norms, eps: eps, dtype: dtype, rows: rows, hidden: h, epsParams: prep.epsParams, launchCache: lc) } ?? normed
@@ -4534,7 +4551,7 @@ extension Inkling2Kernels {
             && pregateGO != nil && b == 1 && (1 ... 4).contains(l)
             && (cachedOProjBank.map {
                 Inkling2BytesProjection.oProjPostAttnWillUsePre(
-                    bank: $0, k: heads * headDim, n: attention.outputProjection.weight.dim(0))
+                    bank: $0, k: heads * headDim, n: attention.outputProjection.weight.dim(0), rows: rows)
             } ?? false)
         if Inkling2PagedAttention.fusedAttnPrepActive, let engine, let convSlot,
             convKernel == 4, l <= 4, rel <= Inkling2PagedAttention.maximumRelativeDim,
