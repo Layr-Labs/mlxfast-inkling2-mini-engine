@@ -2793,15 +2793,22 @@ public enum Inkling2BytesProjection {
     private final class LaunchCache: @unchecked Sendable {
         private let lock = NSLock()
         private var launches: [LaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
+        private var front = Inkling2LaunchFront<LaunchKey, MLXFast.MLXFastKernel.Launch>()
 
         func launch(_ key: LaunchKey, _ make: () -> MLXFast.MLXFastKernel.Launch)
             -> MLXFast.MLXFastKernel.Launch
         {
             lock.withLock {
-                if let cached = launches[key] { return cached }
-                let created = make()
-                launches[key] = created
-                return created
+                let hint = key.kind &+ (key.rows &* 17) &+ key.flags
+                if let hit = front.lookup(key, hint: hint) { return hit }
+                if let hit = launches[key] {
+                    front.record(key, hint: hint, value: hit)
+                    return hit
+                }
+                let built = make()
+                launches[key] = built
+                front.record(key, hint: hint, value: built)
+                return built
             }
         }
     }
@@ -3165,6 +3172,10 @@ public enum Inkling2BytesProjection {
             else { return nil }
             self.spec = spec
             self.planes = planes
+        }
+
+        func zeroPairs() -> MLXArray {
+            MLXArray.zeros([planes, 4, spec.k], dtype: .bfloat16)
         }
 
         func isReady(planes: Int, k: Int, rows: Int) -> Bool {

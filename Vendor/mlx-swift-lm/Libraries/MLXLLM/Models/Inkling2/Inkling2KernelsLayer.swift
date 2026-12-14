@@ -72,6 +72,7 @@ extension Inkling2Kernels {
     final class LocalLaunchCache {
         private static let threadKey = "darkbloom.inkling2.layerLaunchCache"
         private var table: [LaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
+        private var front = Inkling2LaunchFront<LaunchKey, MLXFast.MLXFastKernel.Launch>()
         static var current: LocalLaunchCache {
             let d = Thread.current.threadDictionary
             if let c = d[threadKey] as? LocalLaunchCache { return c }
@@ -79,8 +80,16 @@ extension Inkling2Kernels {
         }
         @inline(__always)
         func launch(_ key: LaunchKey, _ make: () -> MLXFast.MLXFastKernel.Launch) -> MLXFast.MLXFastKernel.Launch {
-            if let hit = table[key] { return hit }
-            let v = Inkling2Kernels.launches.launch(key, make); table[key] = v; return v
+            let hint = key.kernel &+ (key.b &* 17) &+ (key.c &* 31) &+ key.d
+            if let hit = front.lookup(key, hint: hint) { return hit }
+            if let hit = table[key] {
+                front.record(key, hint: hint, value: hit)
+                return hit
+            }
+            let built = Inkling2Kernels.launches.launch(key, make)
+            table[key] = built
+            front.record(key, hint: hint, value: built)
+            return built
         }
     }
 
@@ -663,6 +672,32 @@ if (valid && sub == 0) out[gid] = static_cast<OT>(total);
     enum TransformedInput {
         case gateTails(vals: MLXArray, parts: MLXArray, norms: [MLXArray], eps: Float)
         case outputGate(attended: MLXArray, products: MLXArray, offset: Int)
+    }
+
+    /// Prime the per-layer bindings after the coded banks exist. The touch input
+    /// changes the Metal function signature, so warm the same variant as decode.
+    static func warmPairedProjections(_ layers: [PreparedLayer?], dtype: DType) {
+        guard dtype == .bfloat16, Device.defaultDevice().deviceType == .gpu,
+            Inkling2BytesProjection.active, Inkling2Diagnostics.section == nil,
+            ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_WARM_PAIRED_PROJ"] != "0"
+        else { return }
+        let bytes = Inkling2BytesProjection.slcTouchQkvMB * 1024 * 1024
+        for layer in layers {
+            guard let layer else { continue }
+            var outputs = [MLXArray]()
+            for plan in [layer.pairedShared, layer.pairedDistinct] {
+                guard let plan else { continue }
+                let pairs = plan.zeroPairs()
+                let touch = bytes > 0 ? (bytes: bytes, orderDep: pairs) : nil
+                for rows in [3, 4] where Inkling2BytesProjection.pairedRows(rows) {
+                    if let product = plan.product(pairs, rows: rows, touch: touch) {
+                        outputs.append(product)
+                    }
+                }
+            }
+            // Bound temporary storage and synchronize only once per layer.
+            if !outputs.isEmpty { eval(outputs) }
+        }
     }
 
     struct PreparedSegments {
