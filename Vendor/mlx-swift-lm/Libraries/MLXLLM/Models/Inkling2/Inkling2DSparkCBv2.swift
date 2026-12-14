@@ -193,6 +193,7 @@ extension Inkling2DSparkDrafter {
             commitsAcceptedPrefixPerRow: true)
         target.model.prepareFirstVisit()
         model.prepareSeedTable(target.dsparkEmbeddingParameters)
+        model.prepareMarkovZeroTable()
         model.prepareShortlistTouch(head: drafter.head)
         if CBv2PrewarmAll.enabled { model.prewarmShortlistTouch() }
         return drafter

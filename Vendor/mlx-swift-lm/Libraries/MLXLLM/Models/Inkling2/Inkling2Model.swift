@@ -122,8 +122,8 @@ public final class Inkling2TextModel: Module {
             const uint i = thread_position_in_grid.x;
             const uint r = thread_position_in_grid.y;
             const int id = ids[r];
-            const uint row = uint(id < 0 ? id + 201024 : id);
-            if (i >= 1363u || row >= 201024u) return;
+            const uint row = uint(id < 0 ? id + V : id);
+            if (i >= 1363u || row >= uint(V)) return;
             if (i < 288u) {
                 reinterpret_cast<device uint4*>(hidden)[r * 288u + i] =
                     reinterpret_cast<const device uint4*>(embedRows)[row * 288u + i];
@@ -134,14 +134,73 @@ public final class Inkling2TextModel: Module {
             }
             """)
 
-    fileprivate struct FirstVisit {
+    private static let firstVisitPFKernel = MLXFast.metalKernel(
+        name: "inkling2_first_visit_pf_gather",
+        inputNames: ["ids", "embedRows", "projRows"],
+        outputNames: ["hidden", "products"],
+        source: """
+            const uint i = thread_position_in_grid.x;
+            const uint r = thread_position_in_grid.y;
+            const int id = ids[r];
+            const uint row = uint(id < 0 ? id + V : id);
+            if (i >= 1363u || row >= uint(V)) return;
+            if (i < 288u) {
+                reinterpret_cast<device uint4*>(hidden)[r * 288u + i] =
+                    reinterpret_cast<const device uint4*>(embedRows)[row * 288u + i];
+            } else {
+                const uint j = i - 288u;
+                reinterpret_cast<device uint4*>(products)[r * 1075u + j] =
+                    reinterpret_cast<const device uint4*>(projRows)[row * 1075u + j];
+            }
+            """)
+
+    fileprivate final class FirstVisit: @unchecked Sendable {
         let key: Inkling2BytesProjection.ActivationKey
+        let vocabSize: Int
         let embeddings, projected: MLXArray
         let gathers: [Int: MLXFast.MLXFastKernel.Launch]
+        let pfEmbeddings: MLXArray
+        let pfProjected: MLXArray?
+        let pfWeight: MLXArray?
+        let pfAllowsAlignedChunks: Bool
+        private let pfLock = NSLock()
+        private var pfGathers: [Int: MLXFast.MLXFastKernel.Launch]
+
+        init(
+            key: Inkling2BytesProjection.ActivationKey, vocabSize: Int,
+            embeddings: MLXArray, projected: MLXArray,
+            gathers: [Int: MLXFast.MLXFastKernel.Launch],
+            pfEmbeddings: MLXArray, pfProjected: MLXArray?, pfWeight: MLXArray?,
+            pfAllowsAlignedChunks: Bool, pfGathers: [Int: MLXFast.MLXFastKernel.Launch]
+        ) {
+            self.key = key; self.vocabSize = vocabSize
+            self.embeddings = embeddings; self.projected = projected
+            self.gathers = gathers
+            self.pfEmbeddings = pfEmbeddings; self.pfProjected = pfProjected
+            self.pfWeight = pfWeight; self.pfAllowsAlignedChunks = pfAllowsAlignedChunks
+            self.pfGathers = pfGathers
+        }
 
         func gather(_ ids: MLXArray) -> (hidden: MLXArray, products: MLXArray)? {
             guard let launch = gathers[ids.dim(1)] else { return nil }
             let out = launch([ids, embeddings, projected, Inkling2Kernels.liveRowsScalar()])
+            return (out[0], out[1])
+        }
+
+        func gatherPrefill(_ ids: MLXArray) -> (hidden: MLXArray, products: MLXArray)? {
+            guard let pfProjected else { return nil }
+            let l = ids.dim(1)
+            guard l == 512 || (pfAllowsAlignedChunks && l > 64 && l % 64 == 0) else { return nil }
+            let launch = pfLock.withLock {
+                if let cached = pfGathers[l] { return cached }
+                let built = Inkling2TextModel.firstVisitPFKernel.prepare(
+                    template: [("V", vocabSize)], grid: (1408, l, 1), threadGroup: (128, 1, 1),
+                    outputShapes: [[1, l, embeddings.dim(-1)], [1, l, pfProjected.dim(-1)]],
+                    outputDTypes: [.bfloat16, .bfloat16])
+                pfGathers[l] = built
+                return built
+            }
+            let out = launch([ids, pfEmbeddings, pfProjected])
             return (out[0], out[1])
         }
     }
@@ -149,7 +208,14 @@ public final class Inkling2TextModel: Module {
     private var canUseFirstVisit: Bool {
         Self.firstVisitEnabled && !Inkling2PrefillStep.active && Inkling2Diagnostics.section == nil
             && Inkling2Kernels.fusedLayerActive && Inkling2Kernels.narrowOperands
-            && Inkling2BytesProjection.projectionPairsEnabled
+            && Inkling2BytesProjection.active
+            && Inkling2StageFusion.active && Inkling2StageFusion.rmsNormCastFuseEnabled
+    }
+
+    private var canUseFirstVisitPrefill: Bool {
+        Self.firstVisitEnabled && Inkling2PrefillStep.active && !Inkling2RowExact.active
+            && !Inkling2RowExact.invariantPrefill && Inkling2Diagnostics.section == nil
+            && Inkling2PrefillGEMM.fastActive && Inkling2Fused.concatenationActive
             && Inkling2StageFusion.active && Inkling2StageFusion.rmsNormCastFuseEnabled
     }
 
@@ -165,7 +231,10 @@ public final class Inkling2TextModel: Module {
     /// The first visit has no incoming blocks or messages. Stop at the
     /// segmented product, before any position, convolution or KV inputs.
     func prepareFirstVisit() {
-        let v = 201024, h = 2304, n = 8600
+        let actualV = embedding.weight.dim(0)
+        let allowSmall = Inkling2BytesProjection.ActivationKey.testAllowSmallTables && actualV >= 512 && actualV < 201024
+        let v = allowSmall ? actualV : 201024
+        let h = 2304, n = 8600
         guard canUseFirstVisit, CBv2MTPVerificationRowLimit.current == nil,
             configuration.loop.coreStart > 0, configuration.hiddenSize == h,
             embedding.weight.shape == [v, h], embedding.weight.dtype == .bfloat16,
@@ -176,8 +245,8 @@ public final class Inkling2TextModel: Module {
             _prepared.firstVisit == nil,
             Inkling2BytesProjection.ActivationKey.hasRoom(bytes: v * (n + h) * 2, largestBuffer: v * n * 2),
             let prep = _prepared.snapshot(for: self, dtype: .bfloat16, hidden: h).layers[0],
-            prep.matches(layer, dtype: .bfloat16, hidden: h), let plan = prep.pairedShared,
-            let spec = prep.projShared, spec.weightType == .bfloat16, spec.sk == 8,
+            prep.matches(layer, dtype: .bfloat16, hidden: h), let spec = prep.projShared,
+            spec.weightType == .bfloat16, spec.sk == 8,
             spec.sizes == [3072, 384, 24, 3072, 1024, 1024],
             let key = Inkling2BytesProjection.ActivationKey(
                 firstVisitSources(layer), eps: [embeddingNorm.eps, layer.attention.eps])
@@ -195,41 +264,185 @@ public final class Inkling2TextModel: Module {
             [x], prepared: spec, dtype: .bfloat16, rows: v, outType: .bfloat16, tryCoded: false)
         eval(embeddings, projected)
 
-        var gathers = [Int: MLXFast.MLXFastKernel.Launch]()
-        for rows in [3, 4] where Inkling2BytesProjection.pairedRows(rows) {
-            gathers[rows] = Self.firstVisitKernel.prepare(
-                template: [], grid: (1408, rows, 1), threadGroup: (128, 1, 1),
+        func makeGather(_ rows: Int) -> MLXFast.MLXFastKernel.Launch {
+            Self.firstVisitKernel.prepare(
+                template: [("V", v)], grid: (1408, rows, 1), threadGroup: (128, 1, 1),
                 outputShapes: [[1, rows, h], [rows, n]], outputDTypes: [.bfloat16, .bfloat16])
         }
-        let table = FirstVisit(key: key, embeddings: embeddings, projected: projected, gathers: gathers)
-        // Exercise both packed live layouts, including the last 16-byte vector
-        // beyond 2 GiB. Never install on a mismatch or a missing coded binding.
-        for rows in gathers.keys {
-            let ids = MLXArray(Array([Int32(0), Int32(v - 1), 63, 64].prefix(rows))).reshaped(1, rows)
-            let ref = embed(ids)
-            var pairs: MLXArray?
-            _ = Inkling2Kernels.rowMix(
-                partial: ref.reshaped(rows, h), convolved: nil, blocks: [], queries: nil,
-                norms: prep.inputNorms, gates: false, messages: nil, msg0: 0,
-                eps: layer.attention.eps, dtype: .bfloat16, rows: rows, hidden: h,
-                epsParams: prep.epsParams, onProjectionPairs: { pairs = $0 }, pairsOnly: true)
-            guard let pairs, let y = plan.product(pairs, rows: rows, touch: nil),
-                let sample = table.gather(ids),
-                (ref.view(dtype: .uint16) .== sample.hidden.view(dtype: .uint16)).all().item(Bool.self),
-                (y.view(dtype: .uint16) .== sample.products.view(dtype: .uint16)).all().item(Bool.self)
-            else { return }
+
+        var gathers = [Int: MLXFast.MLXFastKernel.Launch]()
+        if Inkling2BytesProjection.projectionPairsEnabled, let plan = prep.pairedShared {
+            for rows in [3, 4] where Inkling2BytesProjection.pairedRows(rows) {
+                let launch = makeGather(rows)
+                let ids = MLXArray(Array([Int32(0), Int32(v - 1), 63, 64].prefix(rows))).reshaped(1, rows)
+                let ref = embed(ids)
+                var pairs: MLXArray?
+                _ = Inkling2Kernels.rowMix(
+                    partial: ref.reshaped(rows, h), convolved: nil, blocks: [], queries: nil,
+                    norms: prep.inputNorms, gates: false, messages: nil, msg0: 0,
+                    eps: layer.attention.eps, dtype: .bfloat16, rows: rows, hidden: h,
+                    epsParams: prep.epsParams, onProjectionPairs: { pairs = $0 }, pairsOnly: true)
+                let sample = launch([ids, embeddings, projected, Inkling2Kernels.liveRowsScalar()])
+                guard let pairs, let y = plan.product(pairs, rows: rows, touch: nil),
+                    (ref.view(dtype: .uint16) .== sample[0].view(dtype: .uint16)).all().item(Bool.self),
+                    (y.view(dtype: .uint16) .== sample[1].view(dtype: .uint16)).all().item(Bool.self)
+                else { return }
+                gathers[rows] = launch
+            }
         }
-        _prepared.firstVisit = table
+        // Validate W=1 and W=2 against the exact unpaired rowMix + segmentedProduct path.
+        for rows in [1, 2] {
+            let launch = makeGather(rows)
+            let samples: [[Int32]] = rows == 1 ? [[0], [Int32(v - 1)]] : [[0, Int32(v - 1)], [63, 64]]
+            var ok = true
+            for rawIds in samples {
+                let ids = MLXArray(rawIds).reshaped(1, rows)
+                let ref = embed(ids)
+                let normed = Inkling2Kernels.rowMix(
+                    partial: ref.reshaped(rows, h), convolved: nil, blocks: [], queries: nil,
+                    norms: prep.inputNorms, gates: false, messages: nil, msg0: 0,
+                    eps: layer.attention.eps, dtype: .bfloat16, rows: rows, hidden: h,
+                    epsParams: prep.epsParams)[0]
+                let y = Inkling2Kernels.segmentedProduct(
+                    [Inkling2Kernels.plane(normed, 0)], prepared: spec, dtype: .bfloat16,
+                    rows: rows, outType: .bfloat16)
+                let sample = launch([ids, embeddings, projected, Inkling2Kernels.liveRowsScalar()])
+                let hMatch = (ref.view(dtype: .uint16) .== sample[0].view(dtype: .uint16)).all()
+                let yMatch = (y.view(dtype: .uint16) .== sample[1].view(dtype: .uint16)).all()
+                eval(hMatch, yMatch)
+                if !hMatch.item(Bool.self) || !yMatch.item(Bool.self) { ok = false; break }
+            }
+            if ok { gathers[rows] = launch }
+        }
+        guard !gathers.isEmpty else { return }
+
+        // Expansion 1: Separate prefill-exact L=512 Layer-0 table (matching Inkling2PrefillGEMM.fastMatmul).
+        var pfEmbeddings = embeddings
+        var pfProjected: MLXArray? = nil
+        var pfWeight: MLXArray? = nil
+        var pfAllowsAlignedChunks = false
+        var pfGathers = [Int: MLXFast.MLXFastKernel.Launch]()
+        if Inkling2PrefillGEMM.fastActive, Inkling2Fused.concatenationActive,
+            let inNorm = layer.inputNorm, let wPF = layer.attention.prefillSharedWeight,
+            wPF.dtype == .bfloat16, wPF.ndim == 2, wPF.dim(1) == h, wPF.dim(0) >= n,
+            Inkling2BytesProjection.ActivationKey.hasRoom(bytes: v * n * 2, largestBuffer: v * n * 2)
+        {
+            Inkling2PrefillStep.$active.withValue(true) {
+                var pfChunks: [MLXArray] = []
+                pfChunks.reserveCapacity((v + 511) / 512)
+                var batchOut: [MLXArray] = []
+                var batchEmbEq: [MLXArray] = []
+                var allEmbMatch = true
+                var buildOk = true
+                var start = 0
+                while start < v {
+                    let count = min(512, v - start)
+                    let chunkIds: MLXArray
+                    if count == 512 {
+                        chunkIds = MLXArray(start ..< (start + 512)).asType(.int32).reshaped(1, 512)
+                    } else {
+                        chunkIds = concatenated(
+                            [MLXArray(start ..< v).asType(.int32), MLXArray.zeros([512 - count], dtype: .int32)],
+                            axis: 0
+                        ).reshaped(1, 512)
+                    }
+                    let emb512 = embed(chunkIds)
+                    let embEq = (emb512[0..., 0 ..< count, 0...].view(dtype: .uint16)
+                        .== embeddings[0..., start ..< (start + count), 0...].view(dtype: .uint16)).all()
+                    let normed512 = Inkling2StageFusion.rmsNormCast(inNorm, emb512, dtype: .bfloat16)
+                    guard let y512 = Inkling2PrefillGEMM.fastMatmul(normed512, transposedWeight: wPF) else {
+                        buildOk = false; break
+                    }
+                    let slice = y512[0..., 0 ..< count, 0 ..< n].reshaped(count, n)
+                    pfChunks.append(slice)
+                    batchOut.append(slice)
+                    batchEmbEq.append(embEq)
+                    if batchOut.count >= 16 || start + count >= v {
+                        eval(batchOut + batchEmbEq)
+                        if batchEmbEq.contains(where: { !$0.item(Bool.self) }) { allEmbMatch = false }
+                        batchOut.removeAll(keepingCapacity: true)
+                        batchEmbEq.removeAll(keepingCapacity: true)
+                    }
+                    start += count
+                }
+                if buildOk {
+                    var sepPFEmb: MLXArray? = nil
+                    if !allEmbMatch {
+                        if Inkling2BytesProjection.ActivationKey.hasRoom(
+                            bytes: v * (n + h) * 2, largestBuffer: v * n * 2)
+                        {
+                            let fullPF = embed(MLXArray(0 ..< v).asType(.int32).reshaped(1, v))
+                            eval(fullPF)
+                            sepPFEmb = fullPF
+                        } else {
+                            buildOk = false
+                        }
+                    }
+                    if buildOk {
+                        let builtPF = pfChunks.count == 1 ? pfChunks[0] : concatenated(pfChunks, axis: 0)
+                        eval(builtPF)
+                        pfChunks.removeAll()
+                        Memory.clearCache()
+                        let useEmb = sepPFEmb ?? embeddings
+                        func verifyPF(_ l: Int) -> MLXFast.MLXFastKernel.Launch? {
+                            let basePattern: [Int32] = [0, Int32(v - 1), 63, 64, 511, Int32(v - 2)]
+                            let raw = (0 ..< l).map { basePattern[$0 % basePattern.count] }
+                            let ids = MLXArray(raw).reshaped(1, l)
+                            let refEmb = embed(ids)
+                            let refNormed = Inkling2StageFusion.rmsNormCast(inNorm, refEmb, dtype: .bfloat16)
+                            guard let refY = Inkling2PrefillGEMM.fastMatmul(refNormed, transposedWeight: wPF)
+                            else { return nil }
+                            let refProd = refY[0..., 0..., 0 ..< n]
+                            let launch = Self.firstVisitPFKernel.prepare(
+                                template: [("V", v)], grid: (1408, l, 1), threadGroup: (128, 1, 1),
+                                outputShapes: [[1, l, h], [1, l, n]], outputDTypes: [.bfloat16, .bfloat16])
+                            let sample = launch([ids, useEmb, builtPF])
+                            let hMatch = (refEmb.view(dtype: .uint16) .== sample[0].view(dtype: .uint16)).all()
+                            let pMatch = (refProd.view(dtype: .uint16) .== sample[1].view(dtype: .uint16)).all()
+                            eval(hMatch, pMatch)
+                            return (hMatch.item(Bool.self) && pMatch.item(Bool.self)) ? launch : nil
+                        }
+                        if let launch512 = verifyPF(512) {
+                            pfEmbeddings = useEmb
+                            pfProjected = builtPF
+                            pfWeight = wPF
+                            pfGathers[512] = launch512
+                            if let launch128 = verifyPF(128) {
+                                pfGathers[128] = launch128
+                                pfAllowsAlignedChunks = true
+                            }
+                        }
+                    }
+                }
+            }
+            Memory.clearCache()
+        }
+
+        _prepared.firstVisit = FirstVisit(
+            key: key, vocabSize: v, embeddings: embeddings, projected: projected, gathers: gathers,
+            pfEmbeddings: pfEmbeddings, pfProjected: pfProjected, pfWeight: pfWeight,
+            pfAllowsAlignedChunks: pfAllowsAlignedChunks, pfGathers: pfGathers)
     }
 
     func firstVisit(_ ids: MLXArray) -> (hidden: MLXArray, products: MLXArray)? {
         guard canUseFirstVisit, Inkling2RowExact.active, ids.dtype == .int32,
-            ids.ndim == 2, ids.dim(0) == 1, Inkling2BytesProjection.pairedRows(ids.dim(1)),
+            ids.ndim == 2, ids.dim(0) == 1,
             let table = _prepared.firstVisit, let layer = layers.first,
             layer.attentionInput == nil, layer.inputNorm != nil,
             table.key.matches(firstVisitSources(layer), eps: [embeddingNorm.eps, layer.attention.eps])
         else { return nil }
         return table.gather(ids)
+    }
+
+    func firstVisitPrefill(_ ids: MLXArray) -> (hidden: MLXArray, products: MLXArray)? {
+        guard canUseFirstVisitPrefill, ids.dtype == .int32, ids.ndim == 2, ids.dim(0) == 1,
+            let table = _prepared.firstVisit, let pfWeight = table.pfWeight,
+            let layer = layers.first, !layer.isFull, layer.index == 0,
+            layer.attentionInput == nil, layer.inputNorm != nil,
+            layer.attention.prefillSharedWeight === pfWeight,
+            table.key.matches(firstVisitSources(layer), eps: [embeddingNorm.eps, layer.attention.eps])
+        else { return nil }
+        return table.gatherPrefill(ids)
     }
 
     /// Normed token embeddings in the model dtype.
@@ -306,9 +519,9 @@ public final class Inkling2TextModel: Module {
         return v > 0 ? GPU.CommandBufferLimits(operations: v, megabytes: 1 << 20) : nil
     }()
 
-    /// Periodic prefill flush cadence: stride (default 12; 0 = single flush at visit 8)
+    /// Periodic prefill flush cadence: stride (default 6; 0 = single flush at visit 8)
     /// and first visit (default 2 when periodic, 8 when single; 0 disables early flushes).
-    static let prefillEarlyStride: Int = max(0, envInt("DARKBLOOM_INKLING2_PREFILL_EARLY_STRIDE") ?? 12)
+    static let prefillEarlyStride: Int = max(0, envInt("DARKBLOOM_INKLING2_PREFILL_EARLY_STRIDE") ?? 6)
     static let prefillEarlyFirst: Int = {
         if let v = envInt("DARKBLOOM_INKLING2_PREFILL_EARLY_FIRST") { return max(0, v) }
         return prefillEarlyStride == 0 ? 8 : 2
