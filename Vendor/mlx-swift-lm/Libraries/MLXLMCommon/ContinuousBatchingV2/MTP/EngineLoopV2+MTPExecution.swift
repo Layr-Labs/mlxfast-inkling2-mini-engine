@@ -839,12 +839,12 @@ extension EngineLoopV2 {
         return max(mtpLookupMinN, 16)
     }()
     /// Extended lookup draft depth (`DARKBLOOM_INKLING2_PL_EXTEND_K` or `PL_MAX_K`,
-    /// default `3` for long exact suffix matches, `0` to disable).
+    /// default `6` for long exact suffix matches, `0` to disable).
     static let mtpLookupExtendK: Int = {
         let raw =
             ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_EXTEND_K"].flatMap(Int.init)
             ?? ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_MAX_K"].flatMap(Int.init)
-            ?? 3
+            ?? 6
         guard raw > 0 else { return 0 }
         return min(raw, min(7, CBv2PagedSpeculation.maxSpeculativeSpan - 1))
     }()
@@ -1517,6 +1517,10 @@ extension EngineLoopV2 {
             requestedDepths.append(baseDepth)
         }
         if extK > baseDepth, mtp.drafter is any CBv2MTPExternalDraftBypassing {
+            let midK = min(extK, 5)
+            if midK > baseDepth && midK != extK {
+                requestedDepths.append(midK)
+            }
             requestedDepths.append(extK)
         }
         guard !requestedDepths.isEmpty else { return }

@@ -277,7 +277,15 @@ final class CBv2PromptSuffixIndex {
             if agreeFilter && bestLen < agreeMinUncheckedN && bestAmbiguous { return nil }
             let avail = end - (bestEndPos + 1)
             guard avail >= minK else { return nil }
-            let take = (bestLen >= extendMinN && maxK > minK && avail >= maxK) ? maxK : minK
+            let midK = min(maxK, 5)
+            let take: Int
+            if bestLen >= 16 && maxK > minK && avail >= maxK {
+                take = maxK
+            } else if bestLen >= extendMinN && midK > minK && avail >= midK {
+                take = midK
+            } else {
+                take = minK
+            }
             var out: [Int] = []
             out.reserveCapacity(take)
             for i in 0 ..< take {
