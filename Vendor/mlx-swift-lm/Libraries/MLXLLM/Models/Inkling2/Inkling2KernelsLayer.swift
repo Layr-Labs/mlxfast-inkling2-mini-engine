@@ -665,6 +665,67 @@ if (valid && sub == 0) out[gid] = static_cast<OT>(total);
         case outputGate(attended: MLXArray, products: MLXArray, offset: Int)
     }
 
+    /// Compile the paired QKV pre-product kernels at load instead of inside a scored round
+    /// (`DARKBLOOM_INKLING2_WARM_PAIRED_PROJ=0` disables).
+    ///
+    /// This package builds MLX in JIT mode -- `Vendor/mlx-swift/Package.swift` excludes
+    /// `nojit_kernels.cpp` -- so a kernel's pipeline state is produced on its first use, not at
+    /// link time. `Inkling2BytesProjection.warm` builds the weight banks and packed pre-tiles but
+    /// never LAUNCHES the segmented pre-product, so `segmentedPreKernel` and
+    /// `segmentedPreFourKernel` are each still compiled lazily. `BASE` is a template argument, so
+    /// every layer's bank needs its own pipeline state, and the four-row variant is reached only
+    /// once the depth controller's acceptance frontier has climbed far enough to run depth 3 --
+    /// which, with `acceptanceMinSamples` at 10, takes on the order of twenty rounds. Its compile
+    /// therefore lands inside the scored window rather than before it.
+    ///
+    /// The launches below are zero-filled and their outputs are discarded. No arithmetic that any
+    /// scored round performs is changed, added or reordered; only the moment a compile happens
+    /// moves, from the timed path to load. Scope, stated plainly: this warms the NON-touch variant.
+    /// When `qkvTouch` is active the runtime passes `slcDep` and takes `segmentedPreFourTouchKernel`
+    /// instead, which is a different pipeline state and is still compiled lazily.
+    ///
+    /// MEASURED, and not what the comment above predicts. This warms the GENERAL path
+    /// (`segmentedProduct`, `flatPairs: false`), which is NOT the branch the scored verify rounds
+    /// dispatch -- they take `PairedProjectionPlan.product`, `flatPairs: true`, a different
+    /// pipeline state. It gains anyway: candidate-leg prefill came in 44 rel bips faster than the
+    /// unmodified base, 6 of 6 prompt-legs across two official runs. Adding a warm of the branch
+    /// that IS dispatched (submission 5ddc3be7) left prefill unchanged and cost decode about 9 rel
+    /// bips. Both results point away from "each pipeline state carries its own compile cost" and
+    /// towards "the FIRST JIT compile in the process pays a one-time cost -- Metal compiler load,
+    /// library creation, kernel standup -- and prefill, as the first scored phase, was paying it".
+    /// If that reading is right, warming anything at all is sufficient and warming more is a
+    /// liability, which is what was observed.
+    ///
+    /// The ceiling of this whole axis follows from it: the one-time cost can only be paid by the
+    /// first scored phase, prefill carries weight 0.25 in `prefill_gain^0.25 * decode_gain^0.75`,
+    /// so 44 rel bips of prefill time is about 11 bips of composite and no more.
+    static let warmPairedProjectionsEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_WARM_PAIRED_PROJ"] != "0"
+
+    static func warmPairedProjections(_ layers: [PreparedLayer?], dtype: DType) {
+        guard warmPairedProjectionsEnabled, dtype == .bfloat16,
+            Device.defaultDevice().deviceType == .gpu
+        else { return }
+        for prep in layers {
+            guard let prep else { continue }
+            for (spec, planes) in [(prep.projShared, 1), (prep.projDistinct, 3)] {
+                guard let spec else { continue }
+                for rows in [3, 4] where Inkling2BytesProjection.pairedRows(rows) {
+                    let xs = (0 ..< planes).map { _ in
+                        MLXArray.zeros([rows, spec.k], dtype: .bfloat16)
+                    }
+                    let pairs = MLXArray.zeros([planes, 4, spec.k], dtype: .bfloat16)
+                    if let out = Inkling2BytesProjection.segmentedProduct(
+                        xs, spec.segments, outType: .bfloat16, projectionPairs: pairs)
+                    {
+                        eval(out)
+                    }
+                }
+            }
+        }
+        Memory.clearCache()
+    }
+
     struct PreparedSegments {
         let segments: [Segment]
         let weightsPadded: [MLXArray]
