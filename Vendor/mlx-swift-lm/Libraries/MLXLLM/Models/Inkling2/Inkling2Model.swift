@@ -48,7 +48,12 @@ private final class Inkling2PreparedModelCell: @unchecked Sendable {
     }
     private let lock = NSLock()
     private var current: Snapshot?
-    func invalidate() { lock.withLock { current = nil } }
+    private var first: Inkling2TextModel.FirstVisit?
+    var firstVisit: Inkling2TextModel.FirstVisit? {
+        get { lock.withLock { first } }
+        set { lock.withLock { first = newValue } }
+    }
+    func invalidate() { lock.withLock { current = nil; first = nil } }
 
     func snapshot(for model: Inkling2TextModel, dtype: DType, hidden: Int) -> Snapshot {
         let mq = model.messageInput.query
@@ -104,6 +109,127 @@ public final class Inkling2TextModel: Module {
         invalidateDecodeProjections()
         return try super.update(
             parameters: parameters, verify: verify, path: path, modulePath: modulePath)
+    }
+
+    private static let firstVisitEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FIRST_VISIT_TABLE"] != "0"
+
+    private static let firstVisitKernel = MLXFast.metalKernel(
+        name: "inkling2_first_visit_gather",
+        inputNames: ["ids", "embedRows", "projRows", "liveRows"],
+        outputNames: ["hidden", "products"],
+        source: """
+            const uint i = thread_position_in_grid.x;
+            const uint r = thread_position_in_grid.y;
+            const int id = ids[r];
+            const uint row = uint(id < 0 ? id + 201024 : id);
+            if (i >= 1363u || row >= 201024u) return;
+            if (i < 288u) {
+                reinterpret_cast<device uint4*>(hidden)[r * 288u + i] =
+                    reinterpret_cast<const device uint4*>(embedRows)[row * 288u + i];
+            } else if (int(r) < max(1, liveRows[0])) {
+                const uint j = i - 288u;
+                reinterpret_cast<device uint4*>(products)[r * 1075u + j] =
+                    reinterpret_cast<const device uint4*>(projRows)[row * 1075u + j];
+            }
+            """)
+
+    fileprivate struct FirstVisit {
+        let key: Inkling2BytesProjection.ActivationKey
+        let embeddings, projected: MLXArray
+        let gathers: [Int: MLXFast.MLXFastKernel.Launch]
+
+        func gather(_ ids: MLXArray) -> (hidden: MLXArray, products: MLXArray)? {
+            guard let launch = gathers[ids.dim(1)] else { return nil }
+            let out = launch([ids, embeddings, projected, Inkling2Kernels.liveRowsScalar()])
+            return (out[0], out[1])
+        }
+    }
+
+    private var canUseFirstVisit: Bool {
+        Self.firstVisitEnabled && !Inkling2PrefillStep.active && Inkling2Diagnostics.section == nil
+            && Inkling2Kernels.fusedLayerActive && Inkling2Kernels.narrowOperands
+            && Inkling2BytesProjection.projectionPairsEnabled
+            && Inkling2StageFusion.active && Inkling2StageFusion.rmsNormCastFuseEnabled
+    }
+
+    private func firstVisitSources(_ layer: Inkling2DecoderLayer) -> [MLXArray] {
+        let a = layer.attention
+        return [
+            embedding.weight, embeddingNorm.weight, layer.inputNorm!.weight,
+            a.queryProjection.weight, a.relativeLinear.weight, a.sinkProjection.weight,
+            a.outputGate.weight, a.keyProjection.weight, a.valueProjection.weight,
+        ]
+    }
+
+    /// The first visit has no incoming blocks or messages. Stop at the
+    /// segmented product, before any position, convolution or KV inputs.
+    func prepareFirstVisit() {
+        let v = 201024, h = 2304, n = 8600
+        guard canUseFirstVisit, CBv2MTPVerificationRowLimit.current == nil,
+            configuration.loop.coreStart > 0, configuration.hiddenSize == h,
+            embedding.weight.shape == [v, h], embedding.weight.dtype == .bfloat16,
+            embeddingNorm.weight.shape == [h], embeddingNorm.weight.strides[0] == 1,
+            embeddingNorm.weight.dtype == .bfloat16 || embeddingNorm.weight.dtype == .float32,
+            let layer = layers.first, !layer.isFull, layer.index == 0,
+            layer.attentionInput == nil, layer.inputNorm != nil,
+            _prepared.firstVisit == nil,
+            Inkling2BytesProjection.ActivationKey.hasRoom(bytes: v * (n + h) * 2, largestBuffer: v * n * 2),
+            let prep = _prepared.snapshot(for: self, dtype: .bfloat16, hidden: h).layers[0],
+            prep.matches(layer, dtype: .bfloat16, hidden: h), let plan = prep.pairedShared,
+            let spec = prep.projShared, spec.weightType == .bfloat16, spec.sk == 8,
+            spec.sizes == [3072, 384, 24, 3072, 1024, 1024],
+            let key = Inkling2BytesProjection.ActivationKey(
+                firstVisitSources(layer), eps: [embeddingNorm.eps, layer.attention.eps])
+        else { return }
+
+        // Use the row-exact decode MMA with the same eight splits, even at
+        // vocabulary size. A prefill GEMM would change the reduction order.
+        let embeddings = embed(MLXArray(0 ..< v).asType(.int32).reshaped(1, v))
+        let x = Inkling2Kernels.rowMix(
+            partial: embeddings.reshaped(v, h), convolved: nil, blocks: [], queries: nil,
+            norms: prep.inputNorms, gates: false, messages: nil, msg0: 0,
+            eps: layer.attention.eps, dtype: .bfloat16, rows: v, hidden: h,
+            epsParams: prep.epsParams)[0].reshaped(v, h)
+        let projected = Inkling2Kernels.segmentedProduct(
+            [x], prepared: spec, dtype: .bfloat16, rows: v, outType: .bfloat16, tryCoded: false)
+        eval(embeddings, projected)
+
+        var gathers = [Int: MLXFast.MLXFastKernel.Launch]()
+        for rows in [3, 4] where Inkling2BytesProjection.pairedRows(rows) {
+            gathers[rows] = Self.firstVisitKernel.prepare(
+                template: [], grid: (1408, rows, 1), threadGroup: (128, 1, 1),
+                outputShapes: [[1, rows, h], [rows, n]], outputDTypes: [.bfloat16, .bfloat16])
+        }
+        let table = FirstVisit(key: key, embeddings: embeddings, projected: projected, gathers: gathers)
+        // Exercise both packed live layouts, including the last 16-byte vector
+        // beyond 2 GiB. Never install on a mismatch or a missing coded binding.
+        for rows in gathers.keys {
+            let ids = MLXArray(Array([Int32(0), Int32(v - 1), 63, 64].prefix(rows))).reshaped(1, rows)
+            let ref = embed(ids)
+            var pairs: MLXArray?
+            _ = Inkling2Kernels.rowMix(
+                partial: ref.reshaped(rows, h), convolved: nil, blocks: [], queries: nil,
+                norms: prep.inputNorms, gates: false, messages: nil, msg0: 0,
+                eps: layer.attention.eps, dtype: .bfloat16, rows: rows, hidden: h,
+                epsParams: prep.epsParams, onProjectionPairs: { pairs = $0 }, pairsOnly: true)
+            guard let pairs, let y = plan.product(pairs, rows: rows, touch: nil),
+                let sample = table.gather(ids),
+                (ref.view(dtype: .uint16) .== sample.hidden.view(dtype: .uint16)).all().item(Bool.self),
+                (y.view(dtype: .uint16) .== sample.products.view(dtype: .uint16)).all().item(Bool.self)
+            else { return }
+        }
+        _prepared.firstVisit = table
+    }
+
+    func firstVisit(_ ids: MLXArray) -> (hidden: MLXArray, products: MLXArray)? {
+        guard canUseFirstVisit, Inkling2RowExact.active, ids.dtype == .int32,
+            ids.ndim == 2, ids.dim(0) == 1, Inkling2BytesProjection.pairedRows(ids.dim(1)),
+            let table = _prepared.firstVisit, let layer = layers.first,
+            layer.attentionInput == nil, layer.inputNorm != nil,
+            table.key.matches(firstVisitSources(layer), eps: [embeddingNorm.eps, layer.attention.eps])
+        else { return nil }
+        return table.gather(ids)
     }
 
     /// Normed token embeddings in the model dtype.
