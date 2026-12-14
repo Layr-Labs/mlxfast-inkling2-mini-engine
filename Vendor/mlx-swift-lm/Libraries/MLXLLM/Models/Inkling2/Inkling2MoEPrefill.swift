@@ -553,6 +553,9 @@ enum Inkling2MoEPrefill {
         let chunks = (l + bt - 1) / bt
         let twCode = conv.weight.dtype == .float32 ? 2 : (conv.weight.dtype == .float16 ? 1 : 0)
         let engine = state as? Inkling2EngineStepState
+        if b == 1, topK == 8, engine?.collectingPrompt != nil, engine?.positions.dim(1) == l {
+            engine?.collectingPrompt?[slot] = (indices, weights)
+        }
         let attentionNext: MLXArray? = {
             guard packedSSMEnabled, let engine, engine.dtype == dtype, l > 16,
                 let next = engine.prefillAttentionStateForPackedSSM(slot: slot),

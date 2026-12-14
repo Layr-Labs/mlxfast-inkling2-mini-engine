@@ -151,6 +151,35 @@ final class Inkling2EngineStepState: Inkling2StepState {
     let dtype: DType
     let capturesPositions: Bool
     let isLongPrefill: Bool
+    // Only the prefill step populates this dictionary. Verification uses a
+    // separate immutable snapshot from the committed request generation.
+    var collectingPrompt: [Int: (ids: MLXArray, weights: MLXArray)]?
+    var promptHistory: CBv2PromptExpertHistory?
+    var promptPositions: MLXArray?
+
+    func promptHint(slot: Int) -> Inkling2BytesProjection.PromptHint? {
+        guard let positions = promptPositions else { return nil }
+        guard let history = promptHistory else { return Inkling2BytesProjection.emptyHint(positions) }
+        guard let route = history.routes[slot] else { return nil }
+        return .init(positions: positions, ids: route.ids, weights: route.weights)
+    }
+
+    // Diagnostic-only aggregate. Count each visit once even for split reads.
+    var promptSamples: [(touch: MLXArray, actual: MLXArray, kib: Int)] = []
+
+    func reportPromptCoverage(rows: Int) {
+        let limit = Inkling2Kernels.liveRowsScalar()
+        eval(promptSamples.flatMap { [$0.touch, $0.actual] } + [limit])
+        let live = max(0, min(rows, Int(limit.item(Int32.self))))
+        var original = 0, predicted = 0
+        for sample in promptSamples {
+            let ids = sample.touch.asArray(UInt32.self).suffix(12)
+            let used = Set(sample.actual.asArray(UInt32.self).prefix(8 * live))
+            original += ids.prefix(6).filter { $0 < 128 && used.contains($0) }.count * sample.kib
+            predicted += ids.suffix(6).filter { $0 < 128 && used.contains($0) }.count * sample.kib
+        }
+        fputs("[PromptMoE] visits=\(promptSamples.count) oldKiB=\(original) newKiB=\(predicted) deltaKiB=\(predicted - original)\n", stderr)
+    }
     private let kvCaches: [any KVCache]
     private let pagedCaches: [PagedLayerCache]?
     private var gatheredCaches: [(any CBv2Qwen4GatheredCache)?]?
@@ -505,12 +534,31 @@ extension Inkling2Model {
             capturesPositions: capturesPositions)
         let usePrefillLimits =
             Inkling2PrefillStep.active && embeddings.dim(1) > 16 && Inkling2Diagnostics.section == nil
+        let width = embeddings.dim(1)
+        let canUsePrompt = Inkling2BytesProjection.promptEnabled && inputEmbedding == nil
+            && recurrentState.count == 1 && tokens.shape == [1, width]
+            && (tokens.dtype == .int32 || tokens.dtype == .uint32)
+            && Inkling2Diagnostics.section == nil
+        if canUsePrompt, usePrefillLimits, width <= 1024 {
+            state.collectingPrompt = [:]
+        } else if canUsePrompt, capturesPositions, (2 ... 4).contains(width) {
+            let history = recurrentState[0].committedPromptExperts
+            state.promptHistory = history
+            state.promptPositions = Inkling2BytesProjection.promptMatches(history?.tokens, window: tokens)
+        }
         let runModel = {
-            Inkling2RowExact.withPrefill(blockRows: self.invariantPrefillBlockRows) {
+            let result = Inkling2RowExact.withPrefill(blockRows: self.invariantPrefillBlockRows) {
                 self.model(
                     embeddings: embeddings, state: state, capture: capture,
                     lastRowOnly: lastRowOnly)
             }
+            if let routes = state.collectingPrompt, !routes.isEmpty {
+                recurrentState[0].stagePromptExperts(.init(tokens: tokens, routes: routes))
+            }
+            if Inkling2BytesProjection.promptAudit, capturesPositions, recurrentState.count == 1 {
+                state.reportPromptCoverage(rows: width)
+            }
+            return result
         }
         if usePrefillLimits {
             func flushRemaining() -> (hidden: MLXArray, captured: Inkling2CapturedHidden) {

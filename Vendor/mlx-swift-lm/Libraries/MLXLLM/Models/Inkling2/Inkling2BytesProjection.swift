@@ -1648,12 +1648,121 @@ if (thread_index_in_simdgroup == 0u) {
 """,
         ensureRowContiguous: false)
 
+    // One SIMD group per verification row. Store position + 1 so prompt
+    // position zero is distinct from a miss. The two hits may share a lane.
+    fileprivate static let promptMatchesKernel = MLXFast.metalKernel(
+        name: "inkling2_prompt_expert_matches",
+        inputNames: ["prompt", "window", "live"],
+        outputNames: ["positions"],
+        source: """
+const uint r = threadgroup_position_in_grid.x;
+const uint lane = thread_index_in_simdgroup;
+uint last = 0u, second = 0u;
+if (r < uint(window_shape[1]) && r < uint(max(0, live[0]))) {
+    const uint token = uint(window[r]);
+    for (uint i = lane; i < uint(prompt_shape[1]); i += 32u) {
+        if (uint(prompt[i]) == token) { second = last; last = i + 1u; }
+    }
+}
+const uint newest = simd_max(last);
+const uint older = simd_max(last == newest ? second : last);
+if (lane == 0u) {
+    positions[2u * r] = newest;
+    positions[2u * r + 1u] = older;
+}
+""")
+
+    // One lane per expert in the newest occurrence. Prefill can sort by ID,
+    // so use the actual paired weight, never the position in that top eight.
+    private static let promptSelection = """
+    const uint row = tid >> 3u;
+    const uint first = positions[2u * row];
+    const uint prior = positions[2u * row + 1u];
+    uint hint = 0xffffu, hintKey = 0u;
+    if (simd_any(first != 0u)) {
+        const uint k = tid & 7u;
+        const uint ix = (max(first, 1u) - 1u) * 8u + k;
+        hint = first ? promptIds[ix] : 0xffffu;
+        const float w = first ? promptWeights[ix] : 0.0f;
+        const uint priorId = prior ? promptIds[(prior - 1u) * 8u + k] : 0xffffu;
+        float peak = max(w, simd_shuffle_xor(w, 1u));
+        peak = max(peak, simd_shuffle_xor(peak, 2u));
+        peak = max(peak, simd_shuffle_xor(peak, 4u));
+        bool repeated = false, backed = false;
+        #pragma unroll
+        for (uint j = 0u; j < 8u; ++j) {
+            const ushort peer = ushort((tid & ~7u) + j);
+            repeated |= hint == simd_shuffle(priorId, peer);
+            backed |= hint == simd_shuffle(my_eid, peer);
+        }
+        const bool strong = w * 2.0f >= peak;
+        const bool valid = hint < uint(NUM_EXPERTS) && w > 0.0f
+            && (repeated || (strong && (!prior || backed)));
+        uint same = uint(simd_vote::vote_t(simd_ballot(valid)));
+        #pragma unroll
+        for (uint bit = 0u; bit < 7u; bit++) {
+            const bool set = ((hint >> bit) & 1u) != 0u;
+            const uint plane = uint(simd_vote::vote_t(simd_ballot(set)));
+            same &= set ? plane : ~plane;
+        }
+        if (valid) {
+            // Each prefill row contains distinct experts. A newer ID gets
+            // at most one vote per live row, even with two prompt matches.
+            const uint support = uint(popcount(same));
+            const uint quality = 5u + 2u * uint(strong) + 2u * uint(repeated) + uint(backed);
+            const uint fraction = uint(clamp(255.0f * w / peak, 0.0f, 255.0f));
+            hintKey = (((support << 16u) | (quality << 8u) | fraction) << 5u) | (31u - tid);
+        }
+    }
+    uint oldKey = my_key;
+    uint count = 0u;
+    for (uint sel = 0u; sel < uint(N_EXP); ++sel) {
+        const uint best = simd_max(max(my_key, hintKey));
+        const uint winner = simd_shuffle(hintKey > my_key ? hint : my_eid, ushort(31u - (best & 31u)));
+        uint use = best ? winner : 0xffffu;
+        if constexpr (HISTORY_AUDIT) {
+            // Replay both choices on exactly the same input. Only the
+            // original list is streamed in this diagnostic specialization.
+            const uint original = simd_max(oldKey);
+            const uint oldLane = 31u - (original & 31u);
+            use = simd_shuffle(my_eid, ushort(oldLane));
+            if (!original) use = 0xffffu;
+            if (tid == oldLane) oldKey = 0u;
+            if (tid == 0u && threadgroup_position_in_grid.x == 0u) {
+                out[stride / 32u + sel] = use;
+                out[stride / 32u + uint(N_EXP) + sel] = best ? winner : 0xffffu;
+            }
+        }
+        if (tid == 0u && use < uint(NUM_EXPERTS)) tg_uniq[sel] = use;
+        if (my_eid == winner) my_key = 0u;
+        if (hint == winner) hintKey = 0u;
+        count += uint(use < uint(NUM_EXPERTS));
+    }
+"""
+
     /// Support-ranked multi-row MoE expert SLC pre-load touch kernel: SIMD group 0 masks dead rows
     /// via `predLiveRows`, ranks unique experts by distinct live-row support (router-rank + row-0
     /// tiebreak), selects top `N_EXP` via `simd_max`, and streams all 256 threads at cache-line stride.
-    fileprivate static let slcTouchExpertsRankedKernel = MLXFast.metalKernel(
-        name: "inkling2_bytes_slc_touch_experts_ranked",
-        inputNames: ["weights", "predIds", "predLiveRows", "orderDep"],
+    fileprivate static let slcTouchExpertsRankedKernel = makeExpertTouch(prompt: false)
+    fileprivate static let slcTouchPromptKernel = makeExpertTouch(prompt: true)
+
+    private static func makeExpertTouch(prompt: Bool) -> MLXFast.MLXFastKernel {
+        let select = prompt ? promptSelection : """
+    uint count = 0u;
+    for (uint sel = 0u; sel < uint(N_EXP); sel++) {
+        const uint top_key = simd_max(my_key);
+        if (top_key == 0u) break;
+        const uint win_lane = 31u - (top_key & 31u);
+        const uint win_eid = simd_shuffle(my_eid, ushort(win_lane));
+        if (tid == 0u) tg_uniq[sel] = win_eid;
+        if (tid == win_lane) my_key = 0u;
+        count = sel + 1u;
+    }
+"""
+        return MLXFast.metalKernel(
+        name: prompt ? "inkling2_bytes_slc_prompt_experts" : "inkling2_bytes_slc_touch_experts_ranked",
+        inputNames: ["weights", "predIds", "predLiveRows", "orderDep"]
+            + (prompt ? ["positions", "promptIds", "promptWeights"] : []),
         outputNames: ["out"],
         source: """
 (void)orderDep;
@@ -1714,16 +1823,7 @@ if (tid < 32u) {
             }
         }
     }
-    uint count = 0u;
-    for (uint sel = 0u; sel < uint(N_EXP); sel++) {
-        const uint top_key = simd_max(my_key);
-        if (top_key == 0u) break;
-        const uint win_lane = 31u - (top_key & 31u);
-        const uint win_eid = simd_shuffle(my_eid, ushort(win_lane));
-        if (tid == 0u) tg_uniq[sel] = win_eid;
-        if (tid == win_lane) my_key = 0u;
-        count = sel + 1u;
-    }
+\(select)
     if (tid == 0u) tg_uniq[32] = count;
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1753,6 +1853,7 @@ if (thread_index_in_simdgroup == 0u) {
 }
 """,
         ensureRowContiguous: false)
+    }
 
     /// Fused `outputGate` + coded BF16 `oProj` for `1 ... 8` rows (`NR = 2, PF = 2`, 144 TGs for N=2304;
     /// `SHUF = true` for `1...4` rows at 56 GPR g17s / 50 GPR g15d, direct for `5...8` rows at 57 GPR, 0 B spill).
@@ -2849,11 +2950,44 @@ public enum Inkling2BytesProjection {
         return n
     }()
 
+    // Shadow mode runs the new ranking alongside the old one but only
+    // touches the old winners. No readback or extra output in normal use.
+    private static let promptMode = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PROMPT_MOE"]
+    static let promptAudit = promptMode == "shadow"
+    static let promptEnabled = promptMode != "0" && slcMoeExp == 6
+
+    struct PromptHint {
+        let positions, ids, weights: MLXArray
+    }
+
+    // Empty requests (including normal verify warmup) use the same pipelines.
+    // A zero row limit makes every lookup a miss regardless of token values.
+    private final class EmptyPrompt: @unchecked Sendable {
+        let tokens = MLXArray.zeros([1, 32], dtype: .int32)
+        let live = MLXArray([Int32(0)])
+        let ids = MLXArray.zeros([32, 8], dtype: .uint32)
+        let weights = MLXArray.zeros([32, 8], dtype: .float32)
+    }
+    private static let emptyPrompt = EmptyPrompt()
+
+    static func emptyHint(_ positions: MLXArray) -> PromptHint {
+        PromptHint(positions: positions, ids: emptyPrompt.ids, weights: emptyPrompt.weights)
+    }
+
+    private static let matchLaunch = Inkling2BytesRows.promptMatchesKernel.prepare(
+        grid: (128, 1, 1), threadGroup: (32, 1, 1),
+        outputShapes: [[4, 2]], outputDTypes: [.uint32])
+
+    static func promptMatches(_ prompt: MLXArray?, window: MLXArray) -> MLXArray {
+        let limit = prompt == nil ? emptyPrompt.live : Inkling2Kernels.liveRowsScalar()
+        return matchLaunch([prompt ?? emptyPrompt.tokens, window, limit])[0]
+    }
+
     /// Issues `slcTouchExpertsRankedKernel` (`1024 KB`/expert, `STRIDE=8`, `TGS=8`, live-row
     /// support-ranked top-`slcMoeExp` experts) concurrently with the MLP router/mix stage (0-ULP).
     static func slcTouchExpertsRanked(
         _ weights: MLXArray, experts: Int, predIds: MLXArray, predLiveRows: MLXArray,
-        orderDep: MLXArray, startKB: Int = 0, spanKB: Int = 1024
+        orderDep: MLXArray, startKB: Int = 0, spanKB: Int = 1024, prompt: PromptHint? = nil
     ) -> MLXArray? {
         let reqExp = slcMoeExp
         let predLen = predIds.size
@@ -2872,18 +3006,26 @@ public enum Inkling2BytesProjection {
         guard stepsPerExp > 0 else { return nil }
         // One unrolled group of four strided loads per worker.
         let tgs = max(1, min(8, stepsPerExp / 1024))
+        let hint = experts == 128 && nExp == 6 ? prompt : nil
+        let audit = hint != nil && promptAudit
         let key = LaunchKey(
-            kind: 22, k: stepsPerExp, rows: tgs, total: expV4, base: nExp, sk: experts,
+            kind: hint == nil ? 22 : 23, k: stepsPerExp, rows: tgs, total: expV4, base: nExp, sk: experts,
             sizesHash: dtypeCode(weights.dtype), sourcesHash: dtypeCode(orderDep.dtype),
             flags: effStride | (predLen << 5) | (startKB << 12))
         let launch = launches.launch(key) {
-            Inkling2BytesRows.slcTouchExpertsRankedKernel.prepare(
+            let kernel = hint == nil ? Inkling2BytesRows.slcTouchExpertsRankedKernel
+                : Inkling2BytesRows.slcTouchPromptKernel
+            return kernel.prepare(
                 template: [
                     ("FIRST_V4", firstV4), ("N_EXP", nExp), ("NUM_EXPERTS", experts), ("EXP_V4", expV4),
                     ("STEPS_PER_EXP", stepsPerExp), ("STRIDE", effStride), ("PRED_LEN", predLen),
+                    ("HISTORY_AUDIT", audit),
                 ],
                 grid: (tgs * 256, 1, 1), threadGroup: (256, 1, 1),
-                outputShapes: [[tgs * 8]], outputDTypes: [.uint32])
+                outputShapes: [[tgs * 8 + (audit ? 12 : 0)]], outputDTypes: [.uint32])
+        }
+        if let hint {
+            return launch([weights, predIds, predLiveRows, orderDep, hint.positions, hint.ids, hint.weights])[0]
         }
         return launch([weights, predIds, predLiveRows, orderDep])[0]
     }

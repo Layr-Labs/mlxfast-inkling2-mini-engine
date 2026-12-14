@@ -312,19 +312,41 @@ fileprivate final class CBv2RecurrentLayerLayout {
     }
 }
 
+/// Optional prefetch metadata for one completed prompt chunk. It is never
+/// part of a prefix snapshot or an input to the recurrent state equations.
+public struct CBv2PromptExpertHistory {
+    public let tokens: MLXArray
+    public let routes: [Int: (ids: MLXArray, weights: MLXArray)]
+    fileprivate let bytes: Int
+
+    public init(tokens: MLXArray, routes: [Int: (ids: MLXArray, weights: MLXArray)]) {
+        self.tokens = tokens
+        self.routes = routes
+        self.bytes = routes.values.reduce(tokens.nbytes) { $0 + $1.ids.nbytes + $1.weights.nbytes }
+    }
+}
+
 /// One request's recurrent state. Mutated only by the engine thread.
 public final class CBv2RecurrentRequestState {
     public let spec: CBv2RecurrentStateSpec
     public let byteCount: Int
     private let layout: CBv2RecurrentLayerLayout
 
+    fileprivate var promptExperts: CBv2PromptExpertHistory?
+
     public var materializedByteCount: Int {
         var total = committed.isEmpty ? 0 : byteCount
+        let (withPrompt, promptOverflow) = total.addingReportingOverflow(promptExperts?.bytes ?? 0)
+        if promptOverflow { return Int.max }
+        total = withPrompt
         let (retainedTotal, retainedOverflow) = total.addingReportingOverflow(
             committedTransitionRetainedByteCount)
         if retainedOverflow { return Int.max }
         total = retainedTotal
         for generation in pending {
+            let (withStaged, stagedOverflow) = total.addingReportingOverflow(generation.promptExperts?.bytes ?? 0)
+            if stagedOverflow { return Int.max }
+            total = withStaged
             let generationBytes: Int
             if let replay = generation.prefixReplay {
                 generationBytes = replay.reduce(0) { partial, stage in
@@ -347,6 +369,7 @@ public final class CBv2RecurrentRequestState {
 
     private struct Generation {
         let id: UInt64
+        let promptExperts: CBv2PromptExpertHistory?
         /// Dense slot-indexed layer states (`count == layout.count`), aligned
         /// with `layout.sortedLayerIndices`.
         let layers: [CBv2RecurrentLayerState]
@@ -519,6 +542,7 @@ public final class CBv2RecurrentRequestState {
 
     fileprivate func evaluate(
         generation: UInt64, layers: [CBv2RecurrentLayerState],
+        promptExperts: CBv2PromptExpertHistory?,
         capturedPositions: Int?,
         prefixReplay: [CBv2RecurrentPrefixReplayStage]?
     ) throws {
@@ -531,7 +555,7 @@ public final class CBv2RecurrentRequestState {
         }
         pending.append(
             Generation(
-                id: generation, layers: layers,
+                id: generation, promptExperts: promptExperts, layers: layers,
                 capturedPositions: capturedPositions, prefixReplay: prefixReplay))
         bindingOpen = false
     }
@@ -631,6 +655,7 @@ public final class CBv2RecurrentRequestState {
             clearOlderTransitionRetention()
             committed = first.layers
             committedSliceRange = nil
+            if let history = first.promptExperts { promptExperts = history }
         }
         pending.removeFirst()
     }
@@ -660,6 +685,7 @@ public final class CBv2RecurrentRequestState {
     func discardPendingAfterSynchronization() {
         bindingOpen = false
         pending.removeAll()
+        promptExperts = nil
     }
 
     public func release() throws {
@@ -667,6 +693,7 @@ public final class CBv2RecurrentRequestState {
             throw CBv2RecurrentStateError.lifecycleViolation(
                 "release with recurrent work still in flight")
         }
+        promptExperts = nil
         committed.removeAll(keepingCapacity: false)
         committedSliceRange = nil
         committedTransitionGeneration = nil
@@ -683,6 +710,27 @@ public final class CBv2RecurrentRequestState {
 /// chooses exactly one of `commit()` or `rollback()` at finalization.
 public final class CBv2RecurrentStateEvaluation {
     private unowned let owner: CBv2RecurrentRequestState
+    private var stagedPromptExperts: CBv2PromptExpertHistory?
+
+    /// No speculative predecessor, captured window or rolled-back prompt is visible here.
+    public var committedPromptExperts: CBv2PromptExpertHistory? {
+        evaluated ? nil : owner.promptExperts
+    }
+
+    public func stagePromptExperts(_ history: CBv2PromptExpertHistory) {
+        let tokens = history.tokens
+        guard !evaluated, tokens.ndim == 2, tokens.dim(0) == 1,
+            (1 ... 1024).contains(tokens.dim(1)), tokens.dtype == .int32 || tokens.dtype == .uint32,
+            !history.routes.isEmpty, history.routes.count <= layout.count
+        else { return }
+        let shape = [tokens.dim(1), 8]
+        for (slot, route) in history.routes {
+            guard layout.slot(for: slot) != nil, route.ids.shape == shape, route.weights.shape == shape,
+                route.ids.dtype == .uint32, route.weights.dtype == .float32 else { return }
+        }
+        stagedPromptExperts = history
+    }
+
     private let generation: UInt64
     private let layout: CBv2RecurrentLayerLayout
     /// Dense slot-indexed input states (empty before first committed generation).
@@ -877,8 +925,10 @@ public final class CBv2RecurrentStateEvaluation {
         }
         try owner.evaluate(
             generation: generation, layers: denseLayers,
+            promptExperts: stagedPromptExperts,
             capturedPositions: stagedCapturedPositions,
             prefixReplay: denseReplay)
+        stagedPromptExperts = nil
         evaluated = true
         return roots
     }

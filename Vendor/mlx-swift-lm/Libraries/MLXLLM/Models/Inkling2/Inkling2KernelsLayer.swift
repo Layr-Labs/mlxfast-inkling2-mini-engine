@@ -4614,6 +4614,7 @@ extension Inkling2Kernels {
             }
             : nil
         var moeSlcDep: MLXArray? = nil
+        var auditKiB = 0
         let moeSlcActive = rows >= 2 && rows <= 4 && Inkling2Diagnostics.section == nil
             && Inkling2BytesProjection.slcMoeExp > 0
         if engine != nil, Inkling2Diagnostics.section == nil, convKernel == 4,
@@ -4643,15 +4644,20 @@ extension Inkling2Kernels {
             let moeTouchW = (prediction != nil && prep.gateUp.format == .nvfp4 && Inkling2ExpertWeightTiles.upEnabled)
                 ? (Inkling2ExpertWeightTiles.lookup(prep.gateUp.weight) ?? prep.gateUp.weight)
                 : prep.gateUp.weight
+            let hint = moeSlcActive && prep.gateUp.experts == 128 ? engine?.promptHint(slot: slot) : nil
             func touch(_ dep: MLXArray, _ startKB: Int, _ spanKB: Int) -> MLXArray? {
                 guard let prediction else { return nil }
                 return Inkling2BytesProjection.slcTouchExpertsRanked(
                     moeTouchW, experts: prep.gateUp.experts, predIds: prediction.ids,
-                    predLiveRows: prediction.liveRows, orderDep: dep, startKB: startKB, spanKB: spanKB)
+                    predLiveRows: prediction.liveRows, orderDep: dep, startKB: startKB, spanKB: spanKB,
+                    prompt: hint)
             }
             let waves = (b == 1 && ((rows == 3 && canPackPlan) || rows == 4) && mlpGate != nil && msg != nil
                 && prep.gateUp.format == .nvfp4 && moeTouchW.nbytes == 128 * 2304 * 1152)
                 ? Inkling2BytesProjection.expertTouchWaves : 1
+            if Inkling2BytesProjection.promptAudit, hint != nil {
+                auditKiB = waves == 1 ? 1024 : (waves == 2 ? 1536 : 1920)
+            }
             if waves == 1 { moeSlcDep = touch(residual, 0, 1024) }
             if let mlpGate, let msg {
                 // Depends aliases the original input. The next kernel binds only
@@ -4841,6 +4847,9 @@ extension Inkling2Kernels {
         if moeSlcActive {
             let curLiveRows = liveRowsScalar(allowSkip: true)
             prep.recordExpertIds(indices, liveRows: curLiveRows, slot: slot)
+            if auditKiB > 0, let touch = moeSlcDep {
+                engine?.promptSamples.append((touch, indices, auditKiB))
+            }
         }
         guard let expertOutputs = Self.$fusedPostRequest.withValue(fusedPost, operation: {
             expertsUpDown(
