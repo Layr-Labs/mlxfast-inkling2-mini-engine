@@ -1029,14 +1029,16 @@ final class CBv2MTPRoundDriver {
         id: CBv2RequestID,
         draftedDepth: Int,
         acceptedDepth: Int,
-        endedByTruncation: Bool
+        endedByTruncation: Bool,
+        isSibling: Bool = false
     ) {
         guard usesFastAdaptiveDepth else { return }
         var state = fastAdaptiveStates[id] ?? CBv2MTPFastAdaptiveRequestState()
         if usesBurstDepth {
             // The next draft is already in flight. On a miss consume only
             // its first two proposals. Never add a row the draft did not make.
-            let full = !endedByTruncation && draftedDepth >= 2 && acceptedDepth == draftedDepth
+            let maxTreeDepth = (draftedDepth == 3 && isSibling) ? 2 : draftedDepth
+            let full = !endedByTruncation && draftedDepth >= 2 && acceptedDepth >= maxTreeDepth
             state.burstPlan = full ? Self.burstDepth(state.burstRun) : 2
             state.burstRun = full ? state.burstRun + 1 : 0
             fastAdaptiveStates[id] = state
