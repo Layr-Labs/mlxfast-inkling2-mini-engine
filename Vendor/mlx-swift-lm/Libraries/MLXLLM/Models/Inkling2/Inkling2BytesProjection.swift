@@ -1632,14 +1632,14 @@ for (; i + s3 < end; i += s4) {
     const uint4 v1 = src[(i + stride) * uint(STRIDE)];
     const uint4 v2 = src[(i + s2) * uint(STRIDE)];
     const uint4 v3 = src[(i + s3) * uint(STRIDE)];
-    acc0 ^= v0.x ^ v0.y ^ v0.z ^ v0.w;
-    acc1 ^= v1.x ^ v1.y ^ v1.z ^ v1.w;
-    acc2 ^= v2.x ^ v2.y ^ v2.z ^ v2.w;
-    acc3 ^= v3.x ^ v3.y ^ v3.z ^ v3.w;
+    acc0 ^= STRIDE == 4 ? v0.x : (v0.x ^ v0.y ^ v0.z ^ v0.w);
+    acc1 ^= STRIDE == 4 ? v1.x : (v1.x ^ v1.y ^ v1.z ^ v1.w);
+    acc2 ^= STRIDE == 4 ? v2.x : (v2.x ^ v2.y ^ v2.z ^ v2.w);
+    acc3 ^= STRIDE == 4 ? v3.x : (v3.x ^ v3.y ^ v3.z ^ v3.w);
 }
 for (; i < end; i += stride) {
     const uint4 v = src[i * uint(STRIDE)];
-    acc0 ^= v.x ^ v.y ^ v.z ^ v.w;
+    acc0 ^= STRIDE == 4 ? v.x : (v.x ^ v.y ^ v.z ^ v.w);
 }
 const uint acc = simd_xor((acc0 ^ acc1) ^ (acc2 ^ acc3));
 if (thread_index_in_simdgroup == 0u) {
@@ -2583,6 +2583,12 @@ public enum Inkling2BytesProjection {
         return Inkling2PrefillOpt.d75Enabled ? 3 : 0
     }()
 
+    // The dependency token is only a prefetch fence. Read one 32-bit word
+    // per 64-byte region of the dense tiles. All arithmetic still uses the
+    // original complete buffer. Other projections keep their own strides.
+    static let denseTouchStride =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DENSE_SPARSE_TOUCH"] == "0" ? 1 : 4
+
     /// Tile-interleaved NR=2 Pre-Add `oProjPostAttnConv` (`DARKBLOOM_INKLING2_OPROJ_PRE`, default ON; 0 = NR=3 strided).
     static let oProjPreEnabled: Bool = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_OPROJ_PRE"]?.lowercased()
@@ -3088,7 +3094,7 @@ public enum Inkling2BytesProjection {
             }
             guard let bound else { return nil }
             var args = [pairs, pairs, pairs] + bound.bankInputs + [Inkling2Kernels.liveRowsScalar()]
-            if let touch, let dep = slcTouch(bound.tile, byteCount: touch.bytes, orderDep: touch.orderDep) {
+            if let touch, let dep = slcTouch(bound.tile, byteCount: touch.bytes, orderDep: touch.orderDep, strideOverride: denseTouchStride) {
                 args.append(dep)
                 return bound.launchWithTouch(args)[0]
             }

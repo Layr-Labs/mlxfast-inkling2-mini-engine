@@ -939,6 +939,7 @@ public final class Inkling2DSparkModel: Module {
             matmul2d<desc, execution_simdgroup> op;
             auto wCT = op.get_right_input_cooperative_tensor<bfloat, half, float>();
             uint4 lo0 = uint4(0u), lo1 = uint4(0u);
+            // Each byte holds four pairs of sign bits in descending order.
             uint2 hi = uint2(0u);
             #pragma unroll
             for (ushort p = 0; p < 4; ++p) {
@@ -955,12 +956,12 @@ public final class Inkling2DSparkModel: Module {
                     int q3 = int(tgQ[uint(i3[1])][uint(i3[0])]);
                     l0 |= (uint(q0 & 0xF) | (uint(q1 & 0xF) << 4)) << (uint(k) * 8u);
                     l1 |= (uint(q2 & 0xF) | (uint(q3 & 0xF) << 4)) << (uint(k) * 8u);
-                    h0 |= (uint((q0 >> 4) & 1) << uint(k)) | (uint((q1 >> 4) & 1) << (4u + uint(k)));
-                    h1 |= (uint((q2 >> 4) & 1) << uint(k)) | (uint((q3 >> 4) & 1) << (4u + uint(k)));
+                    h0 |= (uint((q0 >> 4) & 1) << (8u * uint(k) + 7u)) | (uint((q1 >> 4) & 1) << (8u * uint(k) + 6u));
+                    h1 |= (uint((q2 >> 4) & 1) << (8u * uint(k) + 7u)) | (uint((q3 >> 4) & 1) << (8u * uint(k) + 6u));
                 }
                 lo0[p] = l0; lo1[p] = l1;
-                hi.x |= h0 << (uint(p) * 8u);
-                hi.y |= h1 << (uint(p) * 8u);
+                hi.x |= h0 >> (uint(p) * 2u);
+                hi.y |= h1 >> (uint(p) * 2u);
             }
             device uint* dst = wq + (size_t(n32) * NG + g) * 320u;
             ((device uint4*)dst)[lane] = lo0;
@@ -1018,19 +1019,19 @@ public final class Inkling2DSparkModel: Module {
                     scC = half4(spN[rn0], spN[rn1], spN[rn2], spN[rn3]);
                 }
                 #define DSPARK_NAX_Q5_PART(L0, L1, H0, H1, BASE) { \
-                    const half4 r0 = half4(as_type<char4>(((L0 << 3) & 0x78787878u) | dspark_q5_hi_expand((H0) & 0xFu))) * sc.x; \
-                    const half4 r1 = half4(as_type<char4>(((L0 >> 1) & 0x78787878u) | dspark_q5_hi_expand(((H0) >> 4) & 0xFu))) * sc.y; \
-                    const half4 r2 = half4(as_type<char4>(((L1 << 3) & 0x78787878u) | dspark_q5_hi_expand((H1) & 0xFu))) * sc.z; \
-                    const half4 r3 = half4(as_type<char4>(((L1 >> 1) & 0x78787878u) | dspark_q5_hi_expand(((H1) >> 4) & 0xFu))) * sc.w; \
+                    const half4 r0 = half4(as_type<char4>(((L0 << 3) & 0x78787878u) | ((H0) & 0x80808080u))) * sc.x; \
+                    const half4 r1 = half4(as_type<char4>(((L0 >> 1) & 0x78787878u) | (((H0) << 1u) & 0x80808080u))) * sc.y; \
+                    const half4 r2 = half4(as_type<char4>(((L1 << 3) & 0x78787878u) | ((H1) & 0x80808080u))) * sc.z; \
+                    const half4 r3 = half4(as_type<char4>(((L1 >> 1) & 0x78787878u) | (((H1) << 1u) & 0x80808080u))) * sc.w; \
                     wCT[(BASE) + 0] = r0.x; wCT[(BASE) + 1] = r0.y; wCT[(BASE) + 2] = r0.z; wCT[(BASE) + 3] = r0.w; \
                     wCT[(BASE) + 4] = r1.x; wCT[(BASE) + 5] = r1.y; wCT[(BASE) + 6] = r1.z; wCT[(BASE) + 7] = r1.w; \
                     wCT[(BASE) + 8] = r2.x; wCT[(BASE) + 9] = r2.y; wCT[(BASE) + 10] = r2.z; wCT[(BASE) + 11] = r2.w; \
                     wCT[(BASE) + 12] = r3.x; wCT[(BASE) + 13] = r3.y; wCT[(BASE) + 14] = r3.z; wCT[(BASE) + 15] = r3.w; \
                 }
                 DSPARK_NAX_Q5_PART(lo0.x, lo1.x, hi.x,       hi.y,       0)
-                DSPARK_NAX_Q5_PART(lo0.y, lo1.y, hi.x >> 8,  hi.y >> 8,  16)
-                DSPARK_NAX_Q5_PART(lo0.z, lo1.z, hi.x >> 16, hi.y >> 16, 32)
-                DSPARK_NAX_Q5_PART(lo0.w, lo1.w, hi.x >> 24, hi.y >> 24, 48)
+                DSPARK_NAX_Q5_PART(lo0.y, lo1.y, hi.x << 2,  hi.y << 2,  16)
+                DSPARK_NAX_Q5_PART(lo0.z, lo1.z, hi.x << 4, hi.y << 4, 32)
+                DSPARK_NAX_Q5_PART(lo0.w, lo1.w, hi.x << 6, hi.y << 6, 48)
                 #undef DSPARK_NAX_Q5_PART
                 auto sX = tX.slice<64, 8>(int(g * 64u), 0);
                 op.run(sX, wCT, cT);
@@ -1692,7 +1693,12 @@ public final class Inkling2DSparkModel: Module {
                 if ((chunk & 1u) == 0u) wq[base + 8u + (chunk >> 1)] = hiWord | (hiPair << 16);
             }
         }
-        if (lane == 0u) scales[gIdx] = half(sc * 0.25f);
+        if (lane == 0u) {
+            // Same eight-row scale order as the matching tiled weights.
+            const uint row = gIdx / NG;
+            const uint dst = TILED ? ((row & ~7u) * NG + (gIdx % NG) * 8u + (row & 7u)) : gIdx;
+            scales[dst] = half(sc * 0.25f);
+        }
         """)
 
     /// Carry-free signed-SWAR symmetric int6 tiled GEMM (`group_size = 64`, bfloat MMA, optional
@@ -1719,13 +1725,14 @@ public final class Inkling2DSparkModel: Module {
         if (valid > 0) {
             const int row = nb + min(fm, valid - 1);
             const device uint* wTile = wq + (BATCHED ? size_t(layer) * uint(N >> 3) * NG * STRIDE : 0) + size_t(nb >> 3) * NG * STRIDE;
-            const device half* sRow = scales + (BATCHED ? size_t(layer) * uint(N) * NG : 0) + size_t(row) * NG;
+            const device half* sRow = scales + (BATCHED ? size_t(layer) * uint(N) * NG : 0)
+                + size_t(nb) * NG + fm;
             simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
             if (ks < int(NG)) {
                 const device uint* gp0 = wTile + uint(ks) * STRIDE;
                 uint2 loCur = ((const device uint2*)gp0)[tIdx];
                 uint hiCur = gp0[64u + tIdx];
-                half scCur = sRow[ks];
+                half scCur = sRow[ks * 8];
                 #pragma clang loop unroll(disable)
                 for (int g = ks; g < int(NG); g += SK) {
                     const float sc = float(scCur);
@@ -1736,7 +1743,7 @@ public final class Inkling2DSparkModel: Module {
                         const device uint* gpN = wTile + uint(gNext) * STRIDE;
                         loCur = ((const device uint2*)gpN)[tIdx];
                         hiCur = gpN[64u + tIdx];
-                        scCur = sRow[gNext];
+                        scCur = sRow[gNext * 8];
                     }
                     simdgroup_float8x8 part = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
                     #pragma unroll
