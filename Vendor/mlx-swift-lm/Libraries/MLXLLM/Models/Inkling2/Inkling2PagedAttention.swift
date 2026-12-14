@@ -1735,3 +1735,67 @@ public enum Inkling2PagedAttention {
 
     static let segmentOffsets = SegmentOffsets()
 }
+
+// Load-time compilation on isolated, synthetic segmented pages. This extension
+// belongs in Inkling2PagedAttention.swift so it observes the same opt-outs.
+extension Inkling2PagedAttention {
+    static func warmShortPrefixPrep(includeWideFull: Bool = false) {
+        guard Device.defaultDevice().deviceType == .gpu, fusedAttnPrepActive,
+            directPrefixEnabled, shortPrefixEnabled,
+            Inkling2BytesProjection.attnPregateEnabled, Inkling2BytesProjection.oProjPrepackEnabled,
+            pageSize == 16, partitionTokens == 128,
+            fewSegmentBindings == 2, fusedMaximumSegmentBindings == 8
+        else { return }
+
+        // One complete history partition and room for another partition.
+        let pages = 2 * partitionTokens / pageSize
+        let heads = 24, kv = 8, dim = 128, c = kv * dim, rel = 16
+        let ro = heads * dim, so = ro + heads * rel
+        let go = so + heads, ko = go + heads * dim
+        let projection = MLXArray.zeros([rel, 1024], dtype: .bfloat16)
+        let qScale = MLXArray.ones([heads * dim], dtype: .bfloat16)
+        let rScale = MLXArray.ones([heads * rel], dtype: .bfloat16)
+        // Clip thresholds, RMS epsilon, positive log floor, log multiplier,
+        // then the same device-buffer padding used by LayerConstants.params.
+        let params = MLXArray([Float(1), 1, 1e-6, 1024, 0, 0, 0, 0])
+        for full in [false, true] {
+            let extra = full ? kv * 4 : 0
+            let kdo = ko + c, vo = kdo + extra
+            let vdo = vo + c, ntot = vdo + extra
+            let weights = MLXArray.zeros([4 * c], dtype: .float32)
+            for bindings in [fewSegmentBindings, fusedMaximumSegmentBindings] {
+                if full && bindings == fusedMaximumSegmentBindings && !includeWideFull { continue }
+                let localPages = pages / bindings
+                let entries = (0 ..< pages).map { i in
+                    Int32(((i / localPages) << 24) | (i % localPages))
+                }
+                let tables = MLXArray(entries, [1, pages])
+                for width in [3, 4] {
+                    // Distinct contiguous allocations for every mutable binding.
+                    let segments = (0 ..< bindings).map { _ in
+                        MLXArray([UInt16](repeating: 0, count: 2 * localPages * c * pageSize),
+                            [2, localPages, kv, pageSize, dim]).view(dtype: .bfloat16)
+                    }
+                    eval(segments)
+                    let cache = PagedKV(segments: segments, tables: tables, writeFence: MLXArray([Int32(0)]))
+                    let plan = Plan(rows: [Row(queryStart: partitionTokens, tableLength: pages)],
+                        queries: width, window: full ? nil : 1024, scale: 1 / Float(dim).squareRoot())
+                    var prep = FusedPrepInputs(
+                        products: MLXArray.zeros([width, ntot], dtype: .bfloat16),
+                        queryScale: qScale, relativeScale: rScale,
+                        keyStatic: weights, valueStatic: weights,
+                        convPrev: MLXArray.zeros([1, 3, 2 * c], dtype: .bfloat16), params: params,
+                        ntot: ntot, ro: ro, so: so, ko: ko, vo: vo, kdo: kdo, vdo: vdo,
+                        isFull: full, referenceRounding: true, capture: true)
+                    prep.gateOffset = go
+                    prep.prepackOProj = true
+                    if let out = attendFusedPrep(prep: prep, proj: projection,
+                        queryHeads: heads, kvHeads: kv, headDim: dim, cache: cache, plan: plan,
+                        write: true, liveRows: MLXArray([Int32(width)])) {
+                        eval([out.output, out.convState, out.writeFence])
+                    }
+                }
+            }
+        }
+    }
+}

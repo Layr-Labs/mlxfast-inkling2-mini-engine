@@ -306,6 +306,12 @@ public final class Inkling2TextModel: Module {
         return v > 0 ? GPU.CommandBufferLimits(operations: v, megabytes: 1 << 20) : nil
     }()
 
+    /// Keep explicit cadence requests intact when scheduling a short verify.
+    private static let useVerifyRamp =
+        envInt("DARKBLOOM_INKLING2_LAYER_SUBMIT") == nil
+        && envInt("DARKBLOOM_INKLING2_LAYER_SUBMIT_FIRST") == nil
+        && envInt("DARKBLOOM_INKLING2_LAYER_SUBMIT_LATE") == nil
+
     /// Periodic prefill flush cadence: stride (default 12; 0 = single flush at visit 8)
     /// and first visit (default 2 when periodic, 8 when single; 0 disables early flushes).
     static let prefillEarlyStride: Int = max(0, envInt("DARKBLOOM_INKLING2_PREFILL_EARLY_STRIDE") ?? 12)
@@ -347,6 +353,10 @@ public final class Inkling2TextModel: Module {
             && Inkling2Diagnostics.section == nil
         let early = (rowExact && engine != nil && Inkling2Diagnostics.section == nil)
             ? Inkling2EarlySubmit.plan(length: inputs.dim(1), prefill: false, rowExact: true) : nil
+        let ramp = early?.first == 1 && early?.stride == 6 && early?.lateStride == 12
+            && totalVisits == 48 && engine?.capturesPositions == true
+            && inputs.dim(0) == 1 && (inputs.dim(1) == 3 || inputs.dim(1) == 4)
+            && Self.useVerifyRamp
         var nextFlush = early?.first ?? 0
         let flushStride = early?.stride ?? 0
         let lateFlushStride = early?.lateStride ?? 0
@@ -399,8 +409,12 @@ public final class Inkling2TextModel: Module {
             visit += 1
             if nextFlush > 0 && visit == nextFlush && visit < totalVisits {
                 engine?.flushEarly(hidden: next)
-                // Switch only after an existing flush at or beyond halfway.
-                nextFlush += visit >= totalVisits - visit ? lateFlushStride : flushStride
+                if ramp {
+                    // Queue the next visits while the GPU executes the opening groups.
+                    nextFlush = visit == 1 ? 3 : visit == 3 ? 7 : visit == 7 ? 13 : visit + 12
+                } else {
+                    nextFlush += visit >= totalVisits - visit ? lateFlushStride : flushStride
+                }
             } else if nextPrefillFlush > 0 && visit == nextPrefillFlush && visit < totalVisits {
                 Self.withPrefillLimits {
                     if let engine { engine.flushEarly(hidden: next) } else { asyncEval(next) }

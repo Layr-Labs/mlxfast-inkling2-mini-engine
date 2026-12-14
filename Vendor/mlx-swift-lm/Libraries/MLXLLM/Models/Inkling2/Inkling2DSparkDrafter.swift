@@ -1,5 +1,6 @@
 import Foundation
 import MLX
+import MLXFast
 import MLXLMCommon
 import MLXNN
 
@@ -172,6 +173,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
     ) {
         self.model = model
         self.target = target
+        Self.prepareWholeBlockChoice()
         let rowSkipParameters: MLXArray?
         if Inkling2RowSkip.enabled {
             let siblingActive = Inkling2SiblingVerify.enabled && Inkling2Kernels.fusedLayerActive
@@ -680,6 +682,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             /// Built behind a lookup verify under `CBv2MTPLookupSpeculation`: a drafter
             /// round of the same depth may take it; a lookup round never adopts it.
             var afterLookup = false
+            var completeMass: MLXArray? = nil
         }
         var paged: PagedState?
         var contiguous: ContiguousState?
@@ -1461,6 +1464,7 @@ extension Inkling2DSparkDrafter: CBv2MTPEarlyProjecting {
 
         var nextRowCount: MLXArray?
         var nextSiblingFlag: MLXArray?
+        var completeMass: MLXArray?
         func finishDraft(rows: MLXArray, markovFeat: MLXArray, seed: MLXArray) -> MLXArray {
             // Last proposal's state is discarded (latent-only): TERMINAL plan.
             let plan = model.markovPlan(rows: rows, markovFeatures: markovFeat, head: head, terminal: Inkling2DSparkModel.terminalContextEnabled)
@@ -1494,6 +1498,7 @@ extension Inkling2DSparkDrafter: CBv2MTPEarlyProjecting {
                     previous = selected.ids
                     probability = selected.probability
                     nextRowCount = selected.rowCount
+                    if isFinalAppend && Self.useWholeBlock { completeMass = selected.probability }
                     if step == 0 { sibCandidate = selected.siblingState }
                     if step == depth1Step, let st = selected.siblingState { sibCandidate = st }
                     if step == forkStep, let st = selected.siblingState {
@@ -1554,7 +1559,8 @@ extension Inkling2DSparkDrafter: CBv2MTPEarlyProjecting {
                 s.speculation = State.Speculation(
                     verifyDepth: k, blockDepth: depth, startWritten: start, ids: ids,
                     rowCount: nextRowCount, siblingFlag: nextSiblingFlag, sibAware: curSib != nil,
-                    projectedKV: nil, nextContiguousKeys: kBufs, nextContiguousValues: vBufs)
+                    projectedKV: nil, nextContiguousKeys: kBufs, nextContiguousValues: vBufs,
+                    completeMass: completeMass)
                 var roots: [MLXArray] = [ids]
                 roots.append(contentsOf: fused.metas)
                 if let nextRowCount { roots.append(nextRowCount) }
@@ -1771,6 +1777,64 @@ extension Inkling2DSparkDrafter: CBv2MTPSiblingFlagProvider {
 
     public func speculationSupportsSibling(requestState: any CBv2MTPRequestState) -> Bool {
         state(requestState).speculation?.sibAware == true
+    }
+}
+
+// Adapted from gunjoh001's forecast-prefix resolver (8b706497a7d18a1fb7f53bab65b63f0fc906a6f5).
+// Select one complete linear block. Never splice a learned prefix onto a copied tail.
+extension Inkling2DSparkDrafter: CBv2MTPWholeBlockChoice {
+    private static let useWholeBlock = ProcessInfo.processInfo.environment[
+        "DARKBLOOM_INKLING2_WHOLE_BLOCK"] != "0"
+
+    private static let chooseBlockKernel = MLXFast.metalKernel(
+        name: "ink2_choose_complete_draft",
+        inputNames: ["historyIDs", "neuralIDs", "activeRows", "branch", "jointMass"],
+        outputNames: ["chosenIDs"],
+        source: """
+            const uint j = thread_position_in_grid.x;
+            const float p = jointMass[0];
+            const bool ready = activeRows[0] == WIDTH + 1 && branch[0] == 0;
+            // A complete linear proposal has already passed the active-row tests.
+            // Keep at least the normal pair mass even when scoring a triple.
+            const bool reliable = p >= 0.35f && p <= 1.0f;
+            chosenIDs[j] = (ready && reliable) ? neuralIDs[j] : historyIDs[j];
+            """)
+    private static let pairChoice = chooseBlockKernel.prepare(
+        template: [("WIDTH", 2)], grid: (2, 1, 1), threadGroup: (2, 1, 1),
+        outputShapes: [[1, 2]], outputDTypes: [.int32])
+    private static let tripleChoice = chooseBlockKernel.prepare(
+        template: [("WIDTH", 3)], grid: (3, 1, 1), threadGroup: (3, 1, 1),
+        outputShapes: [[1, 3]], outputDTypes: [.int32])
+
+    private static func prepareWholeBlockChoice() {
+        guard useWholeBlock, Device.defaultDevice().deviceType == .gpu else { return }
+        let pair = MLXArray([Int32(1), Int32(2)], [1, 2])
+        let triple = MLXArray([Int32(1), Int32(2), Int32(3)], [1, 3])
+        let linear = MLXArray([Int32(0)])
+        let mass = MLXArray([Float(0.8)])
+        eval(pairChoice([pair, pair, MLXArray([Int32(3)]), linear, mass]))
+        eval(tripleChoice([triple, triple, MLXArray([Int32(4)]), linear, mass]))
+    }
+
+    public func chooseLookupBlock(
+        _ copied: [Int], requestState: any CBv2MTPRequestState
+    ) -> MLXArray? {
+        let width = copied.count
+        guard Self.useWholeBlock, width == 2 || width == 3,
+            let s = requestState as? State, s.owner == ObjectIdentifier(self), !s.released,
+            let spec = s.speculation, !spec.afterLookup, spec.blockDepth == width,
+            hasConfirmedSpeculation(requestState: s, depth: width),
+            spec.ids.dtype == .int32, spec.ids.shape == [1, width],
+            let rows = spec.rowCount, rows.dtype == .int32, rows.shape == [1],
+            let mass = spec.completeMass, mass.dtype == .float32, mass.shape == [1]
+        else { return nil }
+        // Either width can fork. A missing flag is safe only with a linear plan.
+        guard Self.siblingForkStep(depth: width) == nil || spec.siblingFlag != nil else { return nil }
+        let branch = spec.siblingFlag ?? Inkling2SiblingVerify.zero
+        guard branch.dtype == .int32, branch.shape == [1] else { return nil }
+        let history = MLXArray(copied.map(Int32.init), [1, width])
+        let choose = width == 2 ? Self.pairChoice : Self.tripleChoice
+        return choose([history, spec.ids, rows, branch, mass])[0]
     }
 }
 

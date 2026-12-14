@@ -193,6 +193,12 @@ extension Inkling2DSparkDrafter {
             commitsAcceptedPrefixPerRow: true)
         target.model.prepareFirstVisit()
         model.prepareSeedTable(target.dsparkEmbeddingParameters)
+        if CBv2PrewarmAll.enabled, Device.defaultDevice().deviceType == .gpu {
+            // A three-token forecast can be shortened to a two-token verify.
+            eval(MLX.minimum(Inkling2RowSkip.four, Inkling2RowSkip.three))
+            Inkling2PagedAttention.warmShortPrefixPrep(includeWideFull: true)
+            Inkling2Kernels.warmShortPrediction(target)
+        }
         model.prepareShortlistTouch(head: drafter.head)
         if CBv2PrewarmAll.enabled { model.prewarmShortlistTouch() }
         return drafter
@@ -206,4 +212,37 @@ extension Inkling2DSparkDrafter {
     /// `CBv2MTPConfig.requiring(_:)` with it gives the configuration the
     /// round driver runs.
     public static let servingVerificationMode: CBv2MTPVerificationMode = .rectangularExact
+}
+
+extension Inkling2Kernels {
+    /// A truncated verification can leave two rows of predictions for the
+    /// next expert prefetch. Load that specialization with synthetic routes.
+    static func warmShortPrediction(_ target: Inkling2Model) {
+        guard active, Device.defaultDevice().deviceType == .gpu,
+            Inkling2BytesProjection.slcMoeExp > 0 else { return }
+        let live = MLXArray([Int32(2)])
+        let dependency = MLXArray.zeros([16], dtype: .float32)
+        var strides = Set<Int>()
+        var roots = [MLXArray]()
+        for layer in target.model.layers {
+            guard let up = weights(of: layer.mlp.experts.gateUp),
+                up.experts > 0, layer.mlp.router.topK == 8 else { continue }
+            let bank: MLXArray
+            if up.format == .mxfp8 && (expertMoeR2Opt & 4) != 0 && expertMxPair6MaxB == 0 {
+                bank = Inkling2MXPlane.decode(up.weight) ?? up.weight
+            } else if up.format == .nvfp4 && Inkling2ExpertWeightTiles.upEnabled {
+                bank = Inkling2ExpertWeightTiles.lookup(up.weight) ?? up.weight
+            } else {
+                bank = up.weight
+            }
+            guard bank.dtype == .uint32, strides.insert(bank.nbytes / up.experts).inserted else { continue }
+            let routes = MLXArray.zeros([2, 8], dtype: .uint32)
+            if let touched = Inkling2BytesProjection.slcTouchExpertsRanked(
+                bank, experts: up.experts, predIds: routes, predLiveRows: live,
+                orderDep: dependency) {
+                roots.append(touched)
+            }
+        }
+        if !roots.isEmpty { eval(roots) }
+    }
 }
