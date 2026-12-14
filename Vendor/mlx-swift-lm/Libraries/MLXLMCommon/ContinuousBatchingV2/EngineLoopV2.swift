@@ -1178,11 +1178,29 @@ public final class EngineLoopV2: @unchecked Sendable {
     /// avoid re-scanning all 48 KV layers four times per round.
     var mtpPlanSingleStorageEligible: (id: CBv2RequestID, eligible: Bool)?
     var mtpPlanStorageEligibleByID: [CBv2RequestID: Bool] = [:]
+    /// `CBv2FastHost`: the lone decode row's storage view, reused across
+    /// steps while its KV state objects stay the same (`singleRowKV`).
+    /// Dropped whenever the plan is not a single decode row and when idle.
+    var fastHostSingleRow: CBv2SingleRowKV?
 
     func flushPendingMTPPostFinalize() {
         guard let work = pendingMTPPostFinalize else { return }
         pendingMTPPostFinalize = nil
         work()
+    }
+
+    /// Runs `body` (a step launch) with `CBv2EarlyFlushHook.afterFirstFlush`
+    /// bound to a one-shot `flushPendingMTPPostFinalize()` when deferred MTP
+    /// bookkeeping is pending, so it runs right after the model's first early
+    /// command-buffer submission. The caller still flushes after `body`.
+    func withEarlyPostFinalizeFlush<R>(_ body: () throws -> R) throws -> R {
+        guard CBv2FastHost.enabled, pendingMTPPostFinalize != nil else { return try body() }
+        let once = CBv2EarlyFlushOnce()
+        return try CBv2EarlyFlushHook.$afterFirstFlush.withValue(
+            { [self] in
+                guard once.claim() else { return }
+                flushPendingMTPPostFinalize()
+            }, operation: body)
     }
 
     /// Telemetry / test hooks.
@@ -3359,6 +3377,7 @@ public final class EngineLoopV2: @unchecked Sendable {
 
         guard scheduler.hasWork else {
             flushPendingMTPPostFinalize()
+            fastHostSingleRow = nil
             // Idle: no future step will rebind the eager caches, so drop
             // their row bindings now — otherwise the last batch's (retired)
             // rows stay strongly retained by the provider until some future
@@ -3399,6 +3418,12 @@ public final class EngineLoopV2: @unchecked Sendable {
             CBv2StepProfiler.record("v2.plan", seconds: CFAbsoluteTimeGetCurrent() - planStart)
         }
         if !plan.preemptions.isEmpty {
+            if CBv2FastHost.enabled {
+                // Deferred emission/stats/prefix publication of the previous
+                // round land before any victim's state is released.
+                flushPendingMTPPostFinalize()
+                fastHostSingleRow = nil
+            }
             handlePreemptions(plan.preemptions, now: stepNow)
         }
         guard !plan.assignments.isEmpty else {
@@ -3412,7 +3437,20 @@ public final class EngineLoopV2: @unchecked Sendable {
         // gets a fresh progress window (its demotion-time window may have
         // expired during the stall-exempt queue wait). Idempotent for
         // continuing rows (a preempted requeue never re-arms admission).
-        markAdmitted(plan, now: stepNow, readmittedFrom: waitingBeforePlan)
+        if CBv2FastHost.enabled, waitingBeforePlan.isEmpty, plan.preemptions.isEmpty,
+            plan.assignments.count == 1, let single = fastHostSingleRow,
+            single.admitted, single.id == plan.assignments[0].id
+        {
+            // Continuing lone row already marked admitted, nothing left the
+            // waiting set: `markAdmitted` would be a no-op.
+        } else {
+            markAdmitted(plan, now: stepNow, readmittedFrom: waitingBeforePlan)
+            if CBv2FastHost.enabled, plan.assignments.count == 1,
+                fastHostSingleRow?.id == plan.assignments[0].id
+            {
+                fastHostSingleRow?.admitted = true
+            }
+        }
         // MTP round steps (1+k verify assignments and/or seed decodes)
         // branch BEFORE executeMixed — its rec.tokens slicing and samples
         // predicate are structurally wrong for speculative tokens.
@@ -3425,8 +3463,10 @@ public final class EngineLoopV2: @unchecked Sendable {
         releaseNativeCommit()
         do {
             let speculative = mtpRoundNeeded(plan)
-            let launched = try withDecodeCommandBuffers(plan, speculative: speculative) {
-                try (speculative ? executeMTPRound(plan) : executeMixed(plan))
+            let launched = try withEarlyPostFinalizeFlush {
+                try withDecodeCommandBuffers(plan, speculative: speculative) {
+                    try (speculative ? executeMTPRound(plan) : executeMixed(plan))
+                }
             }
             if let launched, let handle = retainNativeWork([], owners: [launched]) {
                 launched.nativeRootIDs.append(handle)

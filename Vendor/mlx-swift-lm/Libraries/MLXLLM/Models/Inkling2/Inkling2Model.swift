@@ -225,6 +225,10 @@ public final class Inkling2TextModel: Module {
         let flushStride = early?.stride ?? 0
         let lateFlushStride = early?.lateStride ?? 0
         var nextPrefillFlush = isLongPrefill ? Self.prefillEarlyFirst : 0
+        // Verify windows only: CB 0 may close right after visit 0's attention (fused layer path).
+        let midAttnFlush = Inkling2EarlySubmit.firstAttnFlushEnabled && stepCtx != nil
+            && nextFlush == 1 && inputs.dim(1) >= 2 && engine != nil
+        if midAttnFlush { engine?.midAttentionFlushArmed = true }
 
         func run(
             _ layer: Int, pass: Int, messages: MLXArray?, flatMessages: MLXArray? = nil,
@@ -271,6 +275,10 @@ public final class Inkling2TextModel: Module {
             hidden = next
             visitOutput?(visit, next)
             visit += 1
+            if midAttnFlush && visit == 1, let engine {
+                engine.midAttentionFlushArmed = false
+                if engine.midAttentionFlushed { nextFlush = Inkling2EarlySubmit.firstAttnNextFlush }
+            }
             if nextFlush > 0 && visit == nextFlush && visit < totalVisits {
                 engine?.flushEarly(hidden: next)
                 // Switch only after an existing flush at or beyond halfway.
@@ -365,6 +373,8 @@ public final class Inkling2Model: Module, LLMModel {
     public var pagedAttentionCore: any Inkling2PagedAttentionCore = Inkling2KernelAttentionCore()
     /// Certified greedy unembedding, built on first use (`Inkling2BytesCertified.swift`).
     let certifiedHead = Inkling2CertifiedHeadCell()
+    /// The last `resolveCaches` result (`Inkling2CBv2.swift`).
+    let resolvedCacheCell = Inkling2ResolvedCacheCell()
 
     public var vocabularySize: Int { configuration.text.unpaddedVocabularySize }
     public var loraLayers: [Module] { model.layers }

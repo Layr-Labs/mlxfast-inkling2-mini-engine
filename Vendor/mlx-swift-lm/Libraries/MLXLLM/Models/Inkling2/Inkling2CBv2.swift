@@ -119,6 +119,19 @@ enum Inkling2EarlySubmit {
         return v > 0 ? v : nil
     }()
     @TaskLocal static var strideOverride: Int? = nil
+    private static func switchOn(_ k: String) -> Bool {
+        guard let raw = ProcessInfo.processInfo.environment[k]?.lowercased() else { return true }
+        return !["0", "false", "off", "no"].contains(raw)
+    }
+    /// `DARKBLOOM_INKLING2_W31_FAST_HOST=0` re-resolves the 48 slot caches (protocol casts and
+    /// two array builds) every step instead of reusing the last resolution of the same objects.
+    static let fastHostEnabled = switchOn("DARKBLOOM_INKLING2_W31_FAST_HOST")
+    /// `DARKBLOOM_INKLING2_W31_FIRST_ATTN_FLUSH=1` enables optional mid-visit-0 flush (opt-in;
+    /// Window #32 proved FAST_HOST alone hits 4.9984 ms/tok vs 5.0431 with extra CB boundary).
+    static let firstAttnFlushEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_W31_FIRST_ATTN_FLUSH"] == "1"
+    /// `DARKBLOOM_INKLING2_W31_FIRST_ATTN_NEXT=N`: the flush after the mid-visit-0 one (default 4).
+    static let firstAttnNextFlush = max(2, env("DARKBLOOM_INKLING2_W31_FIRST_ATTN_NEXT") ?? 4)
 
     static func plan(length: Int, prefill: Bool, rowExact: Bool)
         -> (first: Int, stride: Int, lateStride: Int)?
@@ -164,6 +177,17 @@ final class Inkling2EngineStepState: Inkling2StepState {
     private var pendingFlushSlots: [Int] = []
     private var seenFlushIDs = Set<ObjectIdentifier>()
     var hasPendingFlushSlots: Bool { !pendingFlushSlots.isEmpty }
+    /// Armed by the trunk for one mid-visit-0 flush; consumed by the fused decoder layer.
+    var midAttentionFlushArmed = false
+    private(set) var midAttentionFlushed = false
+
+    /// Flush the visit-0 attention residual (and the KV writes staged so far) when armed.
+    func flushAfterAttentionIfArmed(_ residual: MLXArray) {
+        guard midAttentionFlushArmed else { return }
+        midAttentionFlushArmed = false
+        midAttentionFlushed = true
+        flushEarly(hidden: residual)
+    }
 
     init(
         configuration: Inkling2TextConfiguration, caches: [any CBv2AttendingLayerCache],
@@ -429,6 +453,7 @@ final class Inkling2EngineStepState: Inkling2StepState {
         } else {
             submit()
         }
+        CBv2EarlyFlushHook.fire()
     }
 }
 
@@ -471,6 +496,14 @@ extension Inkling2Model {
 
     func resolveCaches(_ cache: [KVCache]?) -> ([any CBv2AttendingLayerCache], [any KVCache], [PagedLayerCache]?) {
         let kvs = cache ?? []
+        guard Inkling2EarlySubmit.fastHostEnabled, !kvs.isEmpty else { return Self.resolve(kvs) }
+        if let hit = resolvedCacheCell.lookup(kvs) { return (hit.attending, kvs, hit.paged) }
+        let resolved = Self.resolve(kvs)
+        resolvedCacheCell.store(kvs, attending: resolved.0, paged: resolved.2)
+        return resolved
+    }
+
+    private static func resolve(_ kvs: [any KVCache]) -> ([any CBv2AttendingLayerCache], [any KVCache], [PagedLayerCache]?) {
         var att: [any CBv2AttendingLayerCache] = []; att.reserveCapacity(kvs.count)
         var paged: [PagedLayerCache]? = kvs.isEmpty ? nil : []; paged?.reserveCapacity(kvs.count)
         for item in kvs {
@@ -481,6 +514,41 @@ extension Inkling2Model {
         return (att, kvs, paged)
     }
 
+}
+
+/// The last `resolveCaches` result. It strongly retains the cache objects it was resolved from, so
+/// none of them can be freed and its address reused: an element-wise `===` match proves the same
+/// objects, and a cast result depends only on an object's (immutable) dynamic type, so a hit
+/// returns exactly what a fresh resolution would. Any other object misses and re-resolves.
+final class Inkling2ResolvedCacheCell: @unchecked Sendable {
+    private struct Entry {
+        let source: [any KVCache]
+        let objects: [AnyObject]
+        let attending: [any CBv2AttendingLayerCache]
+        let paged: [PagedLayerCache]?
+    }
+    private let lock = NSLock()
+    private var entry: Entry?
+
+    func lookup(_ kvs: [any KVCache]) -> (attending: [any CBv2AttendingLayerCache], paged: [PagedLayerCache]?)? {
+        guard let e = lock.withLock({ entry }), e.objects.count == kvs.count else { return nil }
+        // Same array storage (retained by the entry, so never mutated in place): same elements.
+        let sameStorage = kvs.withUnsafeBufferPointer { a in
+            e.source.withUnsafeBufferPointer { b in a.baseAddress == b.baseAddress }
+        }
+        if !sameStorage {
+            for i in kvs.indices where (kvs[i] as AnyObject) !== e.objects[i] { return nil }
+        }
+        return (e.attending, e.paged)
+    }
+
+    func store(_ kvs: [any KVCache], attending: [any CBv2AttendingLayerCache], paged: [PagedLayerCache]?) {
+        let built = Entry(source: kvs, objects: kvs.map { $0 as AnyObject }, attending: attending, paged: paged)
+        lock.withLock { entry = built }
+    }
+}
+
+extension Inkling2Model {
     /// Decode steps and verify windows (at most 16 positions per row) run
     /// row-exact so a row's bits never depend on its batch or window company.
     static func rowExact(_ tokens: MLXArray, _ inputEmbedding: MLXArray?) -> Bool {

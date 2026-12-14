@@ -125,6 +125,9 @@ final class CBv2MTPRoundInFlight {
         /// release behind target/assistant evaluation on cancellation.
         let assistantState: (any CBv2MTPRequestState)?
         var freeSpan: CBv2MTPFreeSpan? = nil
+        /// `CBv2FastHost`: `storageRows` typed (same objects, same order)
+        /// when every one is a `PagedSequenceKV`; nil otherwise.
+        var pagedStorageRows: [PagedSequenceKV]? = nil
     }
 
     struct CommittedObservationRow {

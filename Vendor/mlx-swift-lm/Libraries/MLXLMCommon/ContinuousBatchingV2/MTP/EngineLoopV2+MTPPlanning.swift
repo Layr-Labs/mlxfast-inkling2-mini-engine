@@ -185,6 +185,43 @@ extension EngineLoopV2 {
         state.allSatisfy { $0?.supportsSpeculativeWrites ?? true }
     }
 
+    /// `CBv2FastHost`: the lone decode row's storage view for `state`
+    /// (`kvStates[id]`), rebuilt only when the request or its KV state
+    /// objects changed. Every field is a function of the state OBJECTS
+    /// alone, never of the round: `kvStates[id]` is only ever assigned a
+    /// whole array of freshly made rows (after removal), so the first
+    /// storage row's identity — held strongly, never reused — names it.
+    /// Paged eligibility reads only immutable row/pool geometry
+    /// (`windowSize`, `ringPages`, `pageSize`, the attention admission mode
+    /// and the init-time native binding).
+    func singleRowKV(for id: CBv2RequestID, state: [CBv2SequenceKV?]) -> CBv2SingleRowKV {
+        var anchor: CBv2SequenceKV?
+        for row in state {
+            if let row {
+                anchor = row
+                break
+            }
+        }
+        if let cached = fastHostSingleRow, cached.id == id, cached.anchor === anchor {
+            return cached
+        }
+        let storageRows = state.compactMap { $0 }
+        var paged: [PagedSequenceKV]? = []
+        paged!.reserveCapacity(storageRows.count)
+        for row in storageRows {
+            guard let typed = row as? PagedSequenceKV else {
+                paged = nil
+                break
+            }
+            paged!.append(typed)
+        }
+        let built = CBv2SingleRowKV(
+            id: id, anchor: anchor, storageRows: storageRows, pagedRows: paged,
+            storageEligible: Self.mtpStorageEligible(state))
+        fastHostSingleRow = built
+        return built
+    }
+
     private enum CBv2MTPPlanAction {
         case round(k: Int)
         case seed
@@ -525,9 +562,21 @@ extension EngineLoopV2 {
         }
         guard let mtp else { return }
         let rows = mtpPlanDecodeRows()
+        if rows.count != 1 { fastHostSingleRow = nil }
         if rows.count == 1 {
             let rec = rows[0]
-            let eligible = kvStates[rec.id].map(Self.mtpStorageEligible) ?? false
+            let eligible: Bool
+            if CBv2FastHost.enabled, scheduler.runningCount == 1, scheduler.waitingCount == 0 {
+                if let state = kvStates[rec.id] {
+                    eligible = singleRowKV(for: rec.id, state: state).storageEligible
+                } else {
+                    fastHostSingleRow = nil
+                    eligible = false
+                }
+            } else {
+                fastHostSingleRow = nil
+                eligible = kvStates[rec.id].map(Self.mtpStorageEligible) ?? false
+            }
             mtpPlanSingleStorageEligible = (rec.id, eligible)
         } else if rows.count > 1 {
             for rec in rows {
@@ -673,4 +722,23 @@ extension EngineLoopV2 {
         return range.upperBound < promptCount
             || (range.upperBound == promptCount && range.count > 1)
     }
+}
+
+/// `CBv2FastHost` single-row storage view (`EngineLoopV2.singleRowKV`).
+/// Holds nothing that depends on a round: no depth, offsets, positions or
+/// accepted counts — only the request's KV state objects and what their
+/// immutable geometry implies.
+struct CBv2SingleRowKV {
+    let id: CBv2RequestID
+    /// First storage-owning row of `kvStates[id]`, held strongly so its
+    /// identity cannot be reused while cached.
+    let anchor: CBv2SequenceKV?
+    /// `kvStates[id].compactMap { $0 }`, layer order.
+    let storageRows: [CBv2SequenceKV]
+    /// `storageRows` typed, when every one is a `PagedSequenceKV`.
+    let pagedRows: [PagedSequenceKV]?
+    /// `EngineLoopV2.mtpStorageEligible(kvStates[id])`.
+    let storageEligible: Bool
+    /// `markAdmitted` already ran for this request with these states.
+    var admitted = false
 }

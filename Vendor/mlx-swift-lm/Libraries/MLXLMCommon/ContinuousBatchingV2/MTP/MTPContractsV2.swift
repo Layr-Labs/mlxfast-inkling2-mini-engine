@@ -31,6 +31,56 @@
 import Foundation
 import MLX
 
+// MARK: - Fast host critical path (W31)
+
+/// `DARKBLOOM_INKLING2_W31_FAST_HOST=0/false/no/off` restores the previous
+/// host path exactly: no post-first-flush hook, synchronous audit/emission/
+/// stats on the single-row MTP finalize, per-layer existential KV
+/// transaction loops and an uncached single-row storage-eligibility scan.
+/// Unset or any other value: on. Host bookkeeping only — never changes a
+/// launched graph, a token, or a KV byte.
+public enum CBv2FastHost {
+    public static let enabled: Bool = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_W31_FAST_HOST"]
+        else { return true }
+        return !["0", "false", "no", "off"].contains(
+            raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    }()
+}
+
+/// Lets a model run the engine's deferred post-finalize bookkeeping right
+/// after its first early command-buffer submission of a step, while the GPU
+/// is already busy, instead of after the whole step graph is built.
+///
+/// `EngineLoopV2` binds `afterFirstFlush` only around the launch of a step
+/// that has deferred single-row MTP bookkeeping pending; the bound closure
+/// runs that work at most once per step (later calls are no-ops) and the
+/// engine still flushes after the launch if no model call fired it. A model
+/// calls `CBv2EarlyFlushHook.afterFirstFlush?()` (or `fire()`) immediately
+/// after the `asyncEval` that commits its first early command buffer, on the
+/// engine thread that runs the forward. Unbound (nil) everywhere else.
+public enum CBv2EarlyFlushHook {
+    @TaskLocal public static var afterFirstFlush: (@Sendable () -> Void)?
+
+    /// `afterFirstFlush?()`.
+    @inline(__always)
+    public static func fire() { afterFirstFlush?() }
+}
+
+/// The one-shot latch behind a bound `CBv2EarlyFlushHook.afterFirstFlush`.
+/// Engine-thread only: the hook is bound and fired synchronously on the
+/// engine queue inside one step's launch.
+final class CBv2EarlyFlushOnce: @unchecked Sendable {
+    private var fired = false
+
+    /// True exactly once.
+    func claim() -> Bool {
+        if fired { return false }
+        fired = true
+        return true
+    }
+}
+
 // MARK: - Model seam (verify forward + capture geometry)
 
 /// Additive target capability for extracting exact top-two policy evidence

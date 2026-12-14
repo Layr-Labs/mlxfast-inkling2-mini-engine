@@ -1096,10 +1096,18 @@ extension EngineLoopV2 {
             captured.reserveCapacity(2 * batch)
         }
 
+        // A lone verify row of a lone running request reuses its cached
+        // storage view (`singleRowKV`): same objects, same order as the
+        // compactMap, typed once instead of dispatched per layer per round.
+        let fastHostSingle =
+            CBv2FastHost.enabled && verifyRows.count == 1
+            && scheduler.runningCount == 1 && scheduler.waitingCount == 0
         for row in verifyRows {
             let state = kvStates[row.rec.id]!
             let carry = row.carry!
-            let storageRows = state.compactMap { $0 }
+            let singleRow = fastHostSingle ? singleRowKV(for: row.rec.id, state: state) : nil
+            let storageRows = singleRow?.storageRows ?? state.compactMap { $0 }
+            let pagedStorageRows = singleRow?.pagedRows
             if let captureLayers = mtp.captureLayers, !mtp.usesRequestStatefulDrafter {
                 // Capture before target verification writes the speculative
                 // columns; paged storage is fenced below before those writes.
@@ -1121,6 +1129,10 @@ extension EngineLoopV2 {
                         anchor: fullRow.absoluteOffset))
                 captured.append((fullRow, fullSnapshot.keys, fullSnapshot.values))
                 captured.append((slidingRow, slidingSnapshot.keys, slidingSnapshot.values))
+            } else if let pagedStorageRows {
+                precondition(
+                    pagedStorageRows.allSatisfy { $0.absoluteOffset == carry.kvOffset },
+                    "CBv2 request-stateful MTP target KV is not aligned with its carry")
             } else {
                 precondition(
                     storageRows.allSatisfy { $0.absoluteOffset == carry.kvOffset },
@@ -1132,7 +1144,8 @@ extension EngineLoopV2 {
                     assistantState:
                         mtp.usesRequestStatefulDrafter
                         ? mtp.takeAssistantState(for: row.rec.id) : nil,
-                    freeSpan: mtpFreeSpan(row.rec)))
+                    freeSpan: mtpFreeSpan(row.rec),
+                    pagedStorageRows: pagedStorageRows))
             if let assistantState = rowMetadata.last?.assistantState,
                 mtp.drafter is any CBv2MTPRequestStatefulDrafter
             {
@@ -1370,7 +1383,11 @@ extension EngineLoopV2 {
         let verifyStart = CBv2StepProfiler.enabled ? CFAbsoluteTimeGetCurrent() : 0
         try CBv2NativePagedMTPWork.current?.beginVerification(rowMetadata, depth: k)
         for metadata in rowMetadata {
-            for sequence in metadata.storageRows { sequence.beginSpeculativeWrite() }
+            if let paged = metadata.pagedStorageRows {
+                for sequence in paged { sequence.beginSpeculativeWrite() }
+            } else {
+                for sequence in metadata.storageRows { sequence.beginSpeculativeWrite() }
+            }
         }
         let targetColumns =
             blockDraftIDs != nil
@@ -1389,8 +1406,11 @@ extension EngineLoopV2 {
         } else {
             rowLimit = nil
         }
+        // Sibling verification: W=3 (k = 2) root fork; W=4 (k = 3) root (flag 1) or depth-1
+        // (flag 2) fork. The drafter only
+        // returns a flag for the depth it drafted the sibling at (and its own kill-switches).
         let siblingFlag: MLXArray?
-        if batch == 1, k == 2, !lookupHit, mtp.config.acceptance == .exact,
+        if batch == 1, (k == 2 || k == 3), !lookupHit, mtp.config.acceptance == .exact,
             logitDiagnostic == nil, verifyRows[0].rec.request.sampling.topLogprobs == 0,
             verifyRows[0].rec.request.tokenConstraint == nil,
             verifyRows[0].rec.request.sampling.temperature < LogitsPipelineV2.greedyEpsilon,
@@ -1551,7 +1571,7 @@ extension EngineLoopV2 {
                 (depth == 2 || depth == 3 || depth == 4) ? Self.mtpLookupRowLimit : nil
             let sibZero = MLXArray([Int32(0)])
             // Two passes warm both router workspace slots (1 then 0), both empty and non-empty
-            // KV paged-attention paths, and both non-sibling and sibling-flag W=3 kernels.
+            // KV paged-attention paths, and both non-sibling and sibling-flag W=3/W=4 kernels.
             for pass in 0 ..< 2 {
                 guard let ev = try? recState.bind() else { break }
                 let savedOffsets = storageRows.map(\.absoluteOffset)
@@ -1566,7 +1586,8 @@ extension EngineLoopV2 {
                         greedy: Array(repeating: true, count: width),
                         temperature: nil, noise: nil)
                 }()
-                let siblingFlag: MLXArray? = (pass == 1 && depth == 2 && supportsSibling) ? sibZero : nil
+                let siblingFlag: MLXArray? =
+                    (pass == 1 && (depth == 2 || depth == 3) && supportsSibling) ? sibZero : nil
                 let output = CBv2MTPSiblingVerifyFlag.$current.withValue(siblingFlag.map { .init($0) }) {
                     CBv2MTPVerificationRowLimit.$current.withValue(rowLimit.map { .init($0) }) {
                         CBv2CertifiedTokenRequest.$current.withValue(certified) {
