@@ -85,6 +85,10 @@ enum Inkling2PrefillGEMM {
     // Three 32-column panels share the two activation fragments.
     private static let wide96 = FastConfig(
         name: "wide_64x96", bm: 64, bn: 96, bk: 32, wm: 2, wn: 1, swizMax: 3)
+    private static let tensorWide96 = FastConfig(
+        name: "tensor_wide_64x96_k16", bm: 64, bn: 96, bk: 16, wm: 2, wn: 1, swizMax: 3)
+    private static let tensorWide96K32 = FastConfig(
+        name: "tensor_wide_64x96_k32", bm: 64, bn: 96, bk: 32, wm: 2, wn: 1, swizMax: 3)
 
     private static let paired64 = FastConfig(
         name: "paired_64x64", bm: 64, bn: 64, bk: 32, wm: 2, wn: 1, swizMax: 3)
@@ -150,6 +154,16 @@ enum Inkling2PrefillGEMM {
             if effConfig == refillConfig {
                 return refillKernel.prepare(
                     template: [("T", xFlat.dtype), ("N", n), ("K", k), ("SWIZ", swiz)],
+                    grid: (gx, gy, 1), threadGroup: (effConfig.threads, 1, 1),
+                    outputShapes: [[m, n]], outputDTypes: [xFlat.dtype])
+            }
+            if effConfig == tensorWide96 || effConfig == tensorWide96K32 {
+                return tensorWideKernel.prepare(
+                    template: [
+                        ("T", xFlat.dtype), ("N", n), ("K", k), ("BK", effConfig.bk), ("SWIZ", swiz),
+                        ("WM", effConfig.wm), ("WN", effConfig.wn),
+                        ("ALIGN_M", m % effConfig.bm == 0), ("ALIGN_N", n % effConfig.bn == 0),
+                    ],
                     grid: (gx, gy, 1), threadGroup: (effConfig.threads, 1, 1),
                     outputShapes: [[m, n]], outputDTypes: [xFlat.dtype])
             }
@@ -249,8 +263,10 @@ enum Inkling2PrefillGEMM {
             // Reuse the same K order and the same weights. Shorter register lifetimes
             // and fewer operand reads compete with the original ping-pong kernel.
             let alternatives = original.bm == 64
-                ? [Inkling2PrefillGEMM.paired64, Inkling2PrefillGEMM.compact64, Inkling2PrefillGEMM.wide96]
-                : [Inkling2PrefillGEMM.paired32, Inkling2PrefillGEMM.compact32, Inkling2PrefillGEMM.wide96]
+                ? [Inkling2PrefillGEMM.paired64, Inkling2PrefillGEMM.compact64, Inkling2PrefillGEMM.wide96,
+                   Inkling2PrefillGEMM.tensorWide96, Inkling2PrefillGEMM.tensorWide96K32]
+                : [Inkling2PrefillGEMM.paired32, Inkling2PrefillGEMM.compact32, Inkling2PrefillGEMM.wide96,
+                   Inkling2PrefillGEMM.tensorWide96, Inkling2PrefillGEMM.tensorWide96K32]
             var winner = original
             var best = 0.975
             func trial(_ c: FastConfig) -> MLXArray {
@@ -332,7 +348,8 @@ enum Inkling2PrefillGEMM {
 
     static func fastMatmul3(
         _ xQ: MLXArray, _ xK: MLXArray, _ xV: MLXArray,
-        wQ: MLXArray, pwQ: MLXArray?, wK: MLXArray, wV: MLXArray
+        wQ: MLXArray, pwQ: MLXArray?, wK: MLXArray, wV: MLXArray,
+        pwK: MLXArray? = nil, pwV: MLXArray? = nil
     ) -> (MLXArray, MLXArray, MLXArray)? {
         guard groupedCtrlQkvEnabled, fastActive, !Inkling2RowExact.active, !Inkling2RowExact.invariantPrefill,
             all64Enabled, !envFastConfig.forced,
@@ -340,18 +357,22 @@ enum Inkling2PrefillGEMM {
             xQ.dtype == .bfloat16, xK.dtype == .bfloat16, xV.dtype == .bfloat16
         else { return nil }
         let shape = xQ.shape, k = shape.last!, m = xQ.size / max(k, 1)
-        let qw = pwQ ?? wQ
-        let nq = qw.dim(0), nk = wK.dim(0), nv = wV.dim(0)
-        guard k == 2304, m >= 256, m % 64 == 0, nq == 6592, nk == 1024, nv == 1024,
-            qw.dim(1) == k, wK.dim(1) == k, wV.dim(1) == k,
-            qw.dtype == .bfloat16, wK.dtype == .bfloat16, wV.dtype == .bfloat16
+        let qw = pwQ ?? wQ, kw = pwK ?? wK, vw = pwV ?? wV
+        let nq = qw.dim(0), nk = kw.dim(0), nv = vw.dim(0)
+        guard k == 2304, m >= 256, m % 64 == 0,
+            nq % 64 == 0, nq >= 1024, (nk == 1024 || nk == 1088), (nv == 1024 || nv == 1088),
+            qw.dim(1) == k, kw.dim(1) == k, vw.dim(1) == k,
+            qw.dtype == .bfloat16, kw.dtype == .bfloat16, vw.dtype == .bfloat16
         else { return nil }
         // Trigger boot warmup parity verification on the three shapes so their LaunchKeys stay warm.
         // Gate on the parity-verified pp64x64 pin: a timed alternate is bit-identical to it, and the
         // single grouped launch replaces all three per-shape launches.
-        guard fastResolver.verified(m: m, weight: qw, dtype: .bfloat16) == pp64x64,
-            fastResolver.verified(m: m, weight: wK, dtype: .bfloat16) == pp64x64,
-            fastResolver.verified(m: m, weight: wV, dtype: .bfloat16) == pp64x64
+        let vQ = fastResolver.verified(m: m, weight: qw, dtype: .bfloat16)
+        let vK = fastResolver.verified(m: m, weight: kw, dtype: .bfloat16)
+        let vV = fastResolver.verified(m: m, weight: vw, dtype: .bfloat16)
+        guard vQ == pp64x64,
+            (vK == pp64x64 || vK == refillConfig),
+            (vV == pp64x64 || vV == refillConfig)
         else { return nil }
         let tilesM = m / 64, tilesTot = (nq + nk + nv) / 64
         let swiz = tilesM >= 8 ? 3 : 2
@@ -367,7 +388,7 @@ enum Inkling2PrefillGEMM {
             grouped3Cache[key] = built
             return built
         }
-        let out = launch([xQ.reshaped(m, k), xK.reshaped(m, k), xV.reshaped(m, k), qw, wK, wV])
+        let out = launch([xQ.reshaped(m, k), xK.reshaped(m, k), xV.reshaped(m, k), qw, kw, vw])
         let baseShape = Array(shape.dropLast())
         return (out[0].reshaped(baseShape + [nq]), out[1].reshaped(baseShape + [nk]), out[2].reshaped(baseShape + [nv]))
     }
@@ -1099,6 +1120,76 @@ dg::store_frag16x32<T, N, ALIGN_M, ALIGN_N>(y, M, r0 + 16, c0, fc, p0_10, p0_11)
 
     // MARK: - Kernel
 
+    /// Direct `metal::tensor` NAX 32x96 kernel (BK=16 or BK=32): eliminates 40 operand GPRs per SG
+    /// by streaming `tA.slice<BK, 16>` and `tB.slice<BK, 32>` straight into NAX MMA.
+    /// Boot-verified bitwise against `original` and 6-trial A/B raced by `FastResolver`.
+    private static let tensorWideKernel = MLXFast.metalKernel(
+        name: "inkling2_prefill_tensor_wide96",
+        inputNames: ["x", "w"], outputNames: ["y"],
+        source: #"""
+const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+const int M = int(x_shape[0]);
+const int ty = (SWIZ > 0) ? ((int(threadgroup_position_in_grid.y) << SWIZ) + (int(threadgroup_position_in_grid.x) & ((1 << SWIZ) - 1))) : int(threadgroup_position_in_grid.y);
+const int tx = (SWIZ > 0) ? (int(threadgroup_position_in_grid.x) >> SWIZ) : int(threadgroup_position_in_grid.x);
+const int r0 = ty * (WM * 32) + (int(sg) / WN) * 32, start = tx * (WN * 96) + (int(sg) % WN) * 96;
+if (r0 >= M || start >= N) return;
+const int c0 = ALIGN_N ? start : min(start, N - 96);
+constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+    16, 32, BK, false, true, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+metal::tensor<device T, metal::extents<int, metal::dynamic_extent, metal::dynamic_extent>, metal::tensor_inline> tA(
+    const_cast<device T*>(x + size_t(r0) * K),
+    metal::extents<int, metal::dynamic_extent, metal::dynamic_extent>(K, 32));
+metal::tensor<device T, metal::extents<int, metal::dynamic_extent, metal::dynamic_extent>, metal::tensor_inline> tB(
+    const_cast<device T*>(w + size_t(c0) * K),
+    metal::extents<int, metal::dynamic_extent, metal::dynamic_extent>(K, 96));
+auto sA0 = tA.template slice<BK, 16>(0, 0);
+auto sB0 = tB.template slice<BK, 32>(0, 0);
+using TA = metal::remove_addrspace_t<decltype(sA0)>;
+using TB = metal::remove_addrspace_t<decltype(sB0)>;
+auto c00 = op.template get_destination_cooperative_tensor<TA, TB, float>();
+auto c01 = op.template get_destination_cooperative_tensor<TA, TB, float>();
+auto c02 = op.template get_destination_cooperative_tensor<TA, TB, float>();
+auto c10 = op.template get_destination_cooperative_tensor<TA, TB, float>();
+auto c11 = op.template get_destination_cooperative_tensor<TA, TB, float>();
+auto c12 = op.template get_destination_cooperative_tensor<TA, TB, float>();
+#pragma clang loop unroll(full)
+for (ushort j = 0; j < c00.get_capacity(); ++j) {
+    if (c00.is_valid_element(j)) {
+        c00[j] = 0.0f; c01[j] = 0.0f; c02[j] = 0.0f;
+        c10[j] = 0.0f; c11[j] = 0.0f; c12[j] = 0.0f;
+    }
+}
+#pragma clang loop unroll(disable)
+for (int k = 0; k < K; k += BK) {
+    auto a0 = tA.template slice<BK, 16>(k, 0);
+    auto a1 = tA.template slice<BK, 16>(k, 16);
+    auto b0 = tB.template slice<BK, 32>(k, 0);
+    auto b1 = tB.template slice<BK, 32>(k, 32);
+    auto b2 = tB.template slice<BK, 32>(k, 64);
+    op.run(a0, b0, c00);
+    op.run(a1, b0, c10);
+    op.run(a0, b1, c01);
+    op.run(a1, b1, c11);
+    op.run(a0, b2, c02);
+    op.run(a1, b2, c12);
+}
+const short2 fc = dg::coord(lane);
+auto store_ct = [&](auto& ct, int rr, int cc) __attribute__((always_inline)) {
+    vec<float, 8> lo, hi;
+    #pragma clang loop unroll(full)
+    for (short j = 0; j < 8; ++j) { lo[j] = ct[j]; hi[j] = ct[8 + j]; }
+    dg::store_frag16x32<T, N, true, true>(y, M, rr, cc, fc, lo, hi);
+};
+if (ALIGN_N || c0 + 0 >= start) store_ct(c00, r0 + 0, c0 + 0);
+if (ALIGN_N || c0 + 32 >= start) store_ct(c01, r0 + 0, c0 + 32);
+store_ct(c02, r0 + 0, c0 + 64);
+if (ALIGN_N || c0 + 0 >= start) store_ct(c10, r0 + 16, c0 + 0);
+if (ALIGN_N || c0 + 32 >= start) store_ct(c11, r0 + 16, c0 + 32);
+store_ct(c12, r0 + 16, c0 + 64);
+"""#,
+        header: header, ensureRowContiguous: true)
+
     /// Every active SIMD group owns two complete 16-row fragments.
     /// For a short final column panel, slide the reads left but skip all duplicate stores.
     private static let wideKernel = MLXFast.metalKernel(
@@ -1380,6 +1471,8 @@ dg::store_frag16x32<T, N, ALIGN_M, ALIGN_N>(y, M, r0 + 16, c0, fc, c10, c11);
 
     /// Ends with a newline: MLX appends the kernel signature right after it.
     static let header = #"""
+#include <metal_tensor>
+#include <metal_cooperative_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 namespace dg {
 using namespace metal;
