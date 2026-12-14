@@ -448,6 +448,27 @@ public final class Inkling2DSparkModel: Module {
     private var kNormCtxAll: MLXArray?
     private var shortlistTouchWeights: (head: Inkling2CertifiedHead, weights: Inkling2CertifiedHead.ShortlistQ3)?
 
+    /// One-shot hand-off of the fused final-norm shortlist prep to `markovPlan`, matched by array identity.
+    private final class ShortlistPrepSlot: @unchecked Sendable {
+        private let lock = NSLock()
+        private var slot: (rows: MLXArray, head: Inkling2CertifiedHead, list: MLXArray, xRot: MLXArray, xMeta: MLXArray)?
+
+        func put(rows: MLXArray, head: Inkling2CertifiedHead, list: MLXArray, xRot: MLXArray, xMeta: MLXArray) {
+            lock.lock()
+            slot = (rows, head, list, xRot, xMeta)
+            lock.unlock()
+        }
+
+        func take(rows: MLXArray, head: Inkling2CertifiedHead, list: MLXArray) -> (xRot: MLXArray, xMeta: MLXArray)? {
+            lock.lock()
+            defer { lock.unlock() }
+            guard let s = slot, s.rows === rows, s.head === head, s.list === list else { return nil }
+            slot = nil
+            return (s.xRot, s.xMeta)
+        }
+    }
+    private let shortlistPrepSlot = ShortlistPrepSlot()
+
     /// In-memory quantized linear projection (group_size = 64): `fastKind == 4` (2-step LS affine Q4),
     /// `fastKind == 8` (zero-shuffle symmetric int8), or `fastKind == 0` (MLX affine Q4/Q8).
     struct QuantizedLinearWeights {
@@ -2173,6 +2194,54 @@ public final class Inkling2DSparkModel: Module {
         outputNames: ["normed", "newResidual", "touch"],
         source: slcTouchPrefix + "\n" + addNormSource,
         header: metalHeader)
+
+    /// 0-ULP fused final `addNorm` (`WRITE_SUM = false`) + `prepShortlistFWHT`: after a device+TG barrier
+    /// each 256-thread TG reads back its own bf16 `normed` row and runs the identical prep loop and FWHT.
+    private static let addNormPrepShortlistFWHTKernel = MLXFast.metalKernel(
+        name: "inkling2_dspark_add_norm_prep_shortlist_fwht",
+        inputNames: ["x", "residual", "weight", "wBar"],
+        outputNames: ["normed", "newResidual", "xRot", "xMeta"],
+        source: addNormSource + """
+
+        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+        constexpr uint NI = uint(D / 256);
+        const uint r = threadgroup_position_in_grid.x;
+        const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+        threadgroup float tgRot[D];
+        threadgroup float tgDot[8], tgMax[8], tgInvScale;
+        const device uint4* nx4 = (const device uint4*)normed + base8;
+        const device float4* wb4 = (const device float4*)wBar;
+        float dotWB = 0.0f, localMax = 0.0f;
+        for (uint b = sg; b < NI; b += 8u) {
+            const uint k8 = b * 32u + lane, k0 = k8 * 8u;
+            float4 f0, f1; dsvq_u4_bf16(nx4[k8], f0, f1);
+            dotWB += dot(f0, wb4[k8 * 2u]) + dot(f1, wb4[k8 * 2u + 1u]);
+            const float4 c0 = f0 * dsvq_rsgn4(k0), c1 = f1 * dsvq_rsgn4(k0 + 4u);
+            float v[8] = {c0.x, c0.y, c0.z, c0.w, c1.x, c1.y, c1.z, c1.w};
+            dsvq_fwht256(v, lane);
+            #pragma unroll
+            for (uint j = 0u; j < 8u; ++j) {
+                tgRot[k0 + j] = v[j];
+                localMax = max(localMax, fabs(v[j]));
+            }
+        }
+        dotWB = simd_sum(dotWB);
+        localMax = simd_max(localMax);
+        if (lane == 0u) { tgDot[sg] = dotWB; tgMax[sg] = localMax; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            float dSum = 0.0f, mAll = 0.0f;
+            for (uint s = 0u; s < 8u; ++s) { dSum += tgDot[s]; mAll = max(mAll, tgMax[s]); }
+            xMeta[r * 2u] = (mAll > 0.0f && isfinite(mAll)) ? (mAll * (1.0f / 16.0f)) : 1.0f;
+            xMeta[r * 2u + 1u] = dSum;
+            tgInvScale = (mAll > 0.0f && isfinite(mAll)) ? (16.0f / mAll) : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float invS = tgInvScale;
+        device half* dst = xRot + size_t(r) * uint(D);
+        for (uint k = tid; k < uint(D); k += 256u) dst[k] = half(tgRot[k] * invS);
+        """,
+        header: metalHeader + Inkling2CertifiedHead.dsparkVQHeader)
 
     private static let addNormShortlistTouchKernel = MLXFast.metalKernel(
         name: "inkling2_dspark_add_norm_shortlist_touch",
@@ -5277,6 +5346,10 @@ public final class Inkling2DSparkModel: Module {
     /// Pre-builds the Q3 shortlist SLC-touch PSO (first used by the first speculated round).
     func prewarmShortlistTouch() {
         guard let prepared = shortlistTouchWeights else { return }
+        for r in 1 ... 5 {
+            let z = MLXArray.zeros([1, r, configuration.hiddenSize], dtype: .bfloat16)
+            if let f = addNormPrepShortlist(z, residual: z) { eval(f.normed, f.xRot, f.xMeta) }
+        }
         let dep = MLXArray.zeros([1, 2, 2304], dtype: .bfloat16)
         if Self.fuseAddNormShortlistTouch && Self.fusedKernelsEnabled && dtype == .bfloat16
             && norm.weight.dtype == .bfloat16
@@ -5295,7 +5368,34 @@ public final class Inkling2DSparkModel: Module {
         shortlistTouchWeights = (approx, weights)
     }
 
-    private func finalNorm(_ down: MLXArray, residual: MLXArray) -> MLXArray {
+    /// 0-ULP fused final norm + FWHT shortlist prep (`[rows <= 5, D]`); `nil` when the VQ shortlist is off.
+    private func addNormPrepShortlist(_ down: MLXArray, residual: MLXArray) -> (
+        normed: MLXArray, xRot: MLXArray, xMeta: MLXArray, head: Inkling2CertifiedHead, list: MLXArray
+    )? {
+        let c = configuration
+        guard Self.fusedKernelsEnabled, Self.approxBaseEnabled, let prepared = shortlistTouchWeights,
+            prepared.weights.isVQ225, let wBar = prepared.head.naxWBar,
+            prepared.head.columns == c.hiddenSize,
+            down.dtype == .bfloat16, residual.dtype == .bfloat16, norm.weight.dtype == .bfloat16,
+            dtype == .bfloat16, c.hiddenSize % 256 == 0, c.hiddenSize <= 4096
+        else { return nil }
+        let shape = down.shape, rows = shape.dropLast().reduce(1, *), eb = Int(eps.bitPattern)
+        guard rows >= 1, rows <= 5 else { return nil }
+        let out = Self.runCached(213, rows, c.hiddenSize, eb, 0, [
+            down.reshaped(rows, c.hiddenSize), residual.reshaped(rows, c.hiddenSize), norm.weight, wBar,
+        ]) {
+            Self.addNormPrepShortlistFWHTKernel.prepare(
+                template: [("D", c.hiddenSize), ("EPS_BITS", eb), ("WRITE_SUM", false)],
+                grid: (rows * 256, 1, 1), threadGroup: (256, 1, 1),
+                outputShapes: [[rows, c.hiddenSize], [1], [rows, c.hiddenSize], [rows, 2]],
+                outputDTypes: [.bfloat16, .bfloat16, .float16, .float32])
+        }
+        return (out[0].reshaped(shape), out[2], out[3], prepared.head, prepared.weights.list)
+    }
+
+    private func finalNorm(
+        _ down: MLXArray, residual: MLXArray, fuseShortlistPrep: Bool = false
+    ) -> MLXArray {
         let c = configuration
         if Self.fuseAddNormShortlistTouch, Self.fusedKernelsEnabled, canTouch(down, rows: 2),
             let prepared = shortlistTouchWeights, residual.dtype == .bfloat16,
@@ -5322,6 +5422,17 @@ public final class Inkling2DSparkModel: Module {
                 }
                 return out[0].reshaped(down.shape)
             }
+        }
+        if fuseShortlistPrep, let fused = addNormPrepShortlist(down, residual: residual) {
+            var hidden = fused.normed, xRot = fused.xRot
+            if canTouch(down, rows: 2), let prepared = shortlistTouchWeights {
+                let touch = Inkling2CertifiedHead.touchDSparkShortlist(prepared.weights, after: down)
+                hidden = depends(input: hidden, dependencies: [touch])
+                xRot = depends(input: xRot, dependencies: [touch])
+            }
+            shortlistPrepSlot.put(
+                rows: hidden, head: fused.head, list: fused.list, xRot: xRot, xMeta: fused.xMeta)
+            return hidden
         }
         let hidden = addNorm(down, residual, norm.weight, writeSum: false).0
         guard canTouch(down, rows: 2), let prepared = shortlistTouchWeights else { return hidden }
@@ -5438,7 +5549,8 @@ public final class Inkling2DSparkModel: Module {
         contexts: [(keys: MLXArray, values: MLXArray, startSlot: Int, ctxLen: Int)],
         activeDepth: Int? = nil, devicePositions: MLXArray? = nil,
         contextMetas: [MLXArray]? = nil,
-        preInit: (h: MLXArray, residual: MLXArray)? = nil
+        preInit: (h: MLXArray, residual: MLXArray)? = nil,
+        fuseShortlistPrep: Bool = false
     ) -> MLXArray {
         let c = configuration
         let block = c.blockSize
@@ -5561,7 +5673,8 @@ public final class Inkling2DSparkModel: Module {
             (x, residual) = forwardPostAttentionMLP(
                 layer: index, attended: attended, residual: resCur, dsparkSlcBytes: dsparkSlcBytes)
         }
-        let out = finalNorm(x, residual: residual)
+        let out = finalNorm(
+            x, residual: residual, fuseShortlistPrep: fuseShortlistPrep && trimActive != nil)
         return (trimActive == nil && activeDepth != nil) ? out[0..., 1 ... activeDepth!, 0...] : out
     }
 
@@ -5653,7 +5766,12 @@ public final class Inkling2DSparkModel: Module {
                 if batch * steps <= 5, let prepared = shortlistTouchWeights,
                     prepared.head === approx, prepared.weights.list === shortlist.rows
                 {
-                    listed = approx.dsparkShortlistQ3Logits(flat, weights: prepared.weights)
+                    if let pre = shortlistPrepSlot.take(rows: rows, head: approx, list: shortlist.rows) {
+                        listed = approx.dsparkShortlistVQLogits(
+                            xRot: pre.xRot, xMeta: pre.xMeta, weights: prepared.weights)
+                    } else {
+                        listed = approx.dsparkShortlistQ3Logits(flat, weights: prepared.weights)
+                    }
                 } else {
                     listed = approx.approximateBaseLogits(flat, bits: Self.dsparkBaseBits, rows: shortlist.rows)
                 }

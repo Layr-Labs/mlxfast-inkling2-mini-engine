@@ -1088,7 +1088,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                 }
                 maskRows = model.blockHiddenContiguous(
                     anchor: anchors, position: contiguous.written,
-                    contexts: contiguous.contextSlices(), activeDepth: depth)
+                    contexts: contiguous.contextSlices(), activeDepth: depth, fuseShortlistPrep: true)
             } else {
                 let paged = s.paged!
                 let contexts = paged.rows.map {
@@ -1517,7 +1517,7 @@ extension Inkling2DSparkDrafter: CBv2MTPEarlyProjecting {
                 let rows = model.blockHiddenContiguous(
                     anchor: anchor, position: start + 1, contexts: contexts, activeDepth: depth,
                     devicePositions: fused.position, contextMetas: fused.metas,
-                    preInit: fused.blockInit)
+                    preInit: fused.blockInit, fuseShortlistPrep: true)
                 let ids = finishDraft(rows: rows, markovFeat: fused.markovFeat, seed: fused.seedToken)
                 s.speculation = State.Speculation(
                     verifyDepth: k, blockDepth: depth, startWritten: start, ids: ids,

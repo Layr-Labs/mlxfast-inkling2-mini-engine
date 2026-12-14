@@ -236,13 +236,16 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                 let signed = Self.naxRepackKernel(
                     [pack4d], grid: (padded * (weight.dim(1) / 64), 1, 1), threadGroup: (128, 1, 1),
                     outputShapes: [pack4d.shape], outputDTypes: [.uint32])[0]
-                nax4dPack = signed
-                naxPackedSigned = true
+                toEval.append(contentsOf: [pack4d, signed, rowSc, rn4, wBar])
+                eval(toEval)
+                let useTgLut = Self.chooseCertSg4TgLut(
+                    original: pack4d, signed: signed, rowScale: rowSc, rnorm4: rn4,
+                    wBar: wBar, weight: weight, envelope: envelope)
+                nax4dPack = useTgLut ? pack4d : signed
+                naxPackedSigned = !useTgLut
                 naxSharedInput = false
                 naxCertSg4 = true
-                naxTgLut = false
-                toEval.append(contentsOf: [signed, rowSc, rn4, wBar])
-                eval(toEval)
+                naxTgLut = useTgLut
             } else {
                 toEval.append(contentsOf: [pack4d, rowSc, rn4, wBar])
                 eval(toEval)
@@ -1881,7 +1884,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
     private static let dsparkVQ256B64 =
         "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"
 
-    private static let dsparkVQHeader: String = {
+    static let dsparkVQHeader: String = {
         let raw = Data(base64Encoded: dsparkVQ256B64)!
         let entries = raw.withUnsafeBytes { buf -> String in
             let p = buf.bindMemory(to: UInt64.self)
@@ -2064,24 +2067,31 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         outputNames: ["out"],
         source: """
         constexpr int NI = K / 256;
+        constexpr uint NBLK = uint((N + 3) / 4);
         const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
-        const uint blk = threadgroup_position_in_grid.x * uint(BM) + sg, base = blk * 4u;
-        if (base >= uint(N)) return;
+        const uint blk = (threadgroup_position_in_grid.x * uint(BM) + sg) * 2u;
+        if (blk >= NBLK) return;
+        const bool has1 = (blk + 1u) < NBLK;
         const device uint2* cBlk = ((const device uint2*)codes) + size_t(blk) * (NI * 32u) + lane;
         const device uchar* hBlk = ((const device uchar*)hiBits) + size_t(blk) * (NI * 32u) + lane;
         const device half4* x4 = (const device half4*)xRot;
-        half4 acc[4][R_CONST];
+        half4 acc[8][R_CONST];
         #pragma unroll
-        for (int t = 0; t < 4; ++t) for (int r = 0; r < R_CONST; ++r) acc[t][r] = half4(0.0h);
+        for (int t = 0; t < 8; ++t) for (int r = 0; r < R_CONST; ++r) acc[t][r] = half4(0.0h);
         uint2 cur = cBlk[0];
         uint hb = uint(hBlk[0]);
+        uint2 cur1 = has1 ? cBlk[NI * 32] : uint2(0u);
+        uint hb1 = has1 ? uint(hBlk[NI * 32]) : 0u;
         #pragma clang loop unroll(disable)
         for (int i = 0; i < NI; ++i) {
-            const uint2 nxt = (i + 1 < NI) ? cBlk[(i + 1) * 32] : uint2(0u);
-            const uint nhb = (i + 1 < NI) ? uint(hBlk[(i + 1) * 32]) : 0u;
+            const bool more = (i + 1 < NI);
+            const uint2 nxt = more ? cBlk[(i + 1) * 32] : uint2(0u);
+            const uint nhb = more ? uint(hBlk[(i + 1) * 32]) : 0u;
+            const uint2 nxt1 = (has1 && more) ? cBlk[(NI + i + 1) * 32] : uint2(0u);
+            const uint nhb1 = (has1 && more) ? uint(hBlk[(NI + i + 1) * 32]) : 0u;
             const uint xIdx = uint(i) * 64u + lane * 2u;
-            const uint p0 = cur.x, p1 = cur.y;
-            if constexpr (R_CONST <= 2) {
+            const uint p0 = cur.x, p1 = cur.y, q0 = cur1.x, q1 = cur1.y;
+            if constexpr (R_CONST <= 4) {
                 half4 x0[R_CONST], x1[R_CONST];
                 #pragma unroll
                 for (int r = 0; r < R_CONST; ++r) {
@@ -2097,6 +2107,10 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                 DSVQ_ROW_R(1, ((p0 >> 16) & 255u) | ((hb & 4u) << 6), ((p0 >> 24) & 255u) | ((hb & 8u) << 5))
                 DSVQ_ROW_R(2, (p1 & 255u) | ((hb & 16u) << 4), ((p1 >> 8) & 255u) | ((hb & 32u) << 3))
                 DSVQ_ROW_R(3, ((p1 >> 16) & 255u) | ((hb & 64u) << 2), ((p1 >> 24) & 255u) | ((hb & 128u) << 1))
+                DSVQ_ROW_R(4, (q0 & 255u) | ((hb1 & 1u) << 8), ((q0 >> 8) & 255u) | ((hb1 & 2u) << 7))
+                DSVQ_ROW_R(5, ((q0 >> 16) & 255u) | ((hb1 & 4u) << 6), ((q0 >> 24) & 255u) | ((hb1 & 8u) << 5))
+                DSVQ_ROW_R(6, (q1 & 255u) | ((hb1 & 16u) << 4), ((q1 >> 8) & 255u) | ((hb1 & 32u) << 3))
+                DSVQ_ROW_R(7, ((q1 >> 16) & 255u) | ((hb1 & 64u) << 2), ((q1 >> 24) & 255u) | ((hb1 & 128u) << 1))
                 #undef DSVQ_ROW_R
             } else {
                 #define DSVQ_ROW_S(T, I0, I1) { \
@@ -2112,36 +2126,46 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                 DSVQ_ROW_S(1, ((p0 >> 16) & 255u) | ((hb & 4u) << 6), ((p0 >> 24) & 255u) | ((hb & 8u) << 5))
                 DSVQ_ROW_S(2, (p1 & 255u) | ((hb & 16u) << 4), ((p1 >> 8) & 255u) | ((hb & 32u) << 3))
                 DSVQ_ROW_S(3, ((p1 >> 16) & 255u) | ((hb & 64u) << 2), ((p1 >> 24) & 255u) | ((hb & 128u) << 1))
+                DSVQ_ROW_S(4, (q0 & 255u) | ((hb1 & 1u) << 8), ((q0 >> 8) & 255u) | ((hb1 & 2u) << 7))
+                DSVQ_ROW_S(5, ((q0 >> 16) & 255u) | ((hb1 & 4u) << 6), ((q0 >> 24) & 255u) | ((hb1 & 8u) << 5))
+                DSVQ_ROW_S(6, (q1 & 255u) | ((hb1 & 16u) << 4), ((q1 >> 8) & 255u) | ((hb1 & 32u) << 3))
+                DSVQ_ROW_S(7, ((q1 >> 16) & 255u) | ((hb1 & 64u) << 2), ((q1 >> 24) & 255u) | ((hb1 & 128u) << 1))
                 #undef DSVQ_ROW_S
             }
-            cur = nxt; hb = nhb;
+            cur = nxt; hb = nhb; cur1 = nxt1; hb1 = nhb1;
         }
-        float fAcc[4][R_CONST];
         #pragma unroll
-        for (int t = 0; t < 4; ++t) for (int r = 0; r < R_CONST; ++r) {
-            const half4 a = acc[t][r];
-            fAcc[t][r] = simd_sum(float(a.x + a.y) + float(a.z + a.w));
-        }
-        if (lane == 0u) {
-            const float4 rsc = ((const device float4*)rowScale)[blk];
-            if (base + 3u < uint(N)) {
+        for (int bq = 0; bq < 2; ++bq) {
+            if (bq == 0 || has1) {
+                float fAcc[4][R_CONST];
                 #pragma unroll
-                for (int r = 0; r < R_CONST; ++r) {
-                    const float xSc = xMeta[r * 2], xWB = xMeta[r * 2 + 1];
-                    *((device ushort4*)(out + size_t(r) * N + base)) = ushort4(
-                        as_type<ushort>(static_cast<bfloat16_t>(fma(fAcc[0][r], rsc.x * xSc, xWB))),
-                        as_type<ushort>(static_cast<bfloat16_t>(fma(fAcc[1][r], rsc.y * xSc, xWB))),
-                        as_type<ushort>(static_cast<bfloat16_t>(fma(fAcc[2][r], rsc.z * xSc, xWB))),
-                        as_type<ushort>(static_cast<bfloat16_t>(fma(fAcc[3][r], rsc.w * xSc, xWB))));
+                for (int t = 0; t < 4; ++t) for (int r = 0; r < R_CONST; ++r) {
+                    const half4 a = acc[bq * 4 + t][r];
+                    fAcc[t][r] = simd_sum(float(a.x + a.y) + float(a.z + a.w));
                 }
-            } else {
-                #pragma unroll
-                for (int r = 0; r < R_CONST; ++r) {
-                    const float xSc = xMeta[r * 2], xWB = xMeta[r * 2 + 1];
-                    #pragma unroll
-                    for (int t = 0; t < 4; ++t) if (base + uint(t) < uint(N)) {
-                        out[size_t(r) * N + base + uint(t)] =
-                            static_cast<bfloat16_t>(fma(fAcc[t][r], rsc[t] * xSc, xWB));
+                if (lane == 0u) {
+                    const uint ob = blk + uint(bq), base = ob * 4u;
+                    const float4 rsc = ((const device float4*)rowScale)[ob];
+                    if (base + 3u < uint(N)) {
+                        #pragma unroll
+                        for (int r = 0; r < R_CONST; ++r) {
+                            const float xSc = xMeta[r * 2], xWB = xMeta[r * 2 + 1];
+                            *((device ushort4*)(out + size_t(r) * N + base)) = ushort4(
+                                as_type<ushort>(static_cast<bfloat16_t>(fma(fAcc[0][r], rsc.x * xSc, xWB))),
+                                as_type<ushort>(static_cast<bfloat16_t>(fma(fAcc[1][r], rsc.y * xSc, xWB))),
+                                as_type<ushort>(static_cast<bfloat16_t>(fma(fAcc[2][r], rsc.z * xSc, xWB))),
+                                as_type<ushort>(static_cast<bfloat16_t>(fma(fAcc[3][r], rsc.w * xSc, xWB))));
+                        }
+                    } else {
+                        #pragma unroll
+                        for (int r = 0; r < R_CONST; ++r) {
+                            const float xSc = xMeta[r * 2], xWB = xMeta[r * 2 + 1];
+                            #pragma unroll
+                            for (int t = 0; t < 4; ++t) if (base + uint(t) < uint(N)) {
+                                out[size_t(r) * N + base + uint(t)] =
+                                    static_cast<bfloat16_t>(fma(fAcc[t][r], rsc[t] * xSc, xWB));
+                            }
+                        }
                     }
                 }
             }
@@ -3759,6 +3783,11 @@ if constexpr (USE_SIMT) {
     ink2_nax_s1_commit(ml,bp,lane,lower,meta);
   }
 } else {
+#ifdef INK2_S1_TGLUT
+  threadgroup ulong tgLut4d[256];
+  for (uint i=sgid*32u+lane;i<256u;i+=uint(SG)*32u) tgLut4d[i]=INK2_4D_LUT[i];
+  TGB;
+#endif
   tensor<device half,dextents<int,2>,tensor_inline> tX(const_cast<device half*>(xHalf),dextents<int,2>(K,8));
   constexpr auto desc=matmul2d_descriptor(8,32,64,false,true,true,matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<desc,execution_simdgroup> op; auto wCT=op.get_right_input_cooperative_tensor<half,half,float>();
@@ -3772,9 +3801,15 @@ if constexpr (USE_SIMT) {
     uint4 idx4=rw[lane]; uint2 sgn2=((const device uint2*)(rw+32u))[lane];
     for (uint g=0u;g<nblk;++g) {
       uint4 ni; uint2 ns; if (g+1u<nblk) { const device uint4* nrg=rw+(g+1u)*48u; ni=nrg[lane]; ns=((const device uint2*)(nrg+32u))[lane]; }
+#ifdef INK2_S1_TGLUT
+      #define U4D_CT(W,S,B) { half4 h0,h1,h2,h3; ink2_u4d(tgLut4d,(W),(S),h0,h1,h2,h3); \
+        wCT[(B)+0]=h0.x; wCT[(B)+1]=h0.y; wCT[(B)+2]=h0.z; wCT[(B)+3]=h0.w; wCT[(B)+4]=h1.x; wCT[(B)+5]=h1.y; wCT[(B)+6]=h1.z; wCT[(B)+7]=h1.w; \
+        wCT[(B)+8]=h2.x; wCT[(B)+9]=h2.y; wCT[(B)+10]=h2.z; wCT[(B)+11]=h2.w; wCT[(B)+12]=h3.x; wCT[(B)+13]=h3.y; wCT[(B)+14]=h3.z; wCT[(B)+15]=h3.w; }
+#else
       #define U4D_CT(W,S,B) { half4 h0,h1,h2,h3; ink2_u4d((W),(S),h0,h1,h2,h3); \
         wCT[(B)+0]=h0.x; wCT[(B)+1]=h0.y; wCT[(B)+2]=h0.z; wCT[(B)+3]=h0.w; wCT[(B)+4]=h1.x; wCT[(B)+5]=h1.y; wCT[(B)+6]=h1.z; wCT[(B)+7]=h1.w; \
         wCT[(B)+8]=h2.x; wCT[(B)+9]=h2.y; wCT[(B)+10]=h2.z; wCT[(B)+11]=h2.w; wCT[(B)+12]=h3.x; wCT[(B)+13]=h3.y; wCT[(B)+14]=h3.z; wCT[(B)+15]=h3.w; }
+#endif
       U4D_CT(idx4.x,sgn2.x,0); U4D_CT(idx4.y,sgn2.x>>16u,16); U4D_CT(idx4.z,sgn2.y,32); U4D_CT(idx4.w,sgn2.y>>16u,48);
       #undef U4D_CT
       auto sX=tX.slice<64,8>(int(g*64u),0); op.run(sX,wCT,cT);
@@ -4020,6 +4055,101 @@ dst[lane]=iw;
         return (packed ? signed : original, packed, share, tgLut)
         #else
         return fallback
+        #endif
+    }
+
+    /// Boot-time A/B race for NAX SG4 Stage 1 (`174.9 MB/round`): compares the 32 KB constant signed LUT
+    /// (`naxSignedStage1Kernel` on `signed`) against the 2 KB threadgroup unsigned LUT (`naxTgLutStage1Kernel`
+    /// on `original`), verifying 100% bitwise equality on `hi4`, `meta`, and sorted `rowCand1` before selecting.
+    private static func chooseCertSg4TgLut(
+        original: MLXArray, signed: MLXArray, rowScale: MLXArray, rnorm4: MLXArray,
+        wBar: MLXArray, weight: MLXArray, envelope: Envelope
+    ) -> Bool {
+        if let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_CERT_NAX_TGLUT"]?.lowercased() {
+            if ["0", "false", "off", "no"].contains(raw) { return false }
+            if ["1", "true", "on", "yes"].contains(raw) { return true }
+        }
+        #if os(macOS)
+        let n = weight.dim(0), k = weight.dim(1)
+        let padded = (n + 31) & ~31, stride4 = (n + 3) & ~3
+        guard #available(macOS 26.2, *), naxActive,
+            Device.defaultDevice().deviceType == .gpu, k == 2304, n >= 8192, n <= 262144,
+            original.shape == [padded / 32, k / 64, 192], original.dtype == .uint32,
+            !censusEnabled, ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_STARTUP_TRIAL"] != "0"
+        else { return false }
+        let sg = certNaxSG, r = 3, live = 3, sk = Inkling2Kernels.splitK(k)
+        let blocks = (padded + sg * 32 - 1) / (sg * 32)
+        let lr = MLXArray([Int32(live)])
+        let hidden = MLXRandom.normal([r, k], key: MLXRandom.key(73)).asType(.bfloat16)
+        func makePass(_ kernel: MLXFast.MLXFastKernel) -> MLXFast.MLXFastKernel.Launch {
+            kernel.prepare(
+                template: [
+                    ("K", k), ("N", n), ("USE_SIMT", false), ("RC", min(3, r)),
+                    ("HAS_LIVE_ROWS", true), ("SG", sg), ("COAL_EPI", false), ("RC1_CAP", naxRc1Cap),
+                ],
+                grid: (blocks * sg * 32, 1, 1), threadGroup: (sg * 32, 1, 1),
+                outputShapes: [[r, stride4], [8, 512]], outputDTypes: [.uint16, .uint32])
+        }
+        let stock = makePass(naxSignedStage1Kernel)
+        let candidate = makePass(naxTgLutStage1Kernel)
+        let prep = prepH256SeedNaxKernel.prepare(
+            template: [
+                ("K", k), ("N", n), ("SK", sk), ("HAS_DRAFT", true),
+                ("HAS_LIVE_ROWS", true), ("ALLOW_L2R", draftSeedNaxMode >= 2),
+            ],
+            grid: (8 * 256, 1, 1), threadGroup: (256, 1, 1),
+            outputShapes: [[8, k], [8, 8], [256]], outputDTypes: [.float16, .float32, .uint32])
+        func now() -> UInt64 { DispatchTime.now().uptimeNanoseconds }
+        let start = now()
+        func inBudget() -> Bool { now() - start < 1_500_000_000 }
+        func run(_ alt: Bool, _ draft: MLXArray) -> (ns: Double, bounds: MLXArray, ids: MLXArray, meta: MLXArray) {
+            let t = now()
+            let p = prep([hidden, weight, wBar, envelope.table, envelope.upper, draft, lr, zeroI32])
+            let out = (alt ? candidate : stock)([
+                alt ? original : signed, rowScale, rnorm4, p[0], p[1], envelope.lower, lr, p[2],
+            ])
+            eval(out[0], out[1], p[2])
+            return (Double(now() - t), out[0], out[1], p[2])
+        }
+        let initial = run(false, MLXArray([Int32](repeating: -1, count: r - 1)))
+        let first = initial.meta.asArray(UInt32.self)
+        var guess = [Int32]()
+        for i in 0 ..< r - 1 {
+            let id = first[48 + 2 * i]
+            guard id < UInt32(n) else { return false }
+            guess.append(Int32(id))
+        }
+        let draft = MLXArray(guess)
+        guard inBudget() else { return false }
+        let a = run(false, draft), b = run(true, draft)
+        guard a.bounds[0 ..< live, 0 ..< n].asArray(UInt16.self) == b.bounds[0 ..< live, 0 ..< n].asArray(UInt16.self)
+        else { return false }
+        let ma = a.meta.asArray(UInt32.self), mb = b.meta.asArray(UInt32.self)
+        guard ma[0 ..< 32] == mb[0 ..< 32], ma[40 ..< 116] == mb[40 ..< 116] else { return false }
+        for i in 0 ..< live where ma[40 + i] == 0 {
+            let count = Int(ma[32 + i])
+            guard count <= 512, mb[32 + i] == ma[32 + i] else { return false }
+            if count > 0 {
+                let x = a.ids[i, 0 ..< count].asArray(UInt32.self)
+                let y = b.ids[i, 0 ..< count].asArray(UInt32.self)
+                guard x.sorted() == y.sorted() else { return false }
+            }
+        }
+        var savings = [Double]()
+        for turn in 0 ..< 5 {
+            guard inBudget() else { return false }
+            let reverse = turn % 2 == 1
+            let t0 = run(reverse, draft).ns, t1 = run(!reverse, draft).ns
+            let t2 = run(!reverse, draft).ns, t3 = run(reverse, draft).ns
+            let base = reverse ? t1 + t2 : t0 + t3
+            let trial = reverse ? t0 + t3 : t1 + t2
+            guard base > 0, trial > 0 else { return false }
+            savings.append(1 - trial / base)
+        }
+        let sorted = savings.sorted()
+        return sorted[1] > 0 && sorted[2] > 0.01
+        #else
+        return false
         #endif
     }
 
@@ -4565,10 +4695,10 @@ for (int c=int(tid);c<lr;c+=NT) {
         let numBlks = (vPad32 + s1SG * 32 - 1) / (s1SG * 32)
         let signedPack = naxPackedSigned
         let shareInput = naxSharedInput && r == 3 && hasLR && useSimt
-        let tgLut = naxTgLut && useSimt
+        let tgLut = naxTgLut && (useSimt || useNaxSg4)
         let s1 = Self.launchCache.launch(
             LaunchKey(
-                kind: useNaxSg4 ? 70 : (tgLut ? (shareInput ? 31 : 30) : (shareInput ? (signedPack ? 29 : 28) : (signedPack ? 27 : 21))),
+                kind: useNaxSg4 ? (tgLut ? 71 : 70) : (tgLut ? (shareInput ? 31 : 30) : (shareInput ? (signedPack ? 29 : 28) : (signedPack ? 27 : 21))),
                 a: r, b: columns, c: rows,
                 d: (rc1Cap << 8) | (s1SG << 3) | (coalEpi ? 4 : 0) | (useSimt ? 2 : 0) | (hasLR ? 1 : 0))
         ) {
@@ -5487,25 +5617,33 @@ for (int c=int(tid);c<lr;c+=NT) {
         }([weights.codes3, weights.scales3, down])[0]
     }
 
+    /// VQ-225 shortlist GEMV from prepared `xRot` `[V, K]` half + `xMeta` `[V, 2]` float32
+    /// (two 4-row blocks per simdgroup: grid covers `ceil(ceil(N/4)/2/BM)` TGs).
+    func dsparkShortlistVQLogits(xRot: MLXArray, xMeta: MLXArray, weights q3: ShortlistQ3) -> MLXArray {
+        let v = xRot.dim(0), outCols = q3.list.dim(0)
+        let blks = (outCols + 3) / 4, pairs = (blks + 1) / 2
+        let bm = Self.dsparkQ3BM, groups = (pairs + bm - 1) / bm, threads = 32 * bm
+        return Self.launchCache.launch(
+            LaunchKey(kind: 62, a: v, b: outCols, c: columns, d: bm)
+        ) {
+            Self.dsparkShortlistVQGemvKernel.prepare(
+                template: [("K", columns), ("N", outCols), ("BM", bm), ("R_CONST", v)],
+                grid: (groups * threads, 1, 1), threadGroup: (threads, 1, 1),
+                outputShapes: [[v, outCols]], outputDTypes: [.bfloat16])
+        }([q3.codes3, q3.scales3, q3.rowScale3, xRot, xMeta])[0]
+    }
+
     func dsparkShortlistQ3Logits(_ inputRows: MLXArray, weights q3: ShortlistQ3) -> MLXArray {
         let v = inputRows.dim(0), outCols = q3.list.dim(0)
         let blks = (outCols + 3) / 4
         if q3.isVQ225, let wBar = naxWBar {
-            let bm = Self.dsparkQ3BM, groups = (blks + bm - 1) / bm, threads = 32 * bm
             let prep = Self.launchCache.launch(LaunchKey(kind: 61, a: v, b: columns, c: 0, d: 0)) {
                 Self.prepShortlistFWHTKernel.prepare(
                     template: [("K", columns)],
                     grid: (v * 256, 1, 1), threadGroup: (256, 1, 1),
                     outputShapes: [[v, columns], [v, 2]], outputDTypes: [.float16, .float32])
             }([inputRows, wBar])
-            return Self.launchCache.launch(
-                LaunchKey(kind: 62, a: v, b: outCols, c: columns, d: bm)
-            ) {
-                Self.dsparkShortlistVQGemvKernel.prepare(
-                    template: [("K", columns), ("N", outCols), ("BM", bm), ("R_CONST", v)],
-                    grid: (groups * threads, 1, 1), threadGroup: (threads, 1, 1),
-                    outputShapes: [[v, outCols]], outputDTypes: [.bfloat16])
-            }([q3.codes3, q3.scales3, q3.rowScale3, prep[0], prep[1]])[0]
+            return dsparkShortlistVQLogits(xRot: prep[0], xMeta: prep[1], weights: q3)
         }
         let p2 = Self.dsparkQ3P2Lut
         let bm = Self.dsparkQ3BM, groups = (blks + bm - 1) / bm, threads = 32 * bm

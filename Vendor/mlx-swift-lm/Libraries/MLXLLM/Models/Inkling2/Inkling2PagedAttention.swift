@@ -255,7 +255,11 @@ public enum Inkling2PagedAttention {
         /// `[B, 8]` int32: query start, base, table length, window, scale bits,
         /// the plan's partitions per row and its row count.
         let rowInfo: MLXArray
-        private let siblingFlagAnchor: MLXArray?
+        /// Single-row three-query sibling flag (`[1]` int32), bound as `sibf` by the fused prep kernel.
+        let siblingFlag: MLXArray?
+        private let siblingRowInfo: SiblingRowInfo?
+        /// `rowInfo` with column 7 = the sibling flag, for every pass except `fusedPrep`.
+        var rowInfoWithSibling: MLXArray { siblingRowInfo?.value ?? rowInfo }
         let maxPartitions: Int
         /// Arrival counters and partition states of the fused kernel, shared by
         /// the plan's calls (which run one after another on one stream).
@@ -283,24 +287,22 @@ public enum Inkling2PagedAttention {
                 let mp = Inkling2PagedAttention.partitionCount(
                     row: r0, queries: queries, window: windowTokens)
                 self.maxPartitions = mp
+                let head: [Int32] = [
+                    Int32(r0.queryStart), Int32(r0.base), Int32(r0.tableLength),
+                    Int32(windowTokens), scaleBits, Int32(mp), 1,
+                ]
                 if queries == 3, let sib = siblingFlag {
-                    self.siblingFlagAnchor = sib
-                    let baseInfo = MLXArray(
-                        [
-                            Int32(r0.queryStart), Int32(r0.base), Int32(r0.tableLength),
-                            Int32(windowTokens), scaleBits, Int32(mp), 1,
-                        ], [1, 7])
-                    rowInfo = concatenated([baseInfo, sib.asType(.int32).reshaped(1, 1)], axis: 1)
+                    let flag = sib.asType(.int32)
+                    self.siblingFlag = flag
+                    self.siblingRowInfo = SiblingRowInfo(head: head, flag: flag)
                 } else {
-                    self.siblingFlagAnchor = nil
-                    rowInfo = MLXArray(
-                        [
-                            Int32(r0.queryStart), Int32(r0.base), Int32(r0.tableLength),
-                            Int32(windowTokens), scaleBits, Int32(mp), 1, 0,
-                        ], [1, 8])
+                    self.siblingFlag = nil
+                    self.siblingRowInfo = nil
                 }
+                rowInfo = MLXArray(head + [0], [1, 8])
             } else {
-                self.siblingFlagAnchor = nil
+                self.siblingFlag = nil
+                self.siblingRowInfo = nil
                 var mp = 0
                 for row in rows {
                     let p = Inkling2PagedAttention.partitionCount(
@@ -417,6 +419,28 @@ public enum Inkling2PagedAttention {
             expected *= max(dim, 1)
         }
         return true
+    }
+
+    /// Lazily built `[1, 8]` row metadata with the sibling flag in column 7 (passes other than `fusedPrep`).
+    final class SiblingRowInfo: @unchecked Sendable {
+        private let lock = OSAllocatedUnfairLock()
+        private let head: [Int32]
+        private let flag: MLXArray
+        private var made: MLXArray?
+
+        init(head: [Int32], flag: MLXArray) {
+            self.head = head
+            self.flag = flag
+        }
+
+        var value: MLXArray {
+            lock.withLockUnchecked {
+                if let made { return made }
+                let m = concatenated([MLXArray(head, [1, 7]), flag.asType(.int32).reshaped(1, 1)], axis: 1)
+                made = m
+                return m
+            }
+        }
     }
 
     /// The fused kernel's per-plan device state: zeroed arrival counters (each
@@ -742,7 +766,7 @@ public enum Inkling2PagedAttention {
             args.append(queries); args.append(relativeStates); args.append(proj)
             args.append(sinks); args.append(newKeys); args.append(newValues)
             args.append(contentsOf: storageInputs)
-            args.append(cache.tables); args.append(plan.rowInfo); args.append(cache.writeFence)
+            args.append(cache.tables); args.append(plan.rowInfoWithSibling); args.append(cache.writeFence)
             args.append(counters); args.append(states)
             if variant.rowLimited, let liveRows { args.append(liveRows) }
             let outputs = launch(args, stream: stream)
@@ -763,7 +787,7 @@ public enum Inkling2PagedAttention {
             args.append(queries); args.append(relativeStates); args.append(proj)
             args.append(sinks); args.append(newKeys); args.append(newValues)
             args.append(contentsOf: storageInputs)
-            args.append(cache.tables); args.append(plan.rowInfo); args.append(cache.writeFence)
+            args.append(cache.tables); args.append(plan.rowInfoWithSibling); args.append(cache.writeFence)
             if let fusedGate {
                 args.append(fusedGate)
                 if variant.hasGateLut { args.append(Inkling2StageFusion.sigmoidTable) }
@@ -787,7 +811,7 @@ public enum Inkling2PagedAttention {
             args.append(queries); args.append(relativeStates); args.append(proj)
             args.append(sinks); args.append(newKeys); args.append(newValues)
             args.append(contentsOf: storageInputs)
-            args.append(cache.tables); args.append(plan.rowInfo); args.append(cache.writeFence)
+            args.append(cache.tables); args.append(plan.rowInfoWithSibling); args.append(cache.writeFence)
             if let fusedGate {
                 args.append(fusedGate)
                 if variant.hasGateLut { args.append(Inkling2StageFusion.sigmoidTable) }
@@ -809,7 +833,7 @@ public enum Inkling2PagedAttention {
         }
         let parts = split(
             [queries, relativeStates, proj, newKeys, newValues] + storageInputs + [
-                cache.tables, plan.rowInfo, cache.writeFence,
+                cache.tables, plan.rowInfoWithSibling, cache.writeFence,
             ], stream: stream)
         let merge = launches.launch(
             .init(
@@ -821,7 +845,7 @@ public enum Inkling2PagedAttention {
                 grid: (queryHeads * 32, l, b), threadGroup: (32, 1, 1),
                 outputShapes: [[b, l, queryHeads * headDim]], outputDTypes: [dtype])
         }
-        let output = merge([parts[0], plan.rowInfo, sinks], stream: stream)
+        let output = merge([parts[0], plan.rowInfoWithSibling, sinks], stream: stream)
         return Output(output: output[0], writeFence: parts[1])
     }
 
@@ -920,7 +944,7 @@ public enum Inkling2PagedAttention {
             }
             let common =
                 [queries, relativeStates, proj, newKeys, newValues] + inputs + [
-                    cache.tables, plan.rowInfo, fence, bucket.items, bucket.ranges,
+                    cache.tables, plan.rowInfoWithSibling, fence, bucket.items, bucket.ranges,
                 ]
             if let partials {
                 fence = launch(common + [partials], stream: stream)[0]
@@ -940,7 +964,7 @@ public enum Inkling2PagedAttention {
                 grid: (queryHeads * 32, l, b), threadGroup: (32, 1, 1),
                 outputShapes: [[b, l, queryHeads * headDim]], outputDTypes: [dtype])
         }
-        let output = merge([partials!, plan.rowInfo, sinks, fence], stream: stream)
+        let output = merge([partials!, plan.rowInfoWithSibling, sinks, fence], stream: stream)
         return Output(output: output[0], writeFence: fence)
     }
 
@@ -1046,6 +1070,7 @@ public enum Inkling2PagedAttention {
         args.append(cache.tables); args.append(plan.rowInfo); args.append(cache.writeFence)
         args.append(counters); args.append(states)
         if rowLimited, let liveRows { args.append(liveRows) }
+        args.append(plan.siblingFlag ?? Inkling2SiblingVerify.zero)
         let outputs = launch(args, stream: stream)
         return FusedPrepOutput(
             output: outputs[0], convState: outputs[2], writeFence: outputs[1],
@@ -1423,7 +1448,7 @@ public enum Inkling2PagedAttention {
                 case .fusedPrep:
                     let binding = storageBinding(variant.storageBindings, mapped: false)
                     let pageInputs = binding.names.filter { $0 != "segoff" }
-                    let extra = ["counters", "work"] + (variant.rowLimited ? ["liveRows"] : [])
+                    let extra = ["counters", "work"] + (variant.rowLimited ? ["liveRows"] : []) + ["sibf"]
                     made = MLXFast.metalKernel(
                         name: name,
                         inputNames: ["proj", "prod", "qs", "rsc", "kw", "vw", "convPrev", "prm"]
