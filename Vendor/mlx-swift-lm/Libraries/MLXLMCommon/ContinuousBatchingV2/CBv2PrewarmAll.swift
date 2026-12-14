@@ -7,6 +7,9 @@ public enum CBv2PrewarmAll {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_PREWARM_ALL"]?.lowercased()
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
     }()
+    public static let inkling2ExtraEnabled = enabled
+        && ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_WARM_EXTRA"] != "0"
+
     /// Prompt lengths whose row-templated first-round kernels are pre-built.
     public static let promptRows: [Int] = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_PREWARM_PROMPT_ROWS"] ?? "512"
