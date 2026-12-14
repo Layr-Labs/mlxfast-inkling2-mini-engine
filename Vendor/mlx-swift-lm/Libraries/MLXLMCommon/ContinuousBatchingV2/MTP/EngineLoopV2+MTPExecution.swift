@@ -801,7 +801,7 @@ extension EngineLoopV2 {
     static let mtpLookupSpecMode: Int = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_SPEC"]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        return raw.flatMap(Int.init).map { (0 ... 2).contains($0) ? $0 : 0 } ?? 2
+        return raw.flatMap(Int.init).map { (0 ... 2).contains($0) ? $0 : 0 } ?? 1
     }()
     static var mtpLookupSpecEnabled: Bool { mtpLookupSpecMode > 0 }
 
@@ -844,7 +844,7 @@ extension EngineLoopV2 {
         let raw =
             ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_EXTEND_K"].flatMap(Int.init)
             ?? ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_MAX_K"].flatMap(Int.init)
-            ?? 3
+            ?? 6
         guard raw > 0 else { return 0 }
         return min(raw, min(7, CBv2PagedSpeculation.maxSpeculativeSpan - 1))
     }()
@@ -1390,7 +1390,7 @@ extension EngineLoopV2 {
             rowLimit = nil
         }
         let siblingFlag: MLXArray?
-        if batch == 1, k == 2, !lookupHit, mtp.config.acceptance == .exact,
+        if batch == 1, (k == 2 || k == 3), !lookupHit, mtp.config.acceptance == .exact,
             logitDiagnostic == nil, verifyRows[0].rec.request.sampling.topLogprobs == 0,
             verifyRows[0].rec.request.tokenConstraint == nil,
             verifyRows[0].rec.request.sampling.temperature < LogitsPipelineV2.greedyEpsilon,
@@ -1566,7 +1566,7 @@ extension EngineLoopV2 {
                         greedy: Array(repeating: true, count: width),
                         temperature: nil, noise: nil)
                 }()
-                let siblingFlag: MLXArray? = (pass == 1 && depth == 2 && supportsSibling) ? sibZero : nil
+                let siblingFlag: MLXArray? = (pass == 1 && (depth == 2 || depth == 3) && supportsSibling) ? sibZero : nil
                 let output = CBv2MTPSiblingVerifyFlag.$current.withValue(siblingFlag.map { .init($0) }) {
                     CBv2MTPVerificationRowLimit.$current.withValue(rowLimit.map { .init($0) }) {
                         CBv2CertifiedTokenRequest.$current.withValue(certified) {
