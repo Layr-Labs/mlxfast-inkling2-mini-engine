@@ -965,7 +965,7 @@ final class CBv2MTPRoundDriver {
             && config.maxSpeculativeBatch == 1 && config.acceptance == .exact
             && config.verificationMode == .rectangularExact
             && usesRequestStatefulDrafter && drafter is any CBv2MTPExternalDraftBypassing
-            && EngineLoopV2.mtpLookupExtendK <= 3
+            && EngineLoopV2.mtpLookupExtendK < CBv2PagedSpeculation.maxSpeculativeSpan
     }
 
     private static func burstDepth(_ run: Int) -> Int {
@@ -1025,15 +1025,34 @@ final class CBv2MTPRoundDriver {
             verificationLimit: verificationLimit)
     }
 
+    private static let burstKeepOnLastMiss: Bool =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_BURST_KEEP_LAST_MISS"] != "0"
+
     func observeFastAdaptiveAcceptance(
         id: CBv2RequestID,
         draftedDepth: Int,
         acceptedDepth: Int,
-        endedByTruncation: Bool
+        endedByTruncation: Bool,
+        lookupRound: Bool = false
     ) {
         guard usesFastAdaptiveDepth else { return }
         var state = fastAdaptiveStates[id] ?? CBv2MTPFastAdaptiveRequestState()
         if usesBurstDepth {
+            if lookupRound {
+                // PromptSAM lookup outcomes say nothing about DSpark's streak.
+                // Adopt the depth the post-lookup draft was already launched at
+                // so it is reused instead of discarded for a synchronous re-draft.
+                state.burstPlan = Self.burstDepth(state.burstRun)
+                fastAdaptiveStates[id] = state
+                return
+            }
+            if Self.burstKeepOnLastMiss, !endedByTruncation, draftedDepth == 3, acceptedDepth == 2 {
+                // Both d0 and d1 accepted and only d2 missed: keep k=3 so we
+                // reuse the already in-flight depth-3 draft without dropping to k=2.
+                state.burstPlan = 3
+                fastAdaptiveStates[id] = state
+                return
+            }
             // The next draft is already in flight. On a miss consume only
             // its first two proposals. Never add a row the draft did not make.
             let full = !endedByTruncation && draftedDepth >= 2 && acceptedDepth == draftedDepth
