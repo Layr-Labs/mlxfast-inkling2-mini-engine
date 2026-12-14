@@ -3040,8 +3040,8 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
 
         return gateUpGridLock.withLock {
             let baseline: GateUpTraversal = regNaxConfig(up: false).gridXY ? .columnsFirst : .tilesFirst
-            var nvRep: (Bank, RegNaxBank, MLXArray)?
-            var mxRep: (Bank, RegNaxBank, MLXArray)?
+            var nvReps = [(Bank, RegNaxBank, MLXArray)]()
+            var mxReps = [(Bank, RegNaxBank, MLXArray)]()
             for layer in model.model.layers {
                 let mlp = layer.mlp
                 guard let q = mlp.experts.down as? Inkling2QuantizedExpertBank,
@@ -3049,14 +3049,14 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                     mlp.router.topK == 8, let pack = regNaxLookup(q.weight), !pack.isW13
                 else { continue }
                 let caps = constants.caps(mlp.gateSoftcap, mlp.upSoftcap)
-                if q.format == .nvfp4, nvRep == nil, Inkling2PrefillOpt.preDnColBandNV < 0 {
-                    nvRep = (bank, pack, caps)
-                } else if q.format == .mxfp8, mxRep == nil, Inkling2PrefillOpt.preDnColBandMX < 0 {
-                    mxRep = (bank, pack, caps)
+                if q.format == .nvfp4, nvReps.count < 4, Inkling2PrefillOpt.preDnColBandNV < 0 {
+                    nvReps.append((bank, pack, caps))
+                } else if q.format == .mxfp8, mxReps.count < 4, Inkling2PrefillOpt.preDnColBandMX < 0 {
+                    mxReps.append((bank, pack, caps))
                 }
-                if nvRep != nil && mxRep != nil { break }
+                if nvReps.count >= 4 && mxReps.count >= 4 { break }
             }
-            guard nvRep != nil || mxRep != nil else { return (nil, nil) }
+            guard !nvReps.isEmpty || !mxReps.isEmpty else { return (nil, nil) }
 
             let pairs = 512 * 8
             let xDn = MLXRandom.normal([pairs + 64, 1152], key: MLXRandom.key(73)).asType(.bfloat16)
@@ -3066,34 +3066,49 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
             ]
             eval(xDn)
 
-            func tuneOne(
-                _ rep: (Bank, RegNaxBank, MLXArray), candidates: [GateUpTraversal], tag: String
+            func tuneChain(
+                _ reps: [(Bank, RegNaxBank, MLXArray)], candidates: [GateUpTraversal], tag: String
             ) -> GateUpTraversal {
-                let (bank, pack, caps) = rep
-                let dnSpec = downBKSpec(for: bank)
-                func project(_ sample: DownGridSample, _ traversal: GateUpTraversal) -> MLXArray {
-                    runRegNaxOne(xDn, tiles: sample.tiles, order: sample.order, bank: bank, pack: pack,
+                func projectOne(
+                    _ rep: (Bank, RegNaxBank, MLXArray), _ input: MLXArray,
+                    _ sample: DownGridSample, _ traversal: GateUpTraversal
+                ) -> MLXArray {
+                    let (bank, pack, caps) = rep
+                    let dnSpec = downBKSpec(for: bank)
+                    return runRegNaxOne(input, tiles: sample.tiles, order: sample.order, bank: bank, pack: pack,
                         topK: 8, pairs: sample.pairs, maxTiles: sample.maximumTiles, up: false, table: false,
                         gatherBK: dnSpec.bk, useACT: dnSpec.useACT, traversalOverride: traversal, caps: caps)
+                }
+                func projectChain(_ sample: DownGridSample, _ traversal: GateUpTraversal) -> MLXArray {
+                    var cur = xDn
+                    for rep in reps {
+                        let out = projectOne(rep, cur, sample, traversal)
+                        cur = out[0..., 0 ..< 1152]
+                    }
+                    return cur
                 }
                 var best = baseline
                 var bestScore = 1.0
                 // Lock GPU clock before timing candidate 0 so early candidates see P0 frequency.
-                for _ in 0 ..< 3 { eval(project(samples[0], baseline)) }
+                for _ in 0 ..< 3 { eval(projectChain(samples[0], baseline)) }
                 for cand in candidates where cand != baseline {
                     var sumMed = 0.0
                     var allGood = true
                     for sample in samples {
-                        let orig = project(sample, baseline), trial = project(sample, cand)
-                        eval(orig, trial)
-                        guard orig.shape == [sample.pairs, bank.outputs], trial.shape == orig.shape,
-                            all(isFinite(orig)).item(Bool.self),
-                            all(orig.view(dtype: .uint16) .== trial.view(dtype: .uint16)).item(Bool.self)
-                        else { allGood = false; break }
+                        for rep in reps {
+                            let orig = projectOne(rep, xDn, sample, baseline)
+                            let trial = projectOne(rep, xDn, sample, cand)
+                            eval(orig, trial)
+                            guard orig.shape == [sample.pairs, rep.0.outputs], trial.shape == orig.shape,
+                                all(isFinite(orig)).item(Bool.self),
+                                all(orig.view(dtype: .uint16) .== trial.view(dtype: .uint16)).item(Bool.self)
+                            else { allGood = false; break }
+                        }
+                        guard allGood else { break }
                         func elapsed(_ tr: GateUpTraversal) -> Double {
-                            let outs = (0 ..< 3).map { _ in project(sample, tr) }
+                            let chainOut = projectChain(sample, tr)
                             let t0 = DispatchTime.now().uptimeNanoseconds
-                            eval(outs)
+                            eval(chainOut)
                             return Double(DispatchTime.now().uptimeNanoseconds - t0)
                         }
                         var ratios = [Double]()
@@ -3107,9 +3122,9 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                         ratios.sort()
                         let med = (ratios[3] + ratios[4]) * 0.5
                         if Inkling2PrefillOpt.preDnTuneLog {
-                            fputs("[moe-dn-tune] \(tag) cand=\(cand) med=\(String(format: "%.4f", med)) p75=\(String(format: "%.4f", ratios[5]))\n", stderr)
+                            fputs("[moe-dn-tune] \(tag) cand=\(cand) med=\(String(format: "%.4f", med)) p62=\(String(format: "%.4f", ratios[4])) p75=\(String(format: "%.4f", ratios[5]))\n", stderr)
                         }
-                        guard ratios[5] < 1.0 && med <= 0.985 else { allGood = false; break }
+                        guard ratios[4] < 1.0 && med <= 0.995 else { allGood = false; break }
                         sumMed += med
                     }
                     if allGood {
@@ -3127,8 +3142,8 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                 return best
             }
 
-            let nvSel = nvRep.map { tuneOne($0, candidates: [.colBand3, .colBand6, .colBand2, .colBand9, .tilesFirst], tag: "nvfp4") }
-            let mxSel = mxRep.map { tuneOne($0, candidates: [.colBand3, .colBand2, .colBand6, .colBand9, .tilesFirst], tag: "mxfp8") }
+            let nvSel = nvReps.isEmpty ? nil : tuneChain(nvReps, candidates: [.colBand3, .colBand6, .colBand2, .colBand9, .tilesFirst], tag: "nvfp4")
+            let mxSel = mxReps.isEmpty ? nil : tuneChain(mxReps, candidates: [.colBand3, .colBand2, .colBand6, .colBand9, .tilesFirst], tag: "mxfp8")
 
             for layer in model.model.layers {
                 guard let q = layer.mlp.experts.down as? Inkling2QuantizedExpertBank,

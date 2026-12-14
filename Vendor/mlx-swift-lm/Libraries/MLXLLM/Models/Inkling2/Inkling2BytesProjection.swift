@@ -2763,6 +2763,9 @@ public enum Inkling2BytesProjection {
             return true
         }
 
+        static let testAllowSmallTables =
+            ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_TABLE_TEST_ALLOW_SMALL"] == "1"
+
         // Even idle multi-GB tables hurt residency on 64 GiB machines. Leave
         // space for the builder, paged KV, prompt workspaces and the engine.
         static func hasRoom(bytes: Int, largestBuffer: Int) -> Bool {
@@ -2771,10 +2774,15 @@ public enum Inkling2BytesProjection {
             let recommended = Int(clamping: gpu.maxRecommendedWorkingSetSize)
             let after = Memory.activeMemory + bytes
             // Match EngineV2's upper bound on the initial wired set.
-            let wire = min(64 << 30, Int(Double(recommended) * 0.80))
-            return gpu.architecture.hasSuffix("17s") && gpu.memorySize >= (96 << 30)
+            let wire = min(72 << 30, Int(Double(recommended) * 0.80))
+            if gpu.architecture.hasSuffix("17s") && gpu.memorySize >= (96 << 30)
                 && gpu.maxBufferSize >= largestBuffer && after <= wire
                 && after + (16 << 30) <= min(recommended, Memory.memoryLimit)
+            {
+                return true
+            }
+            return testAllowSmallTables && gpu.maxBufferSize >= largestBuffer
+                && bytes <= (256 << 20) && after <= Int(Double(recommended) * 0.80)
         }
     }
 

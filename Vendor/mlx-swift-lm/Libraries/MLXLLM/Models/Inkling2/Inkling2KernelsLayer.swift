@@ -35,6 +35,15 @@ extension Inkling2Kernels {
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_GATE_TAIL_COALESCED"] != "0"
     /// Threadgroup size of the fused `gate_tail_flat` kernel (`NN = 3`: 256 -> 54 TGs vs 108 TGs at 128).
     static let gateTailFlatThreads = 256
+    /// Visit-aware MoE expert SLC touch mode (`DARKBLOOM_INKLING2_MOE_SLC_MODE`):
+    /// `0`: disabled (`NO_MOE_SLC`), `1`: cross-pass only 1-wave non-blocking,
+    /// `2` (default): cross-pass only 2-wave non-blocking, `3`: legacy `ff3ebdaa05`.
+    static let expertMoESlcMode: Int = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MOE_SLC_MODE"],
+            let v = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines)), (0 ... 3).contains(v)
+        else { return 2 }
+        return v
+    }()
 
     fileprivate final class LayerConstants: @unchecked Sendable {
         private let lock = NSLock()
@@ -4362,6 +4371,59 @@ extension Inkling2Kernels {
         }
         private var prevExpertIdsBySlot: [Int: ExpertIdRecord] = [:]
         private var lastExpertIds: ExpertIdRecord?
+        private var cachedExpertBindings: PreparedExpertBindings?
+        private var cachedOProjBank: Inkling2BytesRows?
+        private var cachedOProjWeight: MLXArray?
+        private var cachedQkvPreTileShared: MLXArray?
+        private var cachedQkvPreTileDistinct: MLXArray?
+        private var cachedQkvPreTileAttemptedShared = false
+        private var cachedQkvPreTileAttemptedDistinct = false
+
+        func expertBindings() -> PreparedExpertBindings {
+            slcLock.withLock {
+                if let b = cachedExpertBindings, b.matches(gateUp: gateUp, down: downBank) {
+                    return b
+                }
+                let built = Inkling2Kernels.prepareExpertBindings(gateUp: gateUp, down: downBank)
+                cachedExpertBindings = built
+                return built
+            }
+        }
+
+        func resolvedOProjBank(
+            rows: Int, k: Int, products: MLXArray, offset: Int, weight: MLXArray,
+            convState: MLXArray, convWeight: MLXArray, hidden: MLXArray, tokens: Int
+        ) -> Inkling2BytesRows? {
+            slcLock.withLock {
+                if let b = cachedOProjBank, cachedOProjWeight === weight { return b }
+                let built = Inkling2BytesProjection.oProjPostAttnConvBank(
+                    rows: rows, k: k, products: products, offset: offset, weight: weight,
+                    convState: convState, convWeight: convWeight, hidden: hidden, tokens: tokens)
+                if let built {
+                    cachedOProjBank = built
+                    cachedOProjWeight = weight
+                }
+                return built
+            }
+        }
+
+        func resolvedQkvPreTile(distinct: Bool, segments: [Segment]) -> MLXArray? {
+            slcLock.withLock {
+                if distinct {
+                    if cachedQkvPreTileAttemptedDistinct { return cachedQkvPreTileDistinct }
+                    let t = Inkling2BytesProjection.cachedPreTile(segments.map(\.weight))
+                    cachedQkvPreTileDistinct = t
+                    cachedQkvPreTileAttemptedDistinct = true
+                    return t
+                } else {
+                    if cachedQkvPreTileAttemptedShared { return cachedQkvPreTileShared }
+                    let t = Inkling2BytesProjection.cachedPreTile(segments.map(\.weight))
+                    cachedQkvPreTileShared = t
+                    cachedQkvPreTileAttemptedShared = true
+                    return t
+                }
+            }
+        }
 
         func predictedExpertIds(slot: Int, preferPrevPass: Bool) -> (ids: MLXArray, liveRows: MLXArray)? {
             slcLock.withLock {
@@ -4595,7 +4657,7 @@ extension Inkling2Kernels {
             let inputs = distinct ? [plane(viaScale, 0), plane(viaScale, 1), plane(viaScale, 2)] : [plane(viaScale, 0)]
             guard let projSpec else { preconditionFailure("Inkling2 fused layer: projection shapes changed after the check") }
             let qkvSlcDep = qkvTouch.flatMap { touch in
-                Inkling2BytesProjection.cachedPreTile(projSpec.segments.map(\.weight)).flatMap {
+                prep.resolvedQkvPreTile(distinct: distinct, segments: projSpec.segments).flatMap {
                     Inkling2BytesProjection.slcTouch($0, byteCount: touch.bytes, orderDep: touch.orderDep)
                 }
             }
@@ -4662,7 +4724,7 @@ extension Inkling2Kernels {
         // Pregate only when the fused oProj below is certain to take it (same predicate).
         let cachedOProjBank = (engine != nil && Inkling2Diagnostics.section == nil
             && convKernel == 4 && dtype == .bfloat16)
-            ? Inkling2BytesProjection.oProjPostAttnConvBank(
+            ? prep.resolvedOProjBank(
                 rows: rows, k: heads * headDim, products: products, offset: prep.go,
                 weight: attention.outputProjection.weight, convState: postAttnPrevEarly,
                 convWeight: prep.postAttnConvFlat, hidden: flat, tokens: l)
@@ -4753,8 +4815,15 @@ extension Inkling2Kernels {
             }
             : nil
         var moeSlcDep: MLXArray? = nil
-        let moeSlcActive = rows >= 2 && rows <= 4 && Inkling2Diagnostics.section == nil
+        // `DARKBLOOM_INKLING2_MOE_SLC_MODE`:
+        // - `0`: disable `slcTouchExpertsRanked` (avoids stale prev-round reads & early-touch stall).
+        // - `1`: cross-pass only (`msg != nil`), 1 wave 0..1024 KB, non-blocking on `rowMixDown`.
+        // - `2` (default): cross-pass only (`msg != nil`), 2 waves, non-blocking on `rowMixDown`.
+        // - `3`: legacy `ff3ebdaa05` schedule.
+        let moeSlcMode = Self.expertMoESlcMode
+        let moeSlcActive = moeSlcMode > 0 && rows >= 2 && rows <= 4 && Inkling2Diagnostics.section == nil
             && Inkling2BytesProjection.slcMoeExp > 0
+        let moeRecordIds = moeSlcActive && (moeSlcMode == 3 || msg == nil || mlpGate != nil)
         if engine != nil, Inkling2Diagnostics.section == nil, convKernel == 4,
             let fusedPost = Inkling2BytesProjection.oProjPostAttnConv(
                 attended: flatAtt,
@@ -4777,7 +4846,8 @@ extension Inkling2Kernels {
         {
             residual = fusedPost.residual
             postAttnState = fusedPost.convState
-            let prediction = moeSlcActive
+            let emitMoeTouch = moeSlcActive && (moeSlcMode == 3 || msg != nil)
+            let prediction = emitMoeTouch
                 ? prep.predictedExpertIds(slot: slot, preferPrevPass: msg != nil) : nil
             let moeTouchW: MLXArray
             if prediction != nil && prep.gateUp.format == .mxfp8 && (expertMoeR2Opt & 4) != 0
@@ -4797,13 +4867,12 @@ extension Inkling2Kernels {
             }
             let waves = (b == 1 && ((rows == 3 && canPackPlan) || rows == 4) && mlpGate != nil && msg != nil
                 && prep.gateUp.format == .nvfp4 && moeTouchW.nbytes == 128 * 2304 * 1152)
-                ? Inkling2BytesProjection.expertTouchWaves : 1
-            if waves == 1 { moeSlcDep = touch(residual, 0, 1024) }
+                ? (moeSlcMode == 1 ? 1 : Inkling2BytesProjection.expertTouchWaves) : 1
+            if waves == 1 && emitMoeTouch { moeSlcDep = touch(residual, 0, 1024) }
             if let mlpGate, let msg {
-                // Depends aliases the original input. The next kernel binds only
-                // that buffer. The touch and the mix both read the residual.
-                let early = waves > 1 ? touch(residual, 0, 768) : nil
-                let mixInput = early.map { depends(input: residual, dependencies: [$0]) } ?? residual
+                // Modes 1/2 never stall `rowMixDown` behind `early`.
+                let early = (waves > 1 && emitMoeTouch) ? touch(residual, 0, 768) : nil
+                let mixInput = (moeSlcMode == 3 ? early.map { depends(input: residual, dependencies: [$0]) } : nil) ?? residual
                 let postDown = rowMixDown(
                     partial: mixInput, convolved: nil, blocks: mlpBlocks, queries: prep.mlpQueryFP32, norms: prep.mlpNorms,
                     gates: [mlpGate], messages: msg, msg0: 3, eps: mlpEps, dtype: dtype, rows: rows, hidden: h,
@@ -4813,10 +4882,8 @@ extension Inkling2Kernels {
                     gates: true, messages: msg, msg0: 3, eps: mlpEps, dtype: dtype, rows: rows, hidden: h,
                     epsParams: prep.mlpEpsParams, launchCache: lc)
                 let hg = postDown?[0] ?? post[1]
-                let middle = waves == 3 ? touch(hg, 768, 384) : nil
-                let gateInput = middle.map { depends(input: hg, dependencies: [$0]) } ?? hg
-                // The last span retains the existing direct dependency into gate/up.
-                // Its predecessor has already crossed a mix or gate buffer barrier.
+                let middle = (waves == 3 && emitMoeTouch) ? touch(hg, 768, 384) : nil
+                let gateInput = (moeSlcMode == 3 ? middle.map { depends(input: hg, dependencies: [$0]) } : nil) ?? hg
                 if let early {
                     moeSlcDep = touch(middle ?? early, middle == nil ? 768 : 1152, 768)
                 }
@@ -4984,7 +5051,7 @@ extension Inkling2Kernels {
                 sibling: (l == 3 || l == 4 ? Inkling2SiblingVerify.current : nil) ?? Inkling2SiblingVerify.zero,
                 rows: l, writeRT: writeRT, referenceRounding: referenceRounding)
             : nil
-        if moeSlcActive {
+        if moeRecordIds {
             let curLiveRows = liveRowsScalar(allowSkip: true)
             prep.recordExpertIds(indices, liveRows: curLiveRows, slot: slot)
         }
@@ -4993,7 +5060,7 @@ extension Inkling2Kernels {
                 mlpInput, indices: indices, gateUp: prep.gateUp, down: prep.downBank,
                 gateCap: layer.mlp.gateSoftcap, upCap: layer.mlp.upSoftcap,
                 skipDeadZero: postMLPGated && Inkling2Diagnostics.section == nil,
-                slcDep: moeSlcDep, launchCache: lc)
+                slcDep: moeSlcDep, prepared: prep.expertBindings(), launchCache: lc)
         })
         else { preconditionFailure("Inkling2 fused layer: experts not covered") }
 
