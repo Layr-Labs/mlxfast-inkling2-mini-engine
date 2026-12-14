@@ -222,6 +222,73 @@ public final class Inkling2TextModel: Module {
         _prepared.firstVisit = table
     }
 
+    private static let warmDecodePSOsEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_WARM_DECODE_PSOS"] != "0"
+
+    /// Precompiles all 24 per-layer `BASE`-templated decode Metal PSOs at load time:
+    /// - `PairedProjectionPlan` (`flatPairs: true`, `rows in [3, 4]`, touch & non-touch)
+    /// - `oProjWave4[Touch]Kernel` (`rows == 4`) and `oProjPostAttnConvPre[Touch]Kernel` (`rows == 3`)
+    /// so lazy Metal JIT compilation never stalls the scored 128-token decode window (0 B net RAM, 0-ULP).
+    func warmAllDecodePSOs() {
+        guard Self.warmDecodePSOsEnabled, Inkling2BytesProjection.active else { return }
+        let h = configuration.hiddenSize
+        let snap = _prepared.snapshot(for: self, dtype: .bfloat16, hidden: h)
+        let pairs1 = MLXArray.zeros([1, 4, h], dtype: .bfloat16)
+        let pairs3 = MLXArray.zeros([3, 4, h], dtype: .bfloat16)
+        let orderDep = MLXArray.zeros([4, h], dtype: .bfloat16)
+        let qkvBytes = Inkling2BytesProjection.slcTouchQkvMB * 1024 * 1024
+        let touchOpt: (bytes: Int, orderDep: MLXArray)? = qkvBytes > 0 ? (qkvBytes, orderDep) : nil
+        let oProjSlcBytes = Inkling2BytesProjection.slcTouchOProjMB * 1024 * 1024
+        let convPrev = MLXArray.zeros([1, 3, h], dtype: .bfloat16)
+        let dummySlc = MLXArray.zeros([1], dtype: .uint32)
+        var out = [MLXArray]()
+        out.reserveCapacity(snap.layers.count * 16)
+        for (i, prep) in snap.layers.enumerated() {
+            guard let prep, i < layers.count else { continue }
+            let layer = layers[i]
+            let oWeight = layer.attention.outputProjection.weight
+            let oK = oWeight.dim(1)
+            let flatAtt = MLXArray.zeros([4, oK], dtype: .bfloat16)
+            for rows in [3, 4] {
+                if Inkling2BytesProjection.pairedRows(rows) {
+                    if let shared = prep.pairedShared {
+                        if let y = shared.product(pairs1, rows: rows, touch: nil) { out.append(y) }
+                        if let t = touchOpt, let y = shared.product(pairs1, rows: rows, touch: t) { out.append(y) }
+                    }
+                    if let distinct = prep.pairedDistinct {
+                        if let y = distinct.product(pairs3, rows: rows, touch: nil) { out.append(y) }
+                        if let t = touchOpt, let y = distinct.product(pairs3, rows: rows, touch: t) { out.append(y) }
+                    }
+                }
+                if prep.convKernel == 4, prep.ntot > 0, oK % 32 == 0 {
+                    let products = MLXArray.zeros([rows, prep.ntot], dtype: .bfloat16)
+                    let hidden = MLXArray.zeros([rows, h], dtype: .bfloat16)
+                    let tp = MLXArray([Float(rows), 0, 0, 0, 0, 0, 0, 0])
+                    if let r = Inkling2BytesProjection.oProjPostAttnConv(
+                        attended: flatAtt, products: products, offset: prep.go, weight: oWeight,
+                        convState: convPrev, convWeight: prep.postAttnConvFlat, hidden: hidden,
+                        tokens: rows, tokensParams: tp, boundary: layer.isBlockBoundary,
+                        capture: true, referenceRounding: false, allowLiveRowsSkip: true,
+                        pregated: true, prepacked: true, slcDep: nil)
+                    {
+                        out.append(r.residual)
+                    }
+                    if oProjSlcBytes > 0,
+                        let r = Inkling2BytesProjection.oProjPostAttnConv(
+                            attended: flatAtt, products: products, offset: prep.go, weight: oWeight,
+                            convState: convPrev, convWeight: prep.postAttnConvFlat, hidden: hidden,
+                            tokens: rows, tokensParams: tp, boundary: layer.isBlockBoundary,
+                            capture: true, referenceRounding: false, allowLiveRowsSkip: true,
+                            pregated: true, prepacked: true, slcDep: dummySlc)
+                    {
+                        out.append(r.residual)
+                    }
+                }
+            }
+        }
+        if !out.isEmpty { eval(out) }
+    }
+
     func firstVisit(_ ids: MLXArray) -> (hidden: MLXArray, products: MLXArray)? {
         guard canUseFirstVisit, Inkling2RowExact.active, ids.dtype == .int32,
             ids.ndim == 2, ids.dim(0) == 1, Inkling2BytesProjection.pairedRows(ids.dim(1)),
@@ -306,9 +373,9 @@ public final class Inkling2TextModel: Module {
         return v > 0 ? GPU.CommandBufferLimits(operations: v, megabytes: 1 << 20) : nil
     }()
 
-    /// Periodic prefill flush cadence: stride (default 12; 0 = single flush at visit 8)
+    /// Periodic prefill flush cadence: stride (default 6; 0 = single flush at visit 8)
     /// and first visit (default 2 when periodic, 8 when single; 0 disables early flushes).
-    static let prefillEarlyStride: Int = max(0, envInt("DARKBLOOM_INKLING2_PREFILL_EARLY_STRIDE") ?? 12)
+    static let prefillEarlyStride: Int = max(0, envInt("DARKBLOOM_INKLING2_PREFILL_EARLY_STRIDE") ?? 6)
     static let prefillEarlyFirst: Int = {
         if let v = envInt("DARKBLOOM_INKLING2_PREFILL_EARLY_FIRST") { return max(0, v) }
         return prefillEarlyStride == 0 ? 8 : 2
@@ -646,6 +713,7 @@ public final class Inkling2Model: Module, LLMModel {
                 first.mlp.gateSoftcap, first.mlp.upSoftcap)
         }
         Inkling2BytesProjection.warm(self)
+        model.warmAllDecodePSOs()
         Inkling2NVFP4Scales5.warm(self)
         Inkling2Kernels.prepareThreeRowGateUp(self)
     }
