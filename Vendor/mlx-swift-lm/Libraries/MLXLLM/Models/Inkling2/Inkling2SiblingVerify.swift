@@ -1,7 +1,10 @@
-// Wave 3A: Adaptive W=3 LoopSeer Root-Fork sibling verification carrier.
-// Propagates a device-resident `[1]` int32 flag (`0` = linear [carry, d0, d1],
-// `1` = sibling root-fork [carry, d0_top1, d0_top2]) through target attention
-// and short-convolution kernels with zero host sync and zero extra PSOs.
+// Wave 3A: Adaptive LoopSeer Root-Fork sibling verification carrier.
+// Propagates a device-resident `[1]` int32 flag through target attention and
+// short-convolution kernels with zero host sync and zero extra PSOs:
+// - W=3 (k=2): `0` = linear [carry, d0, d1], `1` = sibling [carry, d0_top1, d0_top2].
+// - W=4 (k=3): `0` = linear [carry, d0, d1, d2], `1` = sibling [carry, d0_top1, d1, d0_top2].
+// The sibling is always the last row: logical position qstart + 1, attending the keys
+// up to qstart and its own key; its short-conv state is the one after the carry row.
 import Foundation
 import MLX
 import MLXLMCommon
@@ -34,6 +37,30 @@ public enum Inkling2SiblingVerify {
         }
         return 0.28
     }()
+
+    /// Root fork for three-draft rounds (`DARKBLOOM_INKLING2_SIBLING_K3`, default on with
+    /// `enabled`): the last draft slot takes `d0_top2` when that beats the linear `d2` row.
+    public static let k3Enabled: Bool = {
+        guard enabled else { return false }
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SIBLING_K3"]?.lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+
+    private static func floatEnv(_ name: String, _ fallback: Float) -> Float {
+        guard let raw = ProcessInfo.processInfo.environment[name], let v = Float(raw), v.isFinite
+        else { return fallback }
+        return v
+    }
+
+    /// Minimum `p(d0_top2)` for the three-draft fork (`DARKBLOOM_INKLING2_SIBLING_K3_MIN_P`).
+    public static let k3MinSecondProb: Float = floatEnv("DARKBLOOM_INKLING2_SIBLING_K3_MIN_P", 0.10)
+
+    /// Minimum `p(d0_top2)` to upgrade `rowCount = 3 -> 4` with the fork when `RowSkip` would
+    /// drop the `d2` row (`DARKBLOOM_INKLING2_SIBLING_K3_UPGRADE_T3`; capped at `threshold3`).
+    public static let k3UpgradeThreshold: Float = floatEnv("DARKBLOOM_INKLING2_SIBLING_K3_UPGRADE_T3", 0.16)
+
+    /// Fork when `p(d0_top2) * ratio > p(d0) p(d1) p(d2)` (`DARKBLOOM_INKLING2_SIBLING_K3_RATIO`).
+    public static let k3Ratio: Float = floatEnv("DARKBLOOM_INKLING2_SIBLING_K3_RATIO", 1.0)
 
     /// Zero-overhead device-only `p1`-gated fork-vs-chain mode (`DARKBLOOM_INKLING2_P1_FORK=0..3`, default `1`):
     /// - `0`: exact baseline (`T=1.0, FB=1.0, minP=0.15, upT=0.28`, gate off)

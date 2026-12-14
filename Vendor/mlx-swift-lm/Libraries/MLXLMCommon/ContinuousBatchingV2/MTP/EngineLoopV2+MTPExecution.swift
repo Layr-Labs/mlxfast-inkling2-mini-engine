@@ -1389,8 +1389,10 @@ extension EngineLoopV2 {
         } else {
             rowLimit = nil
         }
+        // Root-fork sibling verification: W=3 (k = 2) and W=4 (k = 3). The drafter only
+        // returns a flag for the depth it drafted the sibling at (and its own kill-switches).
         let siblingFlag: MLXArray?
-        if batch == 1, k == 2, !lookupHit, mtp.config.acceptance == .exact,
+        if batch == 1, (k == 2 || k == 3), !lookupHit, mtp.config.acceptance == .exact,
             logitDiagnostic == nil, verifyRows[0].rec.request.sampling.topLogprobs == 0,
             verifyRows[0].rec.request.tokenConstraint == nil,
             verifyRows[0].rec.request.sampling.temperature < LogitsPipelineV2.greedyEpsilon,
@@ -1551,7 +1553,7 @@ extension EngineLoopV2 {
                 (depth == 2 || depth == 3 || depth == 4) ? Self.mtpLookupRowLimit : nil
             let sibZero = MLXArray([Int32(0)])
             // Two passes warm both router workspace slots (1 then 0), both empty and non-empty
-            // KV paged-attention paths, and both non-sibling and sibling-flag W=3 kernels.
+            // KV paged-attention paths, and both non-sibling and sibling-flag W=3/W=4 kernels.
             for pass in 0 ..< 2 {
                 guard let ev = try? recState.bind() else { break }
                 let savedOffsets = storageRows.map(\.absoluteOffset)
@@ -1566,7 +1568,8 @@ extension EngineLoopV2 {
                         greedy: Array(repeating: true, count: width),
                         temperature: nil, noise: nil)
                 }()
-                let siblingFlag: MLXArray? = (pass == 1 && depth == 2 && supportsSibling) ? sibZero : nil
+                let siblingFlag: MLXArray? =
+                    (pass == 1 && (depth == 2 || depth == 3) && supportsSibling) ? sibZero : nil
                 let output = CBv2MTPSiblingVerifyFlag.$current.withValue(siblingFlag.map { .init($0) }) {
                     CBv2MTPVerificationRowLimit.$current.withValue(rowLimit.map { .init($0) }) {
                         CBv2CertifiedTokenRequest.$current.withValue(certified) {
