@@ -2395,10 +2395,43 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
                     const int te = ea; ea = eb; eb = te;
                 }
             }
+
+            template <int ROWS, int TOPK>
+            inline int ink2_fr_word(uint expert, uint m0, uint cnt, uint pairWidth) {
+                uint mm = m0;
+                const uint p0 = ctz(mm); mm &= mm - 1u;
+                if constexpr (ROWS == 4) {
+                    // W4: 7-bit expert | 3-bit count | 4 x 5-bit pair (p0 pads) | 2-bit DT16 width - 1.
+                    const uint p1 = (mm != 0u) ? ctz(mm) : p0; mm &= mm - 1u;
+                    const uint p2 = (mm != 0u) ? ctz(mm) : p0; mm &= mm - 1u;
+                    const uint p3 = (mm != 0u) ? ctz(mm) : p0;
+                    return int(expert | (uint(cnt) << 7u) | (p0 << 10u) | (p1 << 15u)
+                        | (p2 << 20u) | (p3 << 25u) | ((pairWidth - 1u) << 30u));
+                } else {
+                    constexpr bool sharedWidth = ROWS == 3 && TOPK == 8;
+                    const uint pad = sharedWidth ? p0 : 0u;
+                    const uint p1 = (mm != 0u) ? ctz(mm) : pad; mm &= mm - 1u;
+                    const uint p2 = (mm != 0u) ? ctz(mm) : pad;
+                    return int(expert | (uint(cnt) << 7u) | (p0 << 9u) | (p1 << 14u)
+                        | (p2 << 19u) | (sharedWidth ? (pairWidth << 24u) : 0u));
+                }
+            }
+
+            inline uint ink2_fr_vote(bool predicate) {
+                return uint(simd_vote::vote_t(simd_ballot(predicate)));
+            }
             """
 
+    // One threadgroup per output block computes scores. Only the elected
+    // group needs an expert plan. Select the variant once per process.
+    private static let routerPairBallot =
+        ProcessInfo.processInfo.environment["INK2_ROUTER_PAIR_BALLOT"] != "0"
+
     private static let fusedRouterPrefetchDecl = """
-        if (tid < E) {
+        constexpr bool PAIR_BALLOT = \(routerPairBallot ? "true" : "false")
+            && PACK_PLAN && DESC_ITEMS && E == 128 && TOPK == 8
+            && (ROWS == 3 || ROWS == 4) && ITEMS == PAIRS;
+        if (!PAIR_BALLOT && tid < E) {
             atomic_store_explicit(&mlo[tid], 0u, memory_order_relaxed);
             if constexpr (PAIRS > 32) atomic_store_explicit(&mhi[tid], 0u, memory_order_relaxed);
         }
@@ -2500,7 +2533,13 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
                     indices[row * TOPK + lane] = uint(myWin);
                     const int pair = row * TOPK + ascRank;
                     weights[pair] = myPk / total * rparams[0];
-                    atomic_fetch_or_explicit(&mlo[myWin], 1u << uint(pair), memory_order_relaxed);
+                    if constexpr (PAIR_BALLOT) {
+                        // All split sums have been consumed before the device
+                        // arrival barrier. Each sorted pair has one writer.
+                        mma_buf[pair] = float(myWin);
+                    } else {
+                        atomic_fetch_or_explicit(&mlo[myWin], 1u << uint(pair), memory_order_relaxed);
+                    }
                 }
             } else if (lane < TOPK) {
                 indices[row * TOPK + lane] = uint(myWin);
@@ -2517,6 +2556,44 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
             indices[sgi * TOPK + lane] = 0u; weights[sgi * TOPK + lane] = 0.0f;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        if constexpr (PAIR_BALLOT) {
+            // The score order in indices and the normalized weights are final.
+            // One SIMD group sees all live pairs, in ascending ID order per row.
+            if (sgi != 0) return;
+            const uint activePairs = uint(lr * TOPK);
+            const bool valid = uint(lane) < activePairs;
+            const uint expert = valid ? uint(mma_buf[lane]) : 0u;
+            uint hits = 0xffffffffu >> (32u - activePairs);
+            uint lower = 0u;
+            // Process low bits first. A higher differing bit overrides the
+            // previous comparison. Equal bits preserve it. Exclude dead lanes
+            // from hits, and intersect lower with leaders before counting.
+            #pragma unroll
+            for (uint bit = 0; bit < 7u; ++bit) {
+                const bool set = ((expert >> bit) & 1u) != 0u;
+                const uint ones = ink2_fr_vote(set);
+                hits &= set ? ones : ~ones;
+                lower = set ? (lower | ~ones) : (lower & ~ones);
+            }
+            const uint count = popcount(hits);
+            const bool leader = valid && uint(lane) == ctz(hits);
+            const uint allIDs = ink2_fr_vote(leader);
+            const uint ge2 = ink2_fr_vote(leader && count >= 2u);
+            const uint ge3 = ink2_fr_vote(leader && count >= 3u);
+            const uint ge4 = ROWS == 4 ? ink2_fr_vote(leader && count == 4u) : 0u;
+            if (leader) {
+                // First all larger groups, then smaller IDs of this size.
+                const uint before = count == 1u ? ge2 : count == 2u ? ge3 : count == 3u ? ge4 : 0u;
+                const uint atLeast = count == 1u ? allIDs : count == 2u ? ge2 : count == 3u ? ge3 : ge4;
+                const uint slot = popcount(before | (lower & atLeast));
+                const uint left = slot & ~1u;
+                const uint width = left < popcount(ge4) ? 4u : left < popcount(ge3) ? 3u
+                    : left < popcount(ge2) ? 2u : 1u;
+                items[slot] = ink2_fr_word<ROWS, TOPK>(expert, hits, count, width);
+            }
+            if (lane < ITEMS && uint(lane) >= popcount(allIDs)) items[lane] = 0;
+            return;
+        }
         const uint m0 = tid < E ? atomic_load_explicit(&mlo[tid], memory_order_relaxed) : 0u;
         const uint m1 = (!PACK_PLAN && PAIRS > 32 && tid < E) ? atomic_load_explicit(&mhi[tid], memory_order_relaxed) : 0u;
         const int cnt = int(popcount(m0)) + ((!PACK_PLAN && PAIRS > 32) ? int(popcount(m1)) : 0);
@@ -2573,23 +2650,7 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
         if constexpr (PACK_PLAN) {
             (void)order;
             if (tid < E && cnt > 0) {
-                uint mm = m0;
-                const uint p0 = ctz(mm); mm &= mm - 1u;
-                if constexpr (ROWS == 4) {
-                    // W4: 7-bit expert | 3-bit count | 4 x 5-bit pair (p0 pads) | 2-bit DT16 width - 1.
-                    const uint p1 = (mm != 0u) ? ctz(mm) : p0; mm &= mm - 1u;
-                    const uint p2 = (mm != 0u) ? ctz(mm) : p0; mm &= mm - 1u;
-                    const uint p3 = (mm != 0u) ? ctz(mm) : p0;
-                    items[i_off] = int(uint(tid) | (uint(cnt) << 7u) | (p0 << 10u) | (p1 << 15u)
-                        | (p2 << 20u) | (p3 << 25u) | ((pairWidth - 1u) << 30u));
-                } else {
-                    constexpr bool sharedWidth = ROWS == 3 && TOPK == 8;
-                    const uint pad = sharedWidth ? p0 : 0u;
-                    const uint p1 = (mm != 0u) ? ctz(mm) : pad; mm &= mm - 1u;
-                    const uint p2 = (mm != 0u) ? ctz(mm) : pad;
-                    items[i_off] = int(uint(tid) | (uint(cnt) << 7u) | (p0 << 9u) | (p1 << 14u)
-                        | (p2 << 19u) | (sharedWidth ? (pairWidth << 24u) : 0u));
-                }
+                items[i_off] = ink2_fr_word<ROWS, TOPK>(uint(tid), m0, uint(cnt), pairWidth);
             }
             for (int row = nitems + tid; row < ITEMS; row += NT) {
                 items[row] = 0;
