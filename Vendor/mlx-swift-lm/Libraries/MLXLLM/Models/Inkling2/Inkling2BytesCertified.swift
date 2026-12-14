@@ -34,6 +34,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
     private let naxSharedInput: Bool
     private let naxCertSg4: Bool
     private let naxTgLut: Bool
+    private let naxAntipodal: Bool
     let naxRowScale: MLXArray?
     let naxRnorm4: MLXArray?
     let naxWBar: MLXArray?
@@ -228,8 +229,6 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         if let cwb = codes4WarpBlk, let swb = scales4WarpBlk { toEval.append(cwb); toEval.append(swb) }
         if buildNax {
             let (pack4d, rowSc, rn4, wBar) = Self.buildNaxH256Index(weight)
-            naxRowScale = rowSc
-            naxRnorm4 = rn4
             naxWBar = wBar
             if Self.certNaxSg4Enabled {
                 let padded = (weight.dim(0) + 31) & ~31
@@ -242,11 +241,31 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                 let tgLut = Self.chooseNaxSg4TgLut(
                     original: pack4d, signed: signed, rowScale: rowSc, rnorm4: rn4,
                     wBar: wBar, weight: weight, envelope: envelope)
-                nax4dPack = tgLut ? pack4d : signed
-                naxPackedSigned = !tgLut
-                naxSharedInput = false
-                naxCertSg4 = true
-                naxTgLut = tgLut
+                let incPack = tgLut ? pack4d : signed
+                if let ap = Self.chooseNaxAntipodal(
+                    incumbentPack: incPack, incumbentSigned: !tgLut, incumbentTgLut: tgLut,
+                    incumbentRowScale: rowSc, incumbentRnorm4: rn4,
+                    wBar: wBar, weight: weight, envelope: envelope,
+                    codes4: codes4, scales4: scales4, rowMeta4: rowMeta4)
+                {
+                    nax4dPack = ap.pack
+                    naxRowScale = ap.rowScale
+                    naxRnorm4 = ap.rnorm4
+                    naxPackedSigned = false
+                    naxSharedInput = false
+                    naxCertSg4 = true
+                    naxTgLut = false
+                    naxAntipodal = true
+                } else {
+                    nax4dPack = incPack
+                    naxRowScale = rowSc
+                    naxRnorm4 = rn4
+                    naxPackedSigned = !tgLut
+                    naxSharedInput = false
+                    naxCertSg4 = true
+                    naxTgLut = tgLut
+                    naxAntipodal = false
+                }
             } else {
                 toEval.append(contentsOf: [pack4d, rowSc, rn4, wBar])
                 eval(toEval)
@@ -254,10 +273,13 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                     original: pack4d, rowScale: rowSc, rnorm4: rn4,
                     wBar: wBar, weight: weight, envelope: envelope)
                 nax4dPack = selected.0
+                naxRowScale = rowSc
+                naxRnorm4 = rn4
                 naxPackedSigned = selected.1
                 naxSharedInput = selected.2
                 naxTgLut = selected.3
                 naxCertSg4 = false
+                naxAntipodal = false
             }
             warmNaxGreedy()
         } else {
@@ -266,6 +288,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             naxSharedInput = false
             naxCertSg4 = false
             naxTgLut = false
+            naxAntipodal = false
             naxRowScale = nil
             naxRnorm4 = nil
             naxWBar = nil
@@ -2085,12 +2108,15 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             const uint nhb = (i + 1 < NI) ? uint(hBlk[(i + 1) * 32]) : 0u;
             const uint xIdx = uint(i) * 64u + lane * 2u;
             const uint p0 = cur.x, p1 = cur.y;
-            if constexpr (R_CONST <= 2) {
+            if constexpr (R_CONST <= 3) {
                 half4 x0[R_CONST], x1[R_CONST];
+                const device uint4* x8 = (const device uint4*)xRot;
+                const uint x8Idx = uint(i) * 32u + lane;
                 #pragma unroll
                 for (int r = 0; r < R_CONST; ++r) {
-                    x0[r] = x4[size_t(r) * (K / 4) + xIdx];
-                    x1[r] = x4[size_t(r) * (K / 4) + xIdx + 1u];
+                    const uint4 xp = x8[size_t(r) * (K / 8) + x8Idx];
+                    x0[r] = as_type<half4>(xp.xy);
+                    x1[r] = as_type<half4>(xp.zw);
                 }
                 #define DSVQ_ROW_R(T, I0, I1) { \
                     const half4 w0 = as_type<half4>(INK2_DSVQ[(I0)]); \
@@ -2249,7 +2275,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                 w0 & 0xFFFFFFu, w1 & 0xFFFFFFu, w2 & 0xFFFFFFu,
                 (w0 >> 24) | ((w1 >> 16) & 0xFF00u) | ((w2 >> 8) & 0xFF0000u)
             };
-            if constexpr (R_CONST <= 2) {
+            if constexpr (R_CONST <= 3) {
                 half4 x0[R_CONST], x1[R_CONST];
                 #pragma unroll
                 for (int r = 0; r < R_CONST; r++) ink2_u4_f16(x4[size_t(r) * CW + idx], x0[r], x1[r]);
@@ -3873,6 +3899,178 @@ if constexpr (USE_SIMT) {
         outputNames: ["hi4", "rowCand1"],
         source: nax4dStage1Body, header: makeNaxHeader(naxTgLutDecoder, naxTgLut: true), mutableInputs: ["meta"])
 
+    /// `2.25 bpw` Antipodal 4D-VQ LUT + decoder for `greedyNax` Stage 1 (`130.3 MB`, `-25%` Stage 1 DRAM).
+    private static let naxAntipodalHeader: String = {
+        let raw = Data(base64Encoded: dsparkVQ256B64)!
+        let entries = raw.withUnsafeBytes { buf -> String in
+            let p = buf.bindMemory(to: UInt64.self)
+            precondition(p.count == 256)
+            return (0 ..< 256).map { String(format: "0x%016llxull", p[$0]) }.joined(separator: ",")
+        }
+        return naxH256Header + """
+        static constant ulong INK2_AP256_LUT[256] = { \(entries) };
+        IA void ink2_u4d_ap(threadgroup const ulong* lut, uint W, uint S4,
+            thread half4& h0, thread half4& h1, thread half4& h2, thread half4& h3) {
+            const uchar4 ib = as_type<uchar4>(W);
+            h0 = as_type<half4>(lut[ib.x] ^ ((S4 & 1u) ? 0x8000800080008000ull : 0ull));
+            h1 = as_type<half4>(lut[ib.y] ^ ((S4 & 2u) ? 0x8000800080008000ull : 0ull));
+            h2 = as_type<half4>(lut[ib.z] ^ ((S4 & 4u) ? 0x8000800080008000ull : 0ull));
+            h3 = as_type<half4>(lut[ib.w] ^ ((S4 & 8u) ? 0x8000800080008000ull : 0ull));
+        }
+        """ + "\n"
+    }()
+
+    /// Builds `2.25 bpw` Antipodal 4D-VQ `[numN32, nblk, 144]` uint32 (`36 uint4` = 576 B per `32x64` block)
+    /// + exact `rowScale` + certified per-quarter `rnorm4` (`0-ULP` sound).
+    private static let naxBuildH256AntipodalKernel = MLXFast.metalKernel(
+        name: "inkling2_certified_nax_build_h256_ap225",
+        inputNames: ["w", "wBar", "wbQNorm"],
+        outputNames: ["pack4d", "rowScale", "rnorm4"],
+        source: """
+const uint n32=threadgroup_position_in_grid.x, tid=thread_index_in_threadgroup, sg=simdgroup_index_in_threadgroup, lane=thread_index_in_simdgroup, row0=n32*32u;
+constexpr uint nb256=uint(K)>>8u, nblk=uint(K)>>6u, qSize=nblk>>2u;
+constexpr auto desc=matmul2d_descriptor(8,32,64,false,true,true,matmul2d_descriptor::mode::multiply_accumulate);
+matmul2d<desc,execution_simdgroup> op; auto wCT=op.get_right_input_cooperative_tensor<half,half,float>();
+threadgroup half4 tgLut[256]; threadgroup float tgN2[256], tgAcc[32][12];
+threadgroup uchar tgI[32][64], tgS[32][64]; threadgroup half tgSc[32]; threadgroup uint tgBad[32];
+{ half4 l0=as_type<half4>(INK2_AP256_LUT[tid]), l1=as_type<half4>(INK2_AP256_LUT[tid+128u]);
+  tgLut[tid]=l0; tgN2[tid]=0.5f*dot(float4(l0),float4(l0)); tgLut[tid+128u]=l1; tgN2[tid+128u]=0.5f*dot(float4(l1),float4(l1));
+  for (uint i=tid;i<384u;i+=128u) tgAcc[i/12u][i%12u]=0.0f; }
+TGB;
+const device float4* wb4=(const device float4*)wBar;
+for (uint rr=0u;rr<8u;++rr) {
+  uint rLoc=sg*8u+rr, myR=row0+rLoc; float ss=0.0f; uint bad=0u;
+  if (myR<uint(N)) {
+    const device uint4* rw4=(const device uint4*)(w+ulong(myR)*uint(K));
+    for (uint b=0u;b<nb256;++b) {
+      uint k8=b*32u+lane; float4 f0,f1; ink2_u4_bf16(rw4[k8],f0,f1);
+      if (any(isnan(f0))||any(isinf(f0))||any(isnan(f1))||any(isinf(f1))) bad=1u;
+      float4 d0=f0-wb4[k8*2u], d1=f1-wb4[k8*2u+1u]; ss+=dot(d0,d0)+dot(d1,d1);
+    }
+    ss=simd_sum(ss); bad=simd_or(bad);
+  }
+  if (lane==0u) {
+    tgBad[rLoc]=bad;
+    if (myR<uint(N)&&bad==0u&&ss>0.0f&&isfinite(ss)) { half h=half(max(sqrt(ss/float(K)),1e-6f)); tgSc[rLoc]=(float(h)>0.0f&&isfinite(float(h)))?h:0.0h; }
+    else tgSc[rLoc]=0.0h;
+  }
+}
+TGB;
+device uint4* dstBase=(device uint4*)pack4d+ulong(n32)*(ulong(nblk)*36ul);
+for (uint b=0u;b<nb256;++b) {
+  uint k8=b*32u+lane, k0=k8*8u; float4 wb0=wb4[k8*2u], wb1=wb4[k8*2u+1u], rs0=ink2_rsgn4(k0), rs1=ink2_rsgn4(k0+4u);
+  for (uint rr=0u;rr<8u;++rr) {
+    uint rLoc=sg*8u+rr, myR=row0+rLoc;
+    if (myR<uint(N)&&tgBad[rLoc]==0u) {
+      float4 f0,f1; ink2_u4_bf16(((const device uint4*)(w+ulong(myR)*uint(K)))[k8],f0,f1);
+      float4 c0=(f0-wb0)*rs0, c1=(f1-wb1)*rs1;
+      float v[8]={c0.x,c0.y,c0.z,c0.w,c1.x,c1.y,c1.z,c1.w}; ink2_fwht256(v,lane);
+      float sc=float(tgSc[rLoc]), inv=(sc>0.0f)?(1.0f/sc):0.0f, r2=0.0f, q2=0.0f, w2=0.0f;
+      #pragma unroll
+      for (uint p=0u;p<2u;++p) {
+        float4 vf(v[p*4u],v[p*4u+1u],v[p*4u+2u],v[p*4u+3u]);
+        float4 sf=vf*inv; uint bc=0u; uchar sb=0u; float bs=-INFINITY;
+        if (sc>0.0f) for (uint ci=0u;ci<256u;++ci) {
+          float dp=dot(sf,float4(tgLut[ci]));
+          float s4=fabs(dp)-tgN2[ci];
+          if (s4>bs) { bs=s4; bc=ci; sb=(dp<0.0f)?1u:0u; }
+        }
+        tgI[rLoc][lane*2u+p]=uchar(bc); tgS[rLoc][lane*2u+p]=sb;
+        float4 qf=float4(as_type<half4>(as_type<ulong>(tgLut[bc])^(sb?0x8000800080008000ull:0ull)))*sc, df=vf-qf;
+        r2+=dot(df,df); q2+=dot(qf,qf); w2+=dot(vf,vf);
+      }
+      r2=ink2_sum8(r2); q2=ink2_sum8(q2); w2=ink2_sum8(w2);
+      for (uint sub=0u;sub<4u;++sub) {
+        float rs=simd_shuffle(r2,ushort(sub*8u)), qs=simd_shuffle(q2,ushort(sub*8u)), ws=simd_shuffle(w2,ushort(sub*8u));
+        if (lane==0u) { uint qtr=min(3u,(b*4u+sub)/qSize); tgAcc[rLoc][qtr*3u]+=rs; tgAcc[rLoc][qtr*3u+1u]+=qs; tgAcc[rLoc][qtr*3u+2u]+=ws; }
+      }
+    } else { tgI[rLoc][lane*2u]=0u; tgI[rLoc][lane*2u+1u]=0u; tgS[rLoc][lane*2u]=0u; tgS[rLoc][lane*2u+1u]=0u; }
+  }
+  TGB;
+  uint g=b*4u+sg, idxW[4]={0,0,0,0}, sgn16=0u;
+  #pragma unroll
+  for (ushort p=0u;p<16u;++p) {
+    auto ix=wCT.get_multidimensional_index(ushort(p*4u));
+    uint rn=uint(ix[1]), k4=sg*16u+(uint(ix[0])>>2u);
+    idxW[p>>2u]|=uint(tgI[rn][k4])<<((p&3u)*8u);
+    sgn16|=uint(tgS[rn][k4]&1u)<<p;
+  }
+  device uint4* dstG=dstBase+g*36u;
+  dstG[lane]=uint4(idxW[0],idxW[1],idxW[2],idxW[3]);
+  ((device ushort*)(dstG+32u))[lane]=ushort(sgn16);
+  TGB;
+}
+if (tid<32u) {
+  uint myR=row0+tid; bool ok=myR<uint(N), bad=!ok||(tgBad[tid]!=0u);
+  rowScale[myR]=bad?0.0h:tgSc[tid]; device half4* rnOut=(device half4*)rnorm4;
+  if (!ok) rnOut[myR]=half4(0.0h);
+  else if (bad) rnOut[myR]=half4(as_type<half>(ushort(0x7C00u)));
+  else { half4 o; for (uint q=0u;q<4u;++q) o[q]=ink2_f16c((sqrt(tgAcc[tid][q*3u])+4e-4f*(sqrt(tgAcc[tid][q*3u+1u])+sqrt(tgAcc[tid][q*3u+2u])+wbQNorm[q]))*1.005f+1e-5f); rnOut[myR]=o; }
+}
+""", header: naxAntipodalHeader)
+
+    /// 4-SG NAX Stage-1 on `2.25 bpw` Antipodal 4D-VQ (`36 uint4` = 576 B/block, 2 KB TG LUT).
+    private static let naxSg4AntipodalStage1Kernel = MLXFast.metalKernel(
+        name: "inkling2_certified_nax_4d_stage1_ap225",
+        inputNames: ["pack4d", "rowScale", "rnorm4", "xHalf", "xMeta", "lower", "liveRows", "meta"],
+        outputNames: ["hi4", "rowCand1"],
+        source: """
+const uint blk=threadgroup_position_in_grid.x, sgid=simdgroup_index_in_threadgroup, lane=thread_index_in_simdgroup;
+const int R_raw=int(meta[64u]), lr=HAS_LIVE_ROWS?min(max(liveRows[0],1),R_raw):R_raw;
+constexpr uint nblk=uint(K)>>6u, vPad32=(uint(N)+31u)&~31u, totalN32=vPad32>>5u, nStride=(uint(N)+3u)&~3u;
+const uint n32=blk*uint(SG)+sgid, row0=n32*32u;
+const device half4* rn4=(const device half4*)rnorm4;
+threadgroup ulong tgLutN[256];
+for (uint i=sgid*32u+lane;i<256u;i+=uint(SG)*32u) tgLutN[i]=INK2_AP256_LUT[i];
+TGB;
+tensor<device half,dextents<int,2>,tensor_inline> tX(const_cast<device half*>(xHalf),dextents<int,2>(K,8));
+constexpr auto desc=matmul2d_descriptor(8,32,64,false,true,true,matmul2d_descriptor::mode::multiply_accumulate);
+matmul2d<desc,execution_simdgroup> op; auto wCT=op.get_right_input_cooperative_tensor<half,half,float>();
+auto cT=op.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(tX)>,metal::remove_addrspace_t<decltype(wCT)>,float>();
+const auto c0=cT.get_multidimensional_index(ushort(0));
+const uint myM=uint(c0[1]), myN0=uint(c0[0]), myN1=uint(cT.get_multidimensional_index(ushort(8))[0]);
+const bool mValid=int(myM)<lr; uint bestLb=0u; ulong bestPair=0ull;
+if (n32<totalN32) {
+  for (ushort i=0;i<cT.get_capacity();++i) if (cT.is_valid_element(i)) cT[i]=0.0f;
+  const device uint4* rw=(const device uint4*)pack4d+ulong(n32)*(ulong(nblk)*36ul);
+  uint4 idx4=rw[lane]; uint sgn=uint(((const device ushort*)(rw+32u))[lane]);
+  for (uint g=0u;g<nblk;++g) {
+    uint4 ni; uint ns=0u;
+    if (g+1u<nblk) { const device uint4* nrg=rw+(g+1u)*36u; ni=nrg[lane]; ns=uint(((const device ushort*)(nrg+32u))[lane]); }
+    #define U4D_AP(W,S,B) { half4 h0,h1,h2,h3; ink2_u4d_ap(tgLutN,(W),(S),h0,h1,h2,h3); \
+      wCT[(B)+0]=h0.x; wCT[(B)+1]=h0.y; wCT[(B)+2]=h0.z; wCT[(B)+3]=h0.w; wCT[(B)+4]=h1.x; wCT[(B)+5]=h1.y; wCT[(B)+6]=h1.z; wCT[(B)+7]=h1.w; \
+      wCT[(B)+8]=h2.x; wCT[(B)+9]=h2.y; wCT[(B)+10]=h2.z; wCT[(B)+11]=h2.w; wCT[(B)+12]=h3.x; wCT[(B)+13]=h3.y; wCT[(B)+14]=h3.z; wCT[(B)+15]=h3.w; }
+    U4D_AP(idx4.x,sgn,0); U4D_AP(idx4.y,sgn>>4u,16); U4D_AP(idx4.z,sgn>>8u,32); U4D_AP(idx4.w,sgn>>12u,48);
+    #undef U4D_AP
+    auto sX=tX.slice<64,8>(int(g*64u),0); op.run(sX,wCT,cT);
+    if (g+1u<nblk) { idx4=ni; sgn=ns; }
+  }
+  if (mValid) {
+    float4 xq(xMeta[myM*8u],xMeta[myM*8u+1u],xMeta[myM*8u+2u],xMeta[myM*8u+3u]);
+    float xN=xMeta[myM*8u+4u], xS=xMeta[myM*8u+5u], wb=xMeta[myM*8u+6u], xf=xMeta[myM*8u+7u];
+    bool hs=(meta[16u+myM]!=0u)&&(atomic_load_explicit(A32(meta+40u+myM),MOR)==0u); uint st=meta[24u+myM], mh=meta[8u+myM];
+    device ushort* hiR=hi4+size_t(myM)*nStride;
+    auto emit4=[&](uint nOff, ushort cOff) {
+      uint rB=row0+nOff; ushort hp[4];
+      for (ushort j=0u;j<4u;++j) { uint ri=rB+j; hp[j]=(ri<uint(N))?ink2_nax_s1_row(ri,myM,cT[cOff+j],xS,wb,xN,xf,xq,hs,st,mh,rowScale,rn4,meta,rowCand1,bestLb,bestPair,uint(RC1_CAP)):0u; }
+      if (rB+3u<uint(N)) *((device ushort4*)(hiR+rB))=ushort4(hp[0],hp[1],hp[2],hp[3]);
+      else for (uint j=0u;j<4u&&rB+j<uint(N);++j) hiR[rB+j]=hp[j];
+    };
+    emit4(myN0,0u); emit4(myN1,8u);
+  }
+}
+bestLb=max(bestLb,SXX(bestLb,1u)); bestLb=max(bestLb,SXX(bestLb,8u));
+bestPair=max(bestPair,as_type<ulong>(SXX(as_type<uint2>(bestPair),1u))); bestPair=max(bestPair,as_type<ulong>(SXX(as_type<uint2>(bestPair),8u)));
+threadgroup uint tgLb[SG][8]; threadgroup ulong tgBp[SG][8];
+if (mValid && (lane&9u)==0u) { tgLb[sgid][myM]=bestLb; tgBp[sgid][myM]=bestPair; }
+TGB;
+if (sgid==0u && int(lane)<lr) {
+  uint ml=tgLb[0][lane]; ulong bp=tgBp[0][lane];
+  for (int s=1;s<SG;++s) { ml=max(ml,tgLb[s][lane]); bp=max(bp,tgBp[s][lane]); }
+  ink2_nax_s1_commit(ml,bp,lane,lower,meta);
+}
+""", header: naxAntipodalHeader, mutableInputs: ["meta"])
+
     /// `tgLut` reads the regular (unsigned-bank) LUT from threadgroup memory; `signed` must be false.
     private static func naxStage1(signed: Bool, shared: Bool, tgLut: Bool = false) -> MLXFast.MLXFastKernel {
         if tgLut { return shared ? naxTgLutSharedStage1Kernel : naxTgLutStage1Kernel }
@@ -4158,6 +4356,135 @@ dst[lane]=iw;
         return inBudget()
         #else
         return false
+        #endif
+    }
+
+    /// `DARKBLOOM_INKLING2_NAX_AP225=0` disables the `2.25 bpw` Antipodal 4D-VQ Stage-1 startup race.
+    static let naxAntipodalEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_NAX_AP225"] != "0"
+
+    /// Races `2.25 bpw` Antipodal 4D-VQ (`130.3 MB`, `-25%` Stage-1 DRAM) end-to-end (`prep + S1 + FTC + S3`)
+    /// against the incumbent `3.00 bpw` bank. Requires 100% bit-exact token+flag equality and repeatable end-to-end gain.
+    private static func chooseNaxAntipodal(
+        incumbentPack: MLXArray, incumbentSigned: Bool, incumbentTgLut: Bool,
+        incumbentRowScale: MLXArray, incumbentRnorm4: MLXArray,
+        wBar: MLXArray, weight: MLXArray, envelope: Envelope,
+        codes4: MLXArray, scales4: MLXArray, rowMeta4: MLXArray
+    ) -> (pack: MLXArray, rowScale: MLXArray, rnorm4: MLXArray)? {
+        #if os(macOS)
+        let n = weight.dim(0), k = weight.dim(1)
+        let padded = (n + 31) & ~31, nblk = k / 64, numN32 = padded / 32, stride4 = (n + 3) & ~3
+        guard #available(macOS 26.2, *), naxAntipodalEnabled, naxActive,
+            Device.defaultDevice().deviceType == .gpu, k == 2304, n >= 8192, n <= 262144,
+            !censusEnabled, ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_STARTUP_TRIAL"] != "0"
+        else { return nil }
+        let gpu = GPU.deviceInfo()
+        let limit = min(Int(clamping: gpu.maxRecommendedWorkingSetSize), Memory.memoryLimit)
+        guard gpu.architecture.hasSuffix("17s"), Memory.activeMemory + (256 << 20) < limit else { return nil }
+
+        let wbQNorm = sqrt(sum(wBar.reshaped([4, k / 4]) * wBar.reshaped([4, k / 4]), axis: 1))
+        let built = naxBuildH256AntipodalKernel(
+            [weight, wBar, wbQNorm], template: [("N", n), ("K", k)],
+            grid: (numN32 * 128, 1, 1), threadGroup: (128, 1, 1),
+            outputShapes: [[numN32, nblk, 144], [padded], [padded, 4]],
+            outputDTypes: [.uint32, .float16, .float16])
+        let packAp = built[0], rowScAp = built[1], rn4Ap = built[2]
+        eval(packAp, rowScAp, rn4Ap)
+
+        func now() -> UInt64 { DispatchTime.now().uptimeNanoseconds }
+        let start = now()
+        func inBudget() -> Bool { now() - start < 2_500_000_000 }
+        let sg = certNaxSG, sk = Inkling2Kernels.splitK(k)
+        let blocks = (padded + sg * 32 - 1) / (sg * 32)
+        let incKernel = incumbentTgLut
+            ? naxSg4TgLutStage1Kernel
+            : naxStage1(signed: incumbentSigned, shared: false)
+
+        func compare(_ r: Int, live: Int, cycles: Int) -> [Double]? {
+            guard inBudget() else { return nil }
+            let lr = MLXArray([Int32(live)])
+            let hidden = MLXRandom.normal([r, k], key: MLXRandom.key(UInt64(53 * r + live))).asType(.bfloat16)
+            let prep = prepH256SeedNaxKernel.prepare(
+                template: [
+                    ("K", k), ("N", n), ("SK", sk), ("HAS_DRAFT", true),
+                    ("HAS_LIVE_ROWS", true), ("ALLOW_L2R", draftSeedNaxMode >= 2),
+                ],
+                grid: (8 * 256, 1, 1), threadGroup: (256, 1, 1),
+                outputShapes: [[8, k], [8, 8], [256]], outputDTypes: [.float16, .float32, .uint32])
+            func makeS1(_ kernel: MLXFast.MLXFastKernel) -> MLXFast.MLXFastKernel.Launch {
+                kernel.prepare(
+                    template: [
+                        ("K", k), ("N", n), ("USE_SIMT", false), ("RC", min(3, r)),
+                        ("HAS_LIVE_ROWS", true), ("SG", sg), ("COAL_EPI", false), ("RC1_CAP", naxRc1Cap),
+                    ],
+                    grid: (blocks * sg * 32, 1, 1), threadGroup: (sg * 32, 1, 1),
+                    outputShapes: [[r, stride4], [8, 512]], outputDTypes: [.uint16, .uint32])
+            }
+            let s1Inc = makeS1(incKernel)
+            let s1Ap = makeS1(naxSg4AntipodalStage1Kernel)
+            let ftc = fusedExactTauCompactNaxKernel.prepare(
+                template: [("K", k), ("N", n), ("SK", sk), ("TILEGROUPS", 64), ("HAS_LIVE_ROWS", true)],
+                grid: (64 * 256, 1, 1), threadGroup: (256, 1, 1),
+                outputShapes: [[n], [1]], outputDTypes: [.uint32, .uint32])
+            let s3 = adaptiveFastSelectNaxKernel.prepare(
+                template: [
+                    ("K", k), ("SK", 4), ("RC", r <= 4 ? r : 8), ("TILEGROUPS", 256),
+                    ("HAS_LIVE_ROWS", true),
+                ],
+                grid: (256 * 32 * 4, 1, 1), threadGroup: (32 * 4, 1, 1),
+                outputShapes: [[r], [r], [2]], outputDTypes: [.int32, .int32, .uint32])
+
+            func run(_ alt: Bool, _ draft: MLXArray) -> (ns: Double, tokens: MLXArray, flags: MLXArray, meta: MLXArray) {
+                let t = now()
+                let p = prep([hidden, weight, wBar, envelope.table, envelope.upper, draft, lr, zeroI32])
+                let s1 = (alt ? s1Ap : s1Inc)([
+                    alt ? packAp : incumbentPack,
+                    alt ? rowScAp : incumbentRowScale,
+                    alt ? rn4Ap : incumbentRnorm4,
+                    p[0], p[1], envelope.lower, lr, p[2],
+                ])
+                let f = ftc([hidden, weight, p[1], envelope.table, envelope.upper, p[2], s1[0], lr])
+                let out = s3([
+                    hidden, weight, envelope.table, s1[1], f[0], f[1], p[2],
+                    codes4, scales4, rowMeta4, p[1], envelope.upper, lr,
+                ])
+                eval(out[0], out[1])
+                return (Double(now() - t), out[0], out[1], p[2])
+            }
+
+            let initRun = run(false, MLXArray([Int32](repeating: -1, count: r - 1)))
+            let first = initRun.meta.asArray(UInt32.self)
+            var guess = [Int32]()
+            for i in 0 ..< r - 1 {
+                let id = first[48 + 2 * i]
+                guard id < UInt32(n) else { return nil }
+                guess.append(Int32(id))
+            }
+            let draft = MLXArray(guess)
+            guard inBudget() else { return nil }
+            let a = run(false, draft), b = run(true, draft)
+            guard a.tokens[0 ..< live].asArray(Int32.self) == b.tokens[0 ..< live].asArray(Int32.self),
+                a.flags[0 ..< live].asArray(Int32.self) == b.flags[0 ..< live].asArray(Int32.self)
+            else { return nil }
+            var savings = [Double]()
+            for turn in 0 ..< cycles {
+                guard inBudget() else { return nil }
+                let reverse = turn % 2 == 1
+                let t0 = run(reverse, draft).ns, t1 = run(!reverse, draft).ns
+                let t2 = run(!reverse, draft).ns, t3 = run(reverse, draft).ns
+                let base = reverse ? t1 + t2 : t0 + t3
+                let trial = reverse ? t0 + t3 : t1 + t2
+                guard base > 0, trial > 0 else { return nil }
+                savings.append(1 - trial / base)
+            }
+            return savings.sorted()
+        }
+        guard let s4 = compare(4, live: 4, cycles: 5), s4[1] > 0, s4[2] > 0.005 else { return nil }
+        guard let s3 = compare(3, live: 2, cycles: 3), s3[1] >= -0.02 else { return nil }
+        guard inBudget() else { return nil }
+        return (packAp, rowScAp, rn4Ap)
+        #else
+        return nil
         #endif
     }
 
@@ -4705,15 +5032,18 @@ for (int c=int(tid);c<lr;c+=NT) {
         let shareInput = naxSharedInput && r == 3 && hasLR && useSimt
         let tgLut = naxTgLut && useSimt
         let sg4TgLut = naxTgLut && useNaxSg4
+        let sg4Ap = naxAntipodal && useNaxSg4
         let s1 = Self.launchCache.launch(
             LaunchKey(
-                kind: useNaxSg4 ? (sg4TgLut ? 71 : 70) : (tgLut ? (shareInput ? 31 : 30) : (shareInput ? (signedPack ? 29 : 28) : (signedPack ? 27 : 21))),
+                kind: useNaxSg4 ? (sg4Ap ? 72 : (sg4TgLut ? 71 : 70)) : (tgLut ? (shareInput ? 31 : 30) : (shareInput ? (signedPack ? 29 : 28) : (signedPack ? 27 : 21))),
                 a: r, b: columns, c: rows,
                 d: (rc1Cap << 8) | (s1SG << 3) | (coalEpi ? 4 : 0) | (useSimt ? 2 : 0) | (hasLR ? 1 : 0))
         ) {
-            (sg4TgLut
-                ? Self.naxSg4TgLutStage1Kernel
-                : Self.naxStage1(signed: signedPack, shared: shareInput, tgLut: tgLut)).prepare(
+            (sg4Ap
+                ? Self.naxSg4AntipodalStage1Kernel
+                : (sg4TgLut
+                    ? Self.naxSg4TgLutStage1Kernel
+                    : Self.naxStage1(signed: signedPack, shared: shareInput, tgLut: tgLut))).prepare(
                 template: [
                     ("K", columns), ("N", rows), ("USE_SIMT", useSimt), ("RC", rc),
                     ("HAS_LIVE_ROWS", hasLR), ("SG", s1SG), ("COAL_EPI", coalEpi), ("RC1_CAP", rc1Cap),
@@ -5632,7 +5962,7 @@ for (int c=int(tid);c<lr;c+=NT) {
         let v = inputRows.dim(0), outCols = q3.list.dim(0)
         let blks = (outCols + 3) / 4
         if q3.isVQ225, let wBar = naxWBar {
-            let bm = Self.dsparkQ3BM, groups = (blks + bm - 1) / bm, threads = 32 * bm
+            let bm = Self.dsparkQ3BM == 2 ? 4 : Self.dsparkQ3BM, groups = (blks + bm - 1) / bm, threads = 32 * bm
             let prep = Self.launchCache.launch(LaunchKey(kind: 61, a: v, b: columns, c: 0, d: 0)) {
                 Self.prepShortlistFWHTKernel.prepare(
                     template: [("K", columns)],
@@ -5649,7 +5979,7 @@ for (int c=int(tid);c<lr;c+=NT) {
             }([q3.codes3, q3.scales3, q3.rowScale3, prep[0], prep[1]])[0]
         }
         let p2 = Self.dsparkQ3P2Lut
-        let bm = Self.dsparkQ3BM, groups = (blks + bm - 1) / bm, threads = 32 * bm
+        let bm = Self.dsparkQ3BM == 2 ? 4 : Self.dsparkQ3BM, groups = (blks + bm - 1) / bm, threads = 32 * bm
         let lowReg = Self.dsparkQ3LowReg && (v == 3 || v == 4)
         return Self.launchCache.launch(
             LaunchKey(kind: 10, a: v, b: outCols, c: columns, d: (bm << 2) | (p2 ? 2 : 0) | (lowReg ? 1 : 0))
