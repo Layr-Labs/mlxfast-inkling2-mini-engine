@@ -283,7 +283,7 @@ public enum Inkling2PagedAttention {
                 let mp = Inkling2PagedAttention.partitionCount(
                     row: r0, queries: queries, window: windowTokens)
                 self.maxPartitions = mp
-                if queries == 3, let sib = siblingFlag {
+                if (queries == 3 || queries == 4), let sib = siblingFlag {
                     self.siblingFlagAnchor = sib
                     let baseInfo = MLXArray(
                         [
@@ -684,11 +684,10 @@ public enum Inkling2PagedAttention {
             passPSUB = 1
         }
         let threads = 32 * blocks * passPSUB
-        // A fresh prompt contained in its window reads all keys and values from
-        // the current chunk; full tiles also avoid missing query-head lanes.
+        // A fresh prompt reads all keys and values densely from the current chunk
+        // (even when window < l); full tiles also avoid missing query-head lanes.
         let densePrefill = pass == .prefill && densePrefillEnabled
             && l % 32 == 0 && l % qpt == 0 && (qpt * gqa) % 16 == 0
-            && (plan.window ?? l) >= l
             && plan.rows.allSatisfy { $0.queryStart == 0 && $0.base == 0 }
         let fusedGate: MLXArray?
         if (pass == .prefill || pass == .sequential),
