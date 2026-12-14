@@ -185,7 +185,7 @@ public final class Inkling2TextModel: Module {
     static let prefillEarlyStride: Int = max(0, envInt("DARKBLOOM_INKLING2_PREFILL_EARLY_STRIDE") ?? 12)
     static let prefillEarlyFirst: Int = {
         if let v = envInt("DARKBLOOM_INKLING2_PREFILL_EARLY_FIRST") { return max(0, v) }
-        return prefillEarlyStride == 0 ? 8 : 2
+        return prefillEarlyStride == 0 ? 8 : 1
     }()
 
     static func withPrefillLimits(_ body: () -> Void) {
