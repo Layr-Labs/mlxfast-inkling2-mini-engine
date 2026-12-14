@@ -954,9 +954,12 @@ final class CBv2MTPRoundDriver {
     // threshold holds learned proposals at two. Long exact history lookups
     // remain eligible for their separate extension. Negative disables
     // this policy, restoring the declared depth or the existing adaptive mode.
+    /// Negative disables the legacy shot5 depth-2 streak clamp so `#1186` W=4
+    /// root/depth-1 fork and GPU `Inkling2RowSkip` (`T1..T3` + tail calibration)
+    /// govern `W in {1,2,3,4}` on every round.
     private static let burstThreshold: Int = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_BURST_STREAK"]
-        return raw.flatMap(Int.init) ?? 3
+        return raw.flatMap(Int.init) ?? -1
     }()
 
     var usesBurstDepth: Bool {
