@@ -249,19 +249,23 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                             base: listed[0 ..< 1], latent: latent, head: folded,
                             hiddenRow: hidden[0 ..< 1], shortlist: shortlist, appendPrev: [tok, tok, tok]))
                         if let rowSkipParameters {
+                            let warmExtra = MLXArray([UInt32](repeating: 0xFFFF_FFFF, count: 16), [16])
                             for (step, prev) in [
                                 (0, [] as [MLXArray]), (1, []), (1, [tok]),
                                 (2, []), (2, [tok, tok]), (3, [tok, tok, tok]),
                             ] {
                                 let gStep = (Inkling2RowSkip.gateDeadSteps && step > 0) ? step : 0
-                                let selected = model.draftWithRowSkip(
-                                    base: listed[0 ..< 1], latent: latent, head: folded,
-                                    hiddenRow: hidden[0 ..< 1], shortlist: shortlist, step: step,
-                                    previousProbability: Inkling2RowSkip.one,
-                                    previousRowCount: Inkling2RowSkip.five,
-                                    parameters: rowSkipParameters, appendPrev: prev, gateStep: gStep)
-                                warm.append(contentsOf: [selected.ids, selected.probability, selected.rowCount])
-                                if let sib = selected.siblingState { warm.append(sib) }
+                                for extra in [nil, warmExtra] as [MLXArray?] {
+                                    let selected = model.draftWithRowSkip(
+                                        base: listed[0 ..< 1], latent: latent, head: folded,
+                                        hiddenRow: hidden[0 ..< 1], shortlist: shortlist, step: step,
+                                        previousProbability: Inkling2RowSkip.one,
+                                        previousRowCount: Inkling2RowSkip.five,
+                                        parameters: rowSkipParameters, appendPrev: prev, gateStep: gStep,
+                                        extraTokens: extra)
+                                    warm.append(contentsOf: [selected.ids, selected.probability, selected.rowCount])
+                                    if let sib = selected.siblingState { warm.append(sib) }
+                                }
                             }
                         }
                     }
@@ -709,6 +713,10 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         /// True until the first round: only prompt history has been observed.
         var promptOnly = true
         var observedTokens: [MLXArray] = []
+        /// Up to 16 unique prompt OOV tokens (not in static 60,274 shortlist) padded with `0xFFFFFFFFu`,
+        /// injected into Stage-2 BF16 refinement (`EXTRA_K = 16`); `nil` when prompt has 0 OOV tokens.
+        var promptOovTokens: MLXArray?
+        var promptOovScanned = false
 
         init(owner: ObjectIdentifier) { self.owner = owner }
 
@@ -814,6 +822,29 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         guard n > 0 else { return }
         s.committedInputCount += n
         if s.promptOnly {
+            if !s.promptOovScanned, n > 8, head.shortlist != nil {
+                s.promptOovScanned = true
+                let vocabLimit = head.unembedding.dim(0)
+                if vocabLimit > 0 {
+                    let ids: [Int32] = s.prefixContext ?? observation.tokens.reshaped(-1).asArray(Int32.self)
+                    var freq: [Int32: (count: Int, last: Int)] = [:]
+                    for (pos, id) in ids.enumerated() where id >= 0 && Int(id) < vocabLimit && !Inkling2DSparkShortlist.contains(id) {
+                        if let cur = freq[id] {
+                            freq[id] = (cur.count + 1, pos)
+                        } else {
+                            freq[id] = (1, pos)
+                        }
+                    }
+                    if !freq.isEmpty {
+                        let top = freq.sorted {
+                            $0.value.count != $1.value.count ? $0.value.count > $1.value.count : $0.value.last > $1.value.last
+                        }.prefix(16).map { UInt32($0.key) }
+                        var padded = [UInt32](repeating: 0xFFFF_FFFF, count: 16)
+                        for (i, v) in top.enumerated() { padded[i] = v }
+                        s.promptOovTokens = MLXArray(padded, [16])
+                    }
+                }
+            }
             // Identity evidence matters only while a capture strictly inside
             // the installed prompt is still possible (capturePrefixCheckpoint);
             // past it, or with no capture context, the list would only grow
@@ -1246,7 +1277,8 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                         previousRowCount: rowCount ?? Inkling2RowSkip.oneRow,
                         parameters: rowSkipParameters,
                         appendPrev: isFinalAppend ? drafts : [], gateStep: gStep,
-                        previousSiblingState: (step == forkStep || step == depth1Step) ? sibCandidate : nil)
+                        previousSiblingState: (step == forkStep || step == depth1Step) ? sibCandidate : nil,
+                        extraTokens: singleState?.promptOovTokens)
                     previous = selected.ids
                     probability = selected.probability
                     rowCount = selected.rowCount
@@ -1259,7 +1291,8 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                 } else {
                     previous = model.draftTokens(
                         plan: plan, step: step, latent: next.latent, head: head,
-                        appendPrev: isFinalAppend ? drafts : [])
+                        appendPrev: isFinalAppend ? drafts : [],
+                        extraTokens: singleState?.promptOovTokens)
                     if isFinalAppend { fusedResult = previous } else { drafts.append(previous) }
                 }
             }
@@ -1490,7 +1523,8 @@ extension Inkling2DSparkDrafter: CBv2MTPEarlyProjecting {
                         previousRowCount: nextRowCount ?? Inkling2RowSkip.oneRow,
                         parameters: rowSkipParameters,
                         appendPrev: isFinalAppend ? proposals : [], gateStep: gStep,
-                        previousSiblingState: (step == forkStep || step == depth1Step) ? sibCandidate : nil)
+                        previousSiblingState: (step == forkStep || step == depth1Step) ? sibCandidate : nil,
+                        extraTokens: s.promptOovTokens)
                     previous = selected.ids
                     probability = selected.probability
                     nextRowCount = selected.rowCount
@@ -1503,7 +1537,8 @@ extension Inkling2DSparkDrafter: CBv2MTPEarlyProjecting {
                 } else {
                     previous = model.draftTokens(
                         plan: plan, step: step, latent: next.latent, head: head,
-                        appendPrev: isFinalAppend ? proposals : [])
+                        appendPrev: isFinalAppend ? proposals : [],
+                        extraTokens: s.promptOovTokens)
                     if isFinalAppend { return previous }
                 }
                 proposals.append(previous)
