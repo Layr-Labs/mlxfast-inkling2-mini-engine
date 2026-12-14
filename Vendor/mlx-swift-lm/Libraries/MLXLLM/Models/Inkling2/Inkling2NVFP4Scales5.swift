@@ -1079,17 +1079,19 @@ enum Inkling2MXPlane {
             const uint4 a = reinterpret_cast<const device uint4*>(body)[lane];
             const uint2 b = reinterpret_cast<const device uint2*>(body + width * 4u)[lane];
             const uint c = body[width * 6u + lane];
-            const uint flag = 1u << lane;
-            uint plane = 0xffffffffu;
-            if (meta.x & flag) {
-                plane = base[7u * count + meta.y + popcount(meta.x & (flag - 1u))];
-            }
             constexpr uint m = 0x40404040u;
             const uint last = ((a.x & m) >> 6u) | ((a.y & m) >> 5u) | ((a.z & m) >> 4u)
                 | ((a.w & m) >> 3u) | ((b.x & m) >> 2u) | ((b.y & m) >> 1u) | ((c & m) << 1u);
-            lo = (a & ~m) | uint4(spread(plane), spread(plane >> 4u), spread(plane >> 8u), spread(plane >> 12u));
-            hi = (uint4(b, c, last) & ~m) | uint4(spread(plane >> 16u), spread(plane >> 20u),
-                                                  spread(plane >> 24u), spread(plane >> 28u));
+            const uint flag = 1u << lane;
+            if ((meta.x & flag) == 0u) {
+                lo = a | m;
+                hi = uint4(b, c, last) | m;
+            } else {
+                const uint plane = base[7u * count + meta.y + popcount(meta.x & (flag - 1u))];
+                lo = (a & ~m) | uint4(spread(plane), spread(plane >> 4u), spread(plane >> 8u), spread(plane >> 12u));
+                hi = (uint4(b, c, last) & ~m) | uint4(spread(plane >> 16u), spread(plane >> 20u),
+                                                      spread(plane >> 24u), spread(plane >> 28u));
+            }
         }
         }
         """#

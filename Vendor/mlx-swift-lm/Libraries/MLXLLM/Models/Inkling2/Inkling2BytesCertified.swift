@@ -2085,12 +2085,15 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             const uint nhb = (i + 1 < NI) ? uint(hBlk[(i + 1) * 32]) : 0u;
             const uint xIdx = uint(i) * 64u + lane * 2u;
             const uint p0 = cur.x, p1 = cur.y;
-            if constexpr (R_CONST <= 2) {
+            if constexpr (R_CONST <= 3) {
                 half4 x0[R_CONST], x1[R_CONST];
+                const device uint4* x8 = (const device uint4*)xRot;
+                const uint x8Idx = uint(i) * 32u + lane;
                 #pragma unroll
                 for (int r = 0; r < R_CONST; ++r) {
-                    x0[r] = x4[size_t(r) * (K / 4) + xIdx];
-                    x1[r] = x4[size_t(r) * (K / 4) + xIdx + 1u];
+                    const uint4 xp = x8[size_t(r) * (K / 8) + x8Idx];
+                    x0[r] = as_type<half4>(xp.xy);
+                    x1[r] = as_type<half4>(xp.zw);
                 }
                 #define DSVQ_ROW_R(T, I0, I1) { \
                     const half4 w0 = as_type<half4>(INK2_DSVQ[(I0)]); \
@@ -5632,7 +5635,7 @@ for (int c=int(tid);c<lr;c+=NT) {
         let v = inputRows.dim(0), outCols = q3.list.dim(0)
         let blks = (outCols + 3) / 4
         if q3.isVQ225, let wBar = naxWBar {
-            let bm = Self.dsparkQ3BM, groups = (blks + bm - 1) / bm, threads = 32 * bm
+            let bm = 4, groups = (blks + bm - 1) / bm, threads = 32 * bm
             let prep = Self.launchCache.launch(LaunchKey(kind: 61, a: v, b: columns, c: 0, d: 0)) {
                 Self.prepShortlistFWHTKernel.prepare(
                     template: [("K", columns)],

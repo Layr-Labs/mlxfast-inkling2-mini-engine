@@ -665,6 +665,49 @@ if (valid && sub == 0) out[gid] = static_cast<OT>(total);
         case outputGate(attended: MLXArray, products: MLXArray, offset: Int)
     }
 
+    /// Compile the paired QKV pre-product kernels at load instead of inside a scored round.
+    /// Warms both the pairs-only `PairedProjectionPlan.product` (`flatPairs: true`, touch &
+    /// non-touch) and the general `segmentedProduct` (`flatPairs: false`) fallback for `rows 3, 4`.
+    static func warmPairedProjections(_ layers: [PreparedLayer?], dtype: DType) {
+        guard dtype == .bfloat16, Device.defaultDevice().deviceType == .gpu else { return }
+        let qkvTouchBytes = Inkling2BytesProjection.slcTouchQkvMB * 1024 * 1024
+        let orderDep = MLXArray.zeros([1], dtype: .bfloat16)
+        for prep in layers {
+            guard let prep else { continue }
+            var pending: [MLXArray] = []
+            for (plan, spec, planes) in [
+                (prep.pairedShared, prep.projShared, 1), (prep.pairedDistinct, prep.projDistinct, 3),
+            ] {
+                guard let plan, let spec else { continue }
+                for rows in [3, 4] where Inkling2BytesProjection.pairedRows(rows) {
+                    let pairs = MLXArray.zeros([planes, 4, spec.k], dtype: .bfloat16)
+                    if let out = plan.product(pairs, rows: rows, touch: nil) { pending.append(out) }
+                    if qkvTouchBytes > 0,
+                        let outT = plan.product(pairs, rows: rows, touch: (qkvTouchBytes, orderDep))
+                    {
+                        pending.append(outT)
+                    }
+                }
+            }
+            for (spec, planes) in [(prep.projShared, 1), (prep.projDistinct, 3)] {
+                guard let spec else { continue }
+                for rows in [3, 4] where Inkling2BytesProjection.pairedRows(rows) {
+                    let xs = (0 ..< planes).map { _ in
+                        MLXArray.zeros([rows, spec.k], dtype: .bfloat16)
+                    }
+                    let pairs = MLXArray.zeros([planes, 4, spec.k], dtype: .bfloat16)
+                    if let out = Inkling2BytesProjection.segmentedProduct(
+                        xs, spec.segments, outType: .bfloat16, projectionPairs: pairs)
+                    {
+                        pending.append(out)
+                    }
+                }
+            }
+            if !pending.isEmpty { eval(pending) }
+        }
+        Memory.clearCache()
+    }
+
     struct PreparedSegments {
         let segments: [Segment]
         let weightsPadded: [MLXArray]
