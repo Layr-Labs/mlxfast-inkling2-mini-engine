@@ -3795,7 +3795,7 @@ inline void ink2e_mxp6_dot_r1(
             const uint nt = uint(DT);
             const int item = int(gtid / uint(DT));
             const int live = min(ROWS, max(1, liveRows[0]));
-            const bool sib = (ROWS == 3) && (sibFlag[0] != 0);
+            const bool sib = (ROWS == 3 || ROWS == 4) && (sibFlag[0] != 0);
             threadgroup T ysh[ROWS * TOPK][PT];
             threadgroup int rk_order[PACK_PLAN ? 1 : ROWS][PACK_PLAN ? 1 : TOPK];
             threadgroup float wl_ord[ROWS][TOPK];
@@ -3887,8 +3887,9 @@ inline void ink2e_mxp6_dot_r1(
             if constexpr (PARTAIL) {
                 // One thread per (live row, element) instead of one thread per element walking the
                 // live rows in a chain. Row t convolves entries q0 .. q0 + 2 of the sequence
-                // [mp0, mp1, mp2, h3(0), h3(1), h3(2)] with its own h3 (q0 = t, or 1 for a sibling
-                // third row: the state after row 0), as the chain's shift and sibling copies do.
+                // [mp0, mp1, mp2, h3(0), h3(1), h3(2)] with its own h3 (q0 = t, or the sibling's
+                // logical slot for a sibling last row: 1, the state after row 0; 2, depth-1 fork, the
+                // state after row 1), as the chain's shift and sibling copies do.
                 if constexpr (PARTAIL_SHUF && PT * ROWS <= 32 && sizeof(T) == 2) {
                     if (gtid >= 32u) return;
                     const bool active = int(gtid) < PT * live;
@@ -3908,7 +3909,7 @@ inline void ink2e_mxp6_dot_r1(
                         h3 = static_cast<T>(sum);
                     }
                     const ushort h3_bits = as_type<ushort>(h3);
-                    const int q0 = (sib && t == 2) ? 1 : t;
+                    const int q0 = (sib && t == ROWS - 1) ? min(sibFlag[0], ROWS - 2) : t;
                     T hh[3];
                     if constexpr (ROWS <= 3) {
                         const T h3_r0 = as_type<T>(simd_shuffle(h3_bits, ushort(j)));
@@ -3957,7 +3958,7 @@ inline void ink2e_mxp6_dot_r1(
                 const int mps1 = int(mp_strides[1]), mpe = e * int(mp_strides[2]);
                 const float4 c4 = ((const device float4*)cw)[e];
                 const float norm = 1.0f / metal::precise::sqrt(float(5));
-                const int q0 = (sib && t == 2) ? 1 : t;
+                const int q0 = (sib && t == ROWS - 1) ? min(sibFlag[0], ROWS - 2) : t;
                 T hh[3];
                 #pragma unroll
                 for (int u = 0; u < 3; u++) {
@@ -4007,7 +4008,7 @@ inline void ink2e_mxp6_dot_r1(
             T h0 = mp[mpe], h1 = mp[mps1 + mpe], h2 = mp[2 * mps1 + mpe];
             T sh0 = h0, sh1 = h1, sh2 = h2;
             for (int t = 0; t < live; t++) {
-                if (sib && t == 2) { h0 = sh0; h1 = sh1; h2 = sh2; }
+                if (sib && t == ROWS - 1) { h0 = sh0; h1 = sh1; h2 = sh2; }
                 float sum = 0.0f;
                 #pragma unroll
                 for (int k = 0; k < TOPK; k++) {
@@ -4029,7 +4030,7 @@ inline void ink2e_mxp6_dot_r1(
                 sn[(base + 1) * (2 * H) + e] = an[(base + 1) * H + e]; sn[(base + 1) * (2 * H) + H + e] = h2;
                 sn[(base + 2) * (2 * H) + e] = an[(base + 2) * H + e]; sn[(base + 2) * (2 * H) + H + e] = h3;
                 h0 = h1; h1 = h2; h2 = h3;
-                if (sib && t == 0) { sh0 = h0; sh1 = h1; sh2 = h2; }
+                if (sib && t == min(sibFlag[0], ROWS - 2) - 1) { sh0 = h0; sh1 = h1; sh2 = h2; }
             }
             """
 

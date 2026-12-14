@@ -180,9 +180,26 @@ public final class Inkling2TextModel: Module {
         return v > 0 ? GPU.CommandBufferLimits(operations: v, megabytes: 1 << 20) : nil
     }()
 
-    /// Periodic prefill flush cadence: stride (default 12; 0 = single flush at visit 8)
+    /// Periodic prefill flush cadence: stride (default 6; 0 = single flush at visit 8)
     /// and first visit (default 2 when periodic, 8 when single; 0 disables early flushes).
-    static let prefillEarlyStride: Int = max(0, envInt("DARKBLOOM_INKLING2_PREFILL_EARLY_STRIDE") ?? 12)
+    ///
+    /// This is the cadence the scored 512-token prefill actually uses. The other
+    /// early-submit cadence in `Inkling2EarlySubmit` has a `prefillStride` that
+    /// reads like its counterpart but is unreachable: `plan` has exactly one
+    /// caller and it passes `prefill: false`, so every ledger entry that reports
+    /// "prefill cadence unchanged" while moving `verifyStride` was right, and
+    /// nothing has ever moved the real prefill cadence.
+    ///
+    /// Decode measured its own cadence three ways on the same base and the
+    /// winner was dense early with a sparse tail: a uniform 6 gave 7071.729
+    /// us/token, a uniform 8 gave 7067.941, and 6 until the midpoint then 8 gave
+    /// 7063.942, the best of the three. At stride 12 prefill flushes only at
+    /// visits 2, 14, 26 and 38 -- a 12-visit gap in exactly the early region
+    /// where decode wanted density, and each prefill visit carries 512 rows of
+    /// encode work rather than a decode round's four, so there is more behind
+    /// each submission here to overlap with, not less. 6 puts the flushes at
+    /// 2, 8, 14, 20, 26, 32, 38, 44.
+    static let prefillEarlyStride: Int = max(0, envInt("DARKBLOOM_INKLING2_PREFILL_EARLY_STRIDE") ?? 6)
     static let prefillEarlyFirst: Int = {
         if let v = envInt("DARKBLOOM_INKLING2_PREFILL_EARLY_FIRST") { return max(0, v) }
         return prefillEarlyStride == 0 ? 8 : 2

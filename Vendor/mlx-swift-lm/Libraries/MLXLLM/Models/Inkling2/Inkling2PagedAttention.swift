@@ -283,7 +283,10 @@ public enum Inkling2PagedAttention {
                 let mp = Inkling2PagedAttention.partitionCount(
                     row: r0, queries: queries, window: windowTokens)
                 self.maxPartitions = mp
-                if queries == 3, let sib = siblingFlag {
+                // info[7]: sibling flag; the last query row (2 of 3, or 3 of 4) is the sibling at
+                // logical position qstart + flag (1: root fork d0_top2; 2, W=4 only: depth-1
+                // fork d1_top2, sharing qstart + 2 with row 2).
+                if queries == 3 || queries == 4, let sib = siblingFlag {
                     self.siblingFlagAnchor = sib
                     let baseInfo = MLXArray(
                         [
