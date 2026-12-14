@@ -2966,8 +2966,11 @@ enum Inkling2PagedAttentionMetal {
 
             // Fused attentionPrep preamble (lexically scoped so all prep GPRs die before Phase 1).
             {
-                const int p_est = ink2::lowest_key(qstart, base, window) / PTOK + z;
-                const bool need_kv = (z == 0) || ((p_est + 1) * PTOK > qstart && p_est * PTOK <= qstart + lastKey);
+                const int k_lo_p = ink2::lowest_key(qstart, base, window) / PTOK;
+                const int wpart = min(max((qstart + lastKey) / PTOK - k_lo_p, 0), maxparts - 1);
+                const bool isWritePart = (z == wpart);
+                const int p_est = k_lo_p + z;
+                const bool need_kv = isWritePart || ((p_est + 1) * PTOK > qstart && p_est * PTOK <= qstart + lastKey);
                 if (need_kv) {
                     const bool isKey = sg < 4u;
                     const int t = (int)(sg & 3u);
@@ -2977,7 +2980,7 @@ enum Inkling2PagedAttentionMetal {
                         const int c0 = kvh * D;
                         threadgroup T* kv_tg = (isKey ? tg_kn : tg_vn) + ((altRoot && t == 2) ? 1 : t) * D;
                         device T* pg_dst = nullptr;
-                        if (HAS_WRITE && z == 0 && t >= i0) {
+                        if (HAS_WRITE && isWritePart && t >= i0) {
                             const int pos = qstart + t;
                             const int page = table[(pos / S) % tlen];
                             pg_dst = const_cast<device T*>(isKey ? pages.key_page(page) : pages.value_page(page))
@@ -2995,7 +2998,7 @@ enum Inkling2PagedAttentionMetal {
                             const int doff = isKey ? KDO : VDO;
                             const device float* cw = isKey ? kw : vw;
                             const float denom = metal::precise::sqrt(float(FULL ? 9 : 5));
-                            const bool doCap = (z == 0 && t >= i0) && (CAP || t == L - 1);
+                            const bool doCap = (isWritePart && t >= i0) && (CAP || t == L - 1);
                             const size_t cnOff = size_t(CAP ? r : b) * 3 * (2 * C) + (isKey ? 0 : C) + c0;
                             const device T* pr = prod + size_t(r) * NTOT;
                             const device T* pNow = pr + off + c0;
