@@ -7,6 +7,12 @@ import Foundation
 import MLX
 import MLXFast
 
+/// Resolve a full external block against already-confirmed same-request predictions.
+/// The caller still stages and verifies the resulting IDs as a linear external draft.
+public protocol CBv2MTPWholeBlockChoice: CBv2MTPRequestStatefulDrafter {
+    func chooseLookupBlock(_ copied: [Int], requestState: any CBv2MTPRequestState) -> MLXArray?
+}
+
 /// Fuses non-finite target invalidation (`flags[j] != 0 ? -1 : targets[j]`) and
 /// `[drafts, targets]` concatenation into one op so the acceptance packet rides
 /// the final target command buffer instead of splitting a tiny trailing CB.
@@ -792,7 +798,7 @@ extension EngineLoopV2 {
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
     }()
 
-    /// `DARKBLOOM_INKLING2_PL_SPEC` (default 2; 0 = off) also launches the drafter's post-verify
+    /// `DARKBLOOM_INKLING2_PL_SPEC` (default 1; 0 = off) also launches the drafter's post-verify
     /// speculation behind a prompt-lookup verify, as after a drafter verify, so the next round
     /// starts behind already-queued GPU work. `1`: the fused speculation; a drafter round takes
     /// it, another lookup round adopts its context K/V (drafter numerics can differ from the
@@ -801,7 +807,9 @@ extension EngineLoopV2 {
     static let mtpLookupSpecMode: Int = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_SPEC"]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        return raw.flatMap(Int.init).map { (0 ... 2).contains($0) ? $0 : 0 } ?? 2
+        // A second lookup can reuse the confirmed same-request forecast.
+        // Keep the exact-after-lookup path available for comparisons.
+        return raw.flatMap(Int.init).map { (0 ... 2).contains($0) ? $0 : 0 } ?? 1
     }()
     static var mtpLookupSpecEnabled: Bool { mtpLookupSpecMode > 0 }
 
@@ -1194,13 +1202,27 @@ extension EngineLoopV2 {
                 let bypassing = blockDrafter as? any CBv2MTPExternalDraftBypassing
             {
                 mtp.discardPrelaunchedDraft(detachedStates: detached)
+                // Read the old prediction after cancellation and before staging releases it.
+                // The lookup never changes width or inherits draft-branch state.
+                let chosen: MLXArray?
+                if batch == 1, k == proposal.count, (k == 2 || k == 3),
+                    logitDiagnostic == nil, rowMetadata[0].freeSpan == nil,
+                    verifyRows[0].rec.request.tokenConstraint == nil,
+                    verifyRows[0].rec.request.stopStrings.isEmpty,
+                    verifyRows[0].rec.request.sampling.topLogprobs == 0,
+                    let chooser = blockDrafter as? any CBv2MTPWholeBlockChoice
+                {
+                    chosen = chooser.chooseLookupBlock(proposal, requestState: states[0])
+                } else {
+                    chosen = nil
+                }
                 if bypassing.stageExternalDraftRound(
                     seedHidden: carryHiddens[0], depth: k, requestState: states[0])
                 {
                     bypassedAssistant = true
                     lookupHit = true
                     skippedDrafter = true
-                    blockDraftIDs = MLXArray(proposal.map(Int32.init), [1, k])
+                    blockDraftIDs = chosen ?? MLXArray(proposal.map(Int32.init), [1, k])
                 } else {
                     externalBypassRefused = true
                 }

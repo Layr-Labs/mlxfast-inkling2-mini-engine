@@ -3987,7 +3987,11 @@ public final class Inkling2DSparkModel: Module {
                         else if constexpr (APPEND_PREV == 2) { token[3u * b] = prev0[b]; token[3u * b + 1u] = prev1[b]; token[3u * b + 2u] = 0; }
                         else { token[4u * b] = prev0[b]; token[4u * b + 1u] = prev1[b]; token[4u * b + 2u] = prev2[b]; token[4u * b + 3u] = 0; }
                         probability[b] = prevP;
-                        rowCount[b] = previousRowCount[b];
+                        // A diffuse root has no useful second step in this gated branch.
+                        const bool diffuse = STEP == 1 && APPEND_PREV == 1 && sibMinP <= 1.0f &&
+                            p1Gate <= 0.0f && sibTok >= 0 && sibTok != prev0[b] &&
+                            prevP < 0.35f && prevP + sibP2 < 0.55f;
+                        rowCount[b] = diffuse ? 1 : previousRowCount[b];
                         // A dead step 1 keeps the step-0 fork candidate (no `d1_top2` exists).
                         if (STEP == 1 && APPEND_PREV == 0) { sibOut[0] = 0; sibOut[1] = sibIn[1]; sibOut[2] = sibIn[2]; sibOut[3] = sibIn[3]; }
                         else { sibOut[0] = 0; sibOut[1] = 0; sibOut[2] = 0; sibOut[3] = 0; }
@@ -4055,10 +4059,16 @@ public final class Inkling2DSparkModel: Module {
                     } else if constexpr (STEP == 1 && APPEND_PREV == 1) {
                         const float sibMinP = lowP1 ? 0.12f : (rowSkipParams_shape[0] > 10 ? rowSkipParams[10] : 2.0f);
                         const float sibUpT = min(rowSkipParams[2], lowP1 ? 0.24f : (rowSkipParams_shape[0] > 11 ? rowSkipParams[11] : rowSkipParams[2]));
-                        const float forkBias = lowP1 ? 1.25f : 1.0f;
                         const int sibTok = sibIn[1];
                         const float sibP2 = as_type<float>(sibIn[2]);
-                        const bool linKeep3 = (prevRows == 2 && cumP >= rowSkipParams[2] && p >= rowSkipParams[6]);
+                        // A chain needs two correct predictions. Charge more for its
+                        // last row when the two best roots leave a large residual.
+                        const bool priceRoot = sibMinP <= 1.0f && p1Gate <= 0.0f &&
+                            sibTok >= 0 && sibTok != prev0[b];
+                        const float pairFloor = priceRoot && prevP + sibP2 < 0.80f
+                            ? max(0.45f, rowSkipParams[2]) : rowSkipParams[2];
+                        const float forkBias = priceRoot ? 1.40f : (lowP1 ? 1.25f : 1.0f);
+                        const bool linKeep3 = (prevRows == 2 && cumP >= pairFloor && p >= rowSkipParams[6]);
                         const float sibThresh = linKeep3 ? sibMinP : max(sibMinP, sibUpT);
                         if (prevRows == 2 && sibTok >= 0 && sibTok != prev0[b] && sibP2 >= sibThresh && sibP2 * forkBias > cumP) {
                             token[2u * b + 1u] = sibTok;
@@ -4188,10 +4198,16 @@ public final class Inkling2DSparkModel: Module {
                     } else if constexpr (STEP == 1 && APPEND_PREV == 1) {
                         const float sibMinP = lowP1 ? 0.12f : (rowSkipParams_shape[0] > 10 ? rowSkipParams[10] : 2.0f);
                         const float sibUpT = min(rowSkipParams[2], lowP1 ? 0.24f : (rowSkipParams_shape[0] > 11 ? rowSkipParams[11] : rowSkipParams[2]));
-                        const float forkBias = lowP1 ? 1.25f : 1.0f;
                         const int sibTok = sibIn[1];
                         const float sibP2 = as_type<float>(sibIn[2]);
-                        const bool linKeep3 = (prevRows == 2 && cumP >= rowSkipParams[2] && p >= rowSkipParams[6]);
+                        // A chain needs two correct predictions. Charge more for its
+                        // last row when the two best roots leave a large residual.
+                        const bool priceRoot = sibMinP <= 1.0f && p1Gate <= 0.0f &&
+                            sibTok >= 0 && sibTok != prev0[b];
+                        const float pairFloor = priceRoot && prevP + sibP2 < 0.80f
+                            ? max(0.45f, rowSkipParams[2]) : rowSkipParams[2];
+                        const float forkBias = priceRoot ? 1.40f : (lowP1 ? 1.25f : 1.0f);
+                        const bool linKeep3 = (prevRows == 2 && cumP >= pairFloor && p >= rowSkipParams[6]);
                         const float sibThresh = linKeep3 ? sibMinP : max(sibMinP, sibUpT);
                         if (prevRows == 2 && sibTok >= 0 && sibTok != prev0[b] && sibP2 >= sibThresh && sibP2 * forkBias > cumP) {
                             token[2u * b + 1u] = sibTok;
