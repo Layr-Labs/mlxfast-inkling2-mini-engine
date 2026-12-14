@@ -1843,6 +1843,47 @@ extension Inkling2Kernels {
                 return t;
             }
 
+            // Transpose each adjacent pair of lanes. Lane 2j holds chain a's
+            // partials (2j, 2j+1), lane 2j+1 holds chain b's in that same order.
+            // Thus lanes 0 and 1 finish two left folds with seven shuffles total.
+            __attribute__((always_inline))
+            inline float ink2e_two_totals8(float a, float b, int sub) {
+                const bool odd = (sub & 1) != 0;
+                const float other = simd_shuffle_xor(odd ? a : b, 1u);
+                const float lo = odd ? other : a;
+                const float hi = odd ? b : other;
+                float t = lo + hi;
+                #pragma unroll
+                for (int i = 2; i < 8; i += 2) {
+                    t += simd_shuffle_down(lo, ushort(i));
+                    t += simd_shuffle_down(hi, ushort(i));
+                }
+                return t;
+            }
+
+            // Only sub < nb consumes the result. All lanes in the group agree
+            // on nb, so shuffles execute together and never read spare chains.
+            template <int MAXP>
+            __attribute__((always_inline))
+            inline float ink2e_gate_totals8(const thread float* acc, int nb, int sub) {
+                if (nb == 1) return ink2e_chain_total<8>(acc[0]);
+                const float first = ink2e_two_totals8(acc[0], acc[1], sub);
+                if constexpr (MAXP >= 3) {
+                    if (nb > 2) {
+                        float tail;
+                        if constexpr (MAXP == 4) {
+                            tail = nb == 4 ? ink2e_two_totals8(acc[2], acc[3], sub)
+                                           : ink2e_chain_total<8>(acc[2]);
+                        } else {
+                            tail = ink2e_chain_total<8>(acc[2]);
+                        }
+                        const float placed = simd_shuffle_up(tail, ushort(2));
+                        if (sub >= 2) return placed;
+                    }
+                }
+                return first;
+            }
+
             inline ushort ink2e_r_shuf_lane(uint baseLane, int r) {
                 return ushort(baseLane | uint(r & 1) | (uint(r & 2) << 2));
             }
@@ -3753,16 +3794,8 @@ inline void ink2e_mxp6_dot_r1(
                 ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, TOPK, (MODE == 6 ? 1 : MODE), PF1, MPOPT, ALL_FIT, SPLIT, NP4_OPT, WTILE, DEC_UNPACK, DEC_BITREV, SW_SHIFT, NARROW_MUL, UP_PLANE3>(
                     x, ink2_list + first, nb, wBase,
                     sc + r0 * ink2_scale_stride<1, K>(), scRegs, sub, acc, 1, row % (K == 2304 ? 8u : 4u), firstWeight);
-                if constexpr (PACK_PLAN && SINGLE && ACT_TABLE && SK == 8 && MAXP == 3) {
-                    // The p-th ordered dot lands on sublane p in both halves.
-                    float mine = ink2e_chain_total<SK>(acc[0]);
-                    #pragma unroll
-                    for (int p = 1; p < MAXP; ++p) {
-                        if (p >= nb) break;
-                        const float dot = ink2e_chain_total<SK>(acc[p]);
-                        const float placed = simd_shuffle_up(dot, ushort(p));
-                        if (sub == p) mine = placed;
-                    }
+                if constexpr (PACK_PLAN && SINGLE && ACT_TABLE && SK == 8 && MAXP >= 2 && MAXP <= 4) {
+                    const float mine = ink2e_gate_totals8<MAXP>(acc, nb, sub);
                     const bool live = valid && sub < nb;
                     float factor = 0.0f;
                     if (live) {
@@ -4287,20 +4320,14 @@ inline void ink2e_mxp6_dot_r1(
     private static let plannedGateUpGroupBlocksMxSc3SublaneKernel = makePlannedGateUpMxSc3Kernel(withTouch: false, sublane: true)
     private static let plannedGateUpGroupBlocksMxSc3SublaneTouchKernel = makePlannedGateUpMxSc3Kernel(withTouch: true, sublane: true)
     /// `DARKBLOOM_INKLING2_W8_MX_ACT_SUBLANE=0` keeps the serial per-pair MXFP8 gate/up epilogue.
-    /// Default on: packed single-block `MAXP == 3` table epilogues place the p-th dot on sublane p
+    /// Default on: packed single-block 2–4 row table epilogues place the p-th dot on sublane p
     /// and read both activation factors in parallel, as the NVFP4 sc5 gate/up does. Same factors,
     /// same product, same BF16 store: same bits.
     static let mxActSublaneEnabled =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_W8_MX_ACT_SUBLANE"] != "0"
     private static let mxSc3SublaneEpilogue = """
-    if constexpr (PACK_PLAN && SINGLE && ACT_TABLE && SK == 8 && MAXP == 3) {
-        float mine = ink2e_chain_total<SK>(acc[0]);
-        #pragma unroll
-        for (int p = 1; p < MAXP; ++p) {
-            if (p >= nb) break;
-            const float placed = simd_shuffle_up(ink2e_chain_total<SK>(acc[p]), ushort(p));
-            if (sub == p) mine = placed;
-        }
+    if constexpr (PACK_PLAN && SINGLE && ACT_TABLE && SK == 8 && MAXP >= 2 && MAXP <= 4) {
+        const float mine = ink2e_gate_totals8<MAXP>(acc, nb, sub);
         const bool live = valid && sub < nb;
         float factor = 0.0f;
         if (live) factor = caps[(uint(hsel) << 16u) + uint(as_type<ushort>(static_cast<T>(mine)))];

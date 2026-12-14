@@ -1021,6 +1021,11 @@ public enum Inkling2PagedAttention {
         let directSlidingTlen = (!directPrefix && directPrefixEnabled && b == 1 && qpt == 2 && plan.maxPartitions > 1
             && row.base == 0 && plan.window != nil && row.tableLength > 0) ? row.tableLength : 0
         let directSlidingWin = directSlidingTlen > 0 ? (plan.window ?? 0) : 0
+        // The two query tiles share all full historical pages. Keep their original
+        // workspace slots. Publish both sets of states before one arrival per head.
+        let u4 = Self.fused8U4Opt & 3
+        let sharePages = directPrefix && l >= 3 && gqa == 3 && headDim == 128
+            && dtype == .bfloat16 && (u4 & 1) != 0
         let prepVar = PrepVariant(
             kvHeads: kvHeads, ntot: prep.ntot, ro: prep.ro, so: prep.so, ko: prep.ko, vo: prep.vo,
             kdo: prep.isFull ? prep.kdo : 0, vdo: prep.isFull ? prep.vdo : 0,
@@ -1031,21 +1036,22 @@ public enum Inkling2PagedAttention {
             directSlidingTlen: directSlidingTlen,
             directSlidingWindow: directSlidingWin,
             shortPrefix: shortPrefixEnabled && directPrefix && gqa == 3 && proj.dim(0) == 16
-                && proj.dim(1) == 1024 && end <= 1024)
+                && proj.dim(1) == 1024 && end <= 1024,
+            sharePages: sharePages)
         let variant = Variant(
             dtype: dtype, headDim: headDim, gqa: gqa, qpt: qpt, storageBindings: storageBindings,
             tokenMajor: true, extent: proj.dim(1), relativeWidth: proj.dim(0),
             write: write, psub: 8, rowLimited: rowLimited,
-            u4Opt: (Self.fused8U4Opt & 3) | ((Self.csRoll & 0xFF) << 8), prep: prepVar)
+            u4Opt: u4 | ((Self.csRoll & 0xFF) << 8), prep: prepVar)
         let (counters, states) = plan.workspace.buffers(
-            counters: b * kvHeads * groups, states: fusedStates)
+            counters: b * kvHeads * (sharePages ? 1 : groups), states: fusedStates)
         let threads = 256
         let launch = launches.launch(
             .init(pass: .fusedPrep, variant: variant, b: b, l: l, heads: queryHeads, parts: plan.maxPartitions)
         ) {
             $0.prepare(
                 template: variant.template(pass: .fusedPrep),
-                grid: (kvHeads * groups * threads, b, plan.maxPartitions),
+                grid: (kvHeads * (sharePages ? 1 : groups) * threads, b, plan.maxPartitions),
                 threadGroup: (threads, 1, 1),
                 outputShapes: [
                     doPrepack ? [4, queryHeads * headDim] : [b, l, queryHeads * headDim], [1],
@@ -1259,6 +1265,7 @@ public enum Inkling2PagedAttention {
         var directSlidingWindow: Int = 0
         /// All positions fit the relative projection. Part of the launch key.
         var shortPrefix: Bool = false
+        var sharePages: Bool = false
     }
 
     /// Everything a kernel's source and template depend on.
@@ -1363,6 +1370,7 @@ public enum Inkling2PagedAttention {
                     ? "_slide\(p.directSlidingTlen)_w\(p.directSlidingWindow)_L\(p.directPrefixLength)"
                     : (p.directPrefixLength > 0 ? "_prefixL\(p.directPrefixLength)" : ""))
                     + (p.shortPrefix ? "_mask" : "")
+                let pageSuffix = p.sharePages ? "_sharedKV" : ""
                 return "inkling2_paged_fusedprep_\(dtypeName(dtype))_d\(headDim)_g\(gqa)_k\(p.kvHeads)_q\(qpt)_"
                     + "\(storage)_\(p.isFull ? "full" : "swa")_n\(p.ntot)"
                     + (write ? "_w" : "") + (p.capture ? "_cap" : "") + (p.referenceRounding ? "_rr" : "")
@@ -1370,6 +1378,7 @@ public enum Inkling2PagedAttention {
                     + "_\(dtypeName(p.qScaleDType))_\(dtypeName(p.rScaleDType))"
                     + (p.gateOffset >= 0 ? "_og\(p.gateOffset)" : "")
                     + (p.prepackOProj ? "_pp" : "")
+                    + pageSuffix
                     + (u4Opt != 0 ? "_u\(u4Opt)" : "")
                     + prefix
             case .split, .splitItemsFirst, .splitItems, .fused, .sequential, .prefill:
@@ -1455,7 +1464,8 @@ public enum Inkling2PagedAttention {
                             bits: variant.u4Opt >> 8,
                             directPrefixLength: variant.prep?.directPrefixLength ?? 0,
                             directSliding: (variant.prep?.directSlidingTlen ?? 0) > 0,
-                            shortPrefix: variant.prep?.shortPrefix == true)
+                            shortPrefix: variant.prep?.shortPrefix == true,
+                            sharePages: variant.prep?.sharePages == true)
                             .replacingOccurrences(of: "PAGES_DECL", with: binding.declaration)
                             .replacingOccurrences(
                                 of: "LIVE_CAP_EXPR",

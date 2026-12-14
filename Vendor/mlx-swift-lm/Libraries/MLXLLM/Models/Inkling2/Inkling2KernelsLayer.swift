@@ -1396,7 +1396,8 @@ extension Inkling2Kernels {
     /// output groups of `OUTS` down-projection outputs; each threadgroup runs
     /// the row mix for `r`, keeps `gsel`'s gate input in threadgroup memory,
     /// and computes `OUTS` down outputs with `SK` lanes each (exact split-GEMV
-    /// bits). Threadgroup `grid.x == 0` writes `hg` (and `res`/`an`).
+    /// bits). For a single residual query all gates see the same mix before
+    /// message normalization. Publish plane zero once and keep down outputs distinct.
     private static func mixDownKernel(convolved: Bool, hoist: Bool = false, deferLiveRows: Bool = false) -> MLXFast.MLXFastKernel {
         let partialInputs = convolved ? ["a", "ap", "cw", "hid"] : ["p"]
         let outputs = ["hg", "dn"] + (convolved ? ["res", "an"] : [])
@@ -1526,7 +1527,7 @@ if constexpr (MD_MMA_OK) {
             mix_q[i] = v;
         }
     }
-    if (nbLocal == 0) {
+    if (nbLocal == 0 && (NQ != 1 || gsel == 0)) {
         #pragma unroll
         for (int i = 0; i < EPT; i++) { const int e = tid + NT * i; if (e < H) hg[(size_t(gsel) * rowsTotal + r) * H + e] = mix_q[i]; }
     }
@@ -1598,7 +1599,7 @@ if constexpr (MD_MMA_OK) {
         let body = """
 const int tgi = int(threadgroup_position_in_grid.x), gsel = (tgi * OUTS) / RANK, qsel = NQ == 3 ? gsel : 0;
 if (writer) {
-    for (int g = 0; g < NN; g++) {
+    for (int g = 0; g < (NQ == 1 ? 1 : NN); g++) {
         const int q = NQ == 3 ? g : 0;
         for (int i = 0; i < EPT; i++) { const int e = tid + NT * i; if (e < H) hg[(size_t(g) * rowsTotal + r) * H + e] = mix[q][i]; }
     }
@@ -1803,7 +1804,7 @@ if (tid < OUTS * SK) {
             ]
             if let c = convolved { t += [("KS", ks), ("LC", c.tokens == 1 ? 1 : 0), ("RR", referenceRounding), ("BOUNDARY", c.boundary), ("CAP", capture)] }
             else { t.append(("PT", partialType)) }
-            let outShapes = [[nn, rows, hidden], [rows, nn * rank]] + (convolved.map { [[rows, hidden], [capture ? rows : rows / $0.tokens, $0.state.dim(1), hidden]] } ?? [])
+            let outShapes = [[nq == 1 ? 1 : nn, rows, hidden], [rows, nn * rank]] + (convolved.map { [[rows, hidden], [capture ? rows : rows / $0.tokens, $0.state.dim(1), hidden]] } ?? [])
             return kernel.prepare(
                 template: t, grid: (rowThreads * (nn * rank / outs), rows, 1), threadGroup: (rowThreads, 1, 1),
                 outputShapes: outShapes, outputDTypes: [.float32, downType] + (convolved == nil ? [] : [.float32, dtype]))
@@ -1875,7 +1876,7 @@ if (tid < OUTS * SK) {
                         gl = fma(dv[j], float(gw[size_t(e) * RANK + j]), gl);
                     }
                 }
-                const float h = hg[base + e];
+                const float h = hg[(SHARED_H ? size_t(r) * H : base) + e];
                 const float mm = float(m[(size_t(r) * 4 + MSG0 + g) * H + e]);
                 const float v = (1.0f - metal::precise::tanh(fl)) * h + metal::precise::tanh(gl) * mm;
                 vals[base + e] = v;
@@ -1963,7 +1964,7 @@ if (tid < OUTS * SK) {
                 #pragma unroll
                 for (int r = 0; r < ROWS; r++) {
                     const size_t base = (size_t(g) * ROWS + r) * H;
-                    const float h = hg[base + e];
+                    const float h = hg[(SHARED_H ? size_t(r) * H : base) + e];
                     const float mm = float(m[(size_t(r) * 4 + MSG0 + g) * H + e]);
                     const float v =
                         (1.0f - metal::precise::tanh(fl[r])) * h + metal::precise::tanh(gl[r]) * mm;
@@ -2116,27 +2117,25 @@ if constexpr (RANK % 8 == 0 && sizeof(GWT) == 2) {
     }
 }
 if constexpr (ROWSPLIT) {
-    // Both lanes of a pair finish rows (forget lane: 0, 2, ...; gain lane: 1, 3, ...) with the
-    // same expression on the same two tanh values (forget, gain), selected by lane instead of
-    // branched: the per-row hg/m loads and vals store chain halves. Same values, same bits.
-    float tf[ROWS], tgn[ROWS];
-    #pragma unroll
-    for (int r = 0; r < ROWS; r++) { tf[r] = 0.0f; tgn[r] = 0.0f; }
+    // Forget owns the even row, gain the odd row. Exchange just the
+    // partner's missing value for each pair, including an unpaired last row.
+    float tv[ROWS];
     #pragma unroll
     for (int r = 0; r < ROWS; r++) {
-        if (r >= lr) break;
-        const float tv = metal::precise::tanh(acc[r]), other = simd_shuffle_xor(tv, xorMask);
-        tf[r] = isG ? other : tv;
-        tgn[r] = isG ? tv : other;
+        tv[r] = 0.0f;
+        if (r < lr) tv[r] = metal::precise::tanh(acc[r]);
     }
     #pragma unroll
     for (int j = 0; j < (ROWS + 1) / 2; j++) {
-        const int r = 2 * j + isG;
+        const int even = 2 * j, odd = min(even + 1, ROWS - 1);
+        if (even >= lr) break;
+        const float other = simd_shuffle_xor(isG ? tv[even] : tv[odd], xorMask);
+        const int r = even + isG;
         if (r < lr) {
-            const float fv = isG ? tf[min(2 * j + 1, ROWS - 1)] : tf[2 * j];
-            const float gv = isG ? tgn[min(2 * j + 1, ROWS - 1)] : tgn[2 * j];
+            const float fv = isG ? other : tv[even];
+            const float gv = isG ? tv[odd] : other;
             const size_t base = (size_t(g) * ROWS + r) * H;
-            vals[base + e] = (1.0f - fv) * hg[base + e] + gv * float(m[(size_t(r) * 4 + MSG0 + g) * H + e]);
+            vals[base + e] = (1.0f - fv) * hg[(SHARED_H ? size_t(r) * H : base) + e] + gv * float(m[(size_t(r) * 4 + MSG0 + g) * H + e]);
         }
     }
 } else {
@@ -2146,7 +2145,7 @@ for (int r = 0; r < ROWS; r++) {
     const float tv = metal::precise::tanh(acc[r]), other = simd_shuffle_xor(tv, xorMask);
     if (!isG) {
         const size_t base = (size_t(g) * ROWS + r) * H;
-        vals[base + e] = (1.0f - tv) * hg[base + e] + other * float(m[(size_t(r) * 4 + MSG0 + g) * H + e]);
+        vals[base + e] = (1.0f - tv) * hg[(SHARED_H ? size_t(r) * H : base) + e] + other * float(m[(size_t(r) * 4 + MSG0 + g) * H + e]);
     }
 }
 }
@@ -2179,12 +2178,12 @@ if (e < H) {
     const int r0 = isG, r1 = 2 + isG;
     if (r0 < ROWS) {
         const size_t b0 = (size_t(g) * ROWS + r0) * H;
-        hgh0 = hg[b0 + e];
+        hgh0 = hg[(SHARED_H ? size_t(r0) * H : b0) + e];
         mh0 = float(m[(size_t(r0) * 4 + MSG0 + g) * H + e]);
     }
     if (r1 < ROWS) {
         const size_t b1 = (size_t(g) * ROWS + r1) * H;
-        hgh1 = hg[b1 + e];
+        hgh1 = hg[(SHARED_H ? size_t(r1) * H : b1) + e];
         mh1 = float(m[(size_t(r1) * 4 + MSG0 + g) * H + e]);
     }
 }
@@ -2350,7 +2349,7 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
     private static func gateTailFlatSource(_ src: String) -> String {
         guard gateTailLoadsFirst else { return src }
         var s = replacingOnce(src, """
-    float tf[ROWS], tgn[ROWS];
+    float tv[ROWS];
 """, """
     constexpr int NJ = (ROWS + 1) / 2;
     float hgv[NJ], mvv[NJ];
@@ -2360,14 +2359,14 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
         hgv[j] = 0.0f; mvv[j] = 0.0f;
         if (r < lr) {
             const size_t base = (size_t(g) * ROWS + r) * H;
-            hgv[j] = hg[base + e];
+            hgv[j] = hg[(SHARED_H ? size_t(r) * H : base) + e];
             mvv[j] = float(m[(size_t(r) * 4 + MSG0 + g) * H + e]);
         }
     }
-    float tf[ROWS], tgn[ROWS];
+    float tv[ROWS];
 """)
         s = replacingOnce(
-            s, "vals[base + e] = (1.0f - fv) * hg[base + e] + gv * float(m[(size_t(r) * 4 + MSG0 + g) * H + e]);",
+            s, "vals[base + e] = (1.0f - fv) * hg[(SHARED_H ? size_t(r) * H : base) + e] + gv * float(m[(size_t(r) * 4 + MSG0 + g) * H + e]);",
             "vals[base + e] = (1.0f - fv) * hgv[j] + gv * mvv[j];")
         return s
     }
@@ -3991,23 +3990,24 @@ extension Inkling2Kernels {
             segmentedProduct((0 ..< nn).map { plane(pre, $0) }, gates.enumerated().map { Segment(input: $0.offset, weight: $0.element.down) }, outType: referenceRounding ? dtype : .float32)
         }) else { return nil }
         let lc = launchCache ?? LocalLaunchCache.current, args = [down, hg, messages] + fg
+        let sharedH = nn > 1 && hg.dim(0) == 1
         let mf = messages.dtype == .float32 ? 0 : messages.dtype == .bfloat16 ? 1 : 2
         if gateTailSharedEnabled, rows >= 2, rows <= 8, rows * rank * 4 <= 16 * 1024 {
             let ta = gateTailMultiThreads
             var key = LaunchKey(kernel: 57, dtype: dtype, weightType: down.dtype, a: hidden, b: rows)
-            key.c = nn * 100 + msg0; key.d = rank; key.e = gateType == .float32 ? 1 : 0; key.f = mf + 4 * ta
+            key.c = nn * 100 + msg0 + (sharedH ? 1 << 16 : 0); key.d = rank; key.e = gateType == .float32 ? 1 : 0; key.f = mf + 4 * ta
             return lc.launch(key) {
                 gateTailPartialMultiKernel.prepare(
-                    template: [("T", dtype), ("GWT", gateType), ("H", hidden), ("RANK", rank), ("NDT", nn * rank), ("MSG0", msg0), ("MT", messages.dtype), ("TA", ta), ("ROWS", rows)],
+                    template: [("T", dtype), ("GWT", gateType), ("H", hidden), ("RANK", rank), ("NDT", nn * rank), ("SHARED_H", sharedH), ("MSG0", msg0), ("MT", messages.dtype), ("TA", ta), ("ROWS", rows)],
                     grid: (1024, nn, 1), threadGroup: (ta, 1, 1), outputShapes: [[nn, rows, hidden], [nn, rows, 32]], outputDTypes: [.float32, .float32])
             }(args)
         }
         let ta = gateTailThreads
         var key = LaunchKey(kernel: 31, dtype: dtype, weightType: norms[0].dtype, a: hidden, b: rows)
-        key.c = nn * 100 + msg0; key.d = rank; key.e = gateType == .float32 ? 1 : 0; key.f = mf + 4 * ta
+        key.c = nn * 100 + msg0 + (sharedH ? 1 << 16 : 0); key.d = rank; key.e = gateType == .float32 ? 1 : 0; key.f = mf + 4 * ta
         return lc.launch(key) {
             gateTailPartialKernel.prepare(
-                template: [("T", dtype), ("GWT", gateType), ("H", hidden), ("RANK", rank), ("NDT", nn * rank), ("MSG0", msg0), ("MT", messages.dtype), ("TA", ta)],
+                template: [("T", dtype), ("GWT", gateType), ("H", hidden), ("RANK", rank), ("NDT", nn * rank), ("SHARED_H", sharedH), ("MSG0", msg0), ("MT", messages.dtype), ("TA", ta)],
                 grid: (1024 * rows, nn, 1), threadGroup: (ta, 1, 1), outputShapes: [[nn, rows, hidden], [nn, rows, 32]], outputDTypes: [.float32, .float32])
         }(args)
     }
@@ -4036,16 +4036,17 @@ extension Inkling2Kernels {
             segmentedProduct((0 ..< nn).map { plane(pre, $0) }, gates.enumerated().map { Segment(input: $0.offset, weight: $0.element.down) }, outType: referenceRounding ? dtype : .float32)
         }) else { return nil }
         let lc = launchCache ?? LocalLaunchCache.current
+        let sharedH = nn > 1 && hg.dim(0) == 1
         let mf = messages.dtype == .float32 ? 0 : messages.dtype == .bfloat16 ? 1 : 2
         let ta = nn == 1 ? 128 : gateTailFlatThreads
         let gtfHoist = useHoistedGateTail(rows: rows, rank: rank, gateType: gateType, hidden: hidden, threads: ta)
         var key = LaunchKey(kernel: 61, dtype: dtype, weightType: down.dtype, a: hidden, b: rows)
-        key.c = nn * 100 + msg0; key.d = rank
+        key.c = nn * 100 + msg0 + (sharedH ? 1 << 16 : 0); key.d = rank
         key.e = gateType == .float32 ? 1 : gateType == .float16 ? 2 : 0; key.f = mf + 4 * ta + (gateTailRowSplit ? 1024 : 0) + (gtfHoist ? (1 << 20) : 0)
         let lrScalar = liveRowsScalar(allowSkip: rows > 1)
         let vals = lc.launch(key) {
             (gtfHoist ? gateTailFlatHoistKernel : gateTailFlatKernel).prepare(
-                template: [("T", dtype), ("GWT", gateType), ("H", hidden), ("RANK", rank), ("NDT", nn * rank), ("MSG0", msg0), ("MT", messages.dtype), ("TA", ta), ("ROWS", rows), ("ROWSPLIT", gateTailRowSplit)],
+                template: [("T", dtype), ("GWT", gateType), ("H", hidden), ("RANK", rank), ("NDT", nn * rank), ("SHARED_H", sharedH), ("MSG0", msg0), ("MT", messages.dtype), ("TA", ta), ("ROWS", rows), ("ROWSPLIT", gateTailRowSplit)],
                 grid: (((2 * hidden + ta - 1) / ta) * ta, nn, 1), threadGroup: (ta, 1, 1),
                 outputShapes: [[nn, rows, hidden]], outputDTypes: [.float32])
         }([down, hg, messages] + fg + [lrScalar])[0]
@@ -4225,7 +4226,7 @@ extension Inkling2Kernels {
         let lrScalar = liveRowsScalar(allowSkip: true)
         let vals = launchCache.launch(key) {
             (gtfHoist ? gateTailFlatHoistKernel : gateTailFlatKernel).prepare(
-                template: [("T", dtype), ("GWT", gateType), ("H", hidden), ("RANK", rank), ("NDT", rank), ("MSG0", msg0), ("MT", messages.dtype), ("TA", ta), ("ROWS", rows), ("ROWSPLIT", gateTailRowSplit)],
+                template: [("T", dtype), ("GWT", gateType), ("H", hidden), ("RANK", rank), ("NDT", rank), ("SHARED_H", false), ("MSG0", msg0), ("MT", messages.dtype), ("TA", ta), ("ROWS", rows), ("ROWSPLIT", gateTailRowSplit)],
                 grid: (((2 * hidden + ta - 1) / ta) * ta, 1, 1), threadGroup: (ta, 1, 1),
                 outputShapes: [[1, rows, hidden]], outputDTypes: [.float32])
         }([down, hg, messages] + fg + [lrScalar])[0]
