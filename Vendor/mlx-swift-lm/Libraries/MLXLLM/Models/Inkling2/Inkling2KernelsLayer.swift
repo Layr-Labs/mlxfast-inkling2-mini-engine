@@ -4885,6 +4885,8 @@ extension Inkling2Kernels {
         else { state.setConvState(slot: slot, .postMLP, finished[2][.ellipsis, h...], input: finished[1].reshaped(b, l, h)) }
         let output = finished[0].reshaped(b, l, h)
         Inkling2Diagnostics.section?("post-mlp", [output, finished[2]])
+        // Every kernel of this visit is bound: a narrowed limit applies from the next visit.
+        if b == 1, l >= 3, Inkling2RowPrune.active { Inkling2RowPrune.visit(indices: indices, rows: l) }
         return output
     }
 }

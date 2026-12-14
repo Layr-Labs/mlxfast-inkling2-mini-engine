@@ -1401,12 +1401,16 @@ extension EngineLoopV2 {
         } else {
             siblingFlag = nil
         }
+        // One holder per verify graph: the target may narrow the limit while it builds
+        // the graph; the acceptance packet below binds the final (narrowed) scalar.
+        let rowLimitValue = rowLimit.map { CBv2MTPVerificationRowLimit.Value($0) }
         let target = try CBv2MTPSiblingVerifyFlag.$current.withValue(siblingFlag.map { .init($0) }) {
-            try CBv2MTPVerificationRowLimit.$current.withValue(rowLimit.map { .init($0) }) {
+            try CBv2MTPVerificationRowLimit.$current.withValue(rowLimitValue) {
                 try mtpBuildTargetVerification(
                     columns: targetColumns, draftBlock: blockDraftIDs, rows: verifyRows, driver: mtp)
             }
         }
+        let finalRowLimit = rowLimitValue?.array
         cacheInnerState.append(contentsOf: target.cacheInnerState)
         cacheInnerState.append(contentsOf: assistantEvalTargets)
         if CBv2StepProfiler.enabled {
@@ -1422,14 +1426,14 @@ extension EngineLoopV2 {
         {
             let total = draftIDs.dim(0) * draftIDs.dim(1) + target.scores.dim(0) + (hasSiblingFlag ? 1 : 0)
             if hasSiblingFlag, let siblingFlag {
-                let lim = rowLimit ?? Self.mtpLookupRowLimit
+                let lim = finalRowLimit ?? Self.mtpLookupRowLimit
                 acceptancePacket = cbv2MTPRowLimitedSiblingPacketKernel(
                     [draftIDs, target.scores, flags, lim, siblingFlag],
                     grid: (total, 1, 1), threadGroup: (min(total, 256), 1, 1),
                     outputShapes: [[total]], outputDTypes: [.int32])[0]
-            } else if let rowLimit {
+            } else if let finalRowLimit {
                 acceptancePacket = cbv2MTPRowLimitedPacketKernel(
-                    [draftIDs, target.scores, flags, rowLimit],
+                    [draftIDs, target.scores, flags, finalRowLimit],
                     grid: (total, 1, 1), threadGroup: (min(total, 256), 1, 1),
                     outputShapes: [[total]], outputDTypes: [.int32])[0]
             } else {
@@ -1446,9 +1450,9 @@ extension EngineLoopV2 {
                     CBv2NonFiniteLogits.invalidatingTargets(target.scores, flags: $0)
                 } ?? target.scores
             let packetDrafts: MLXArray
-            if let rowLimit {
+            if let finalRowLimit {
                 packetDrafts = cbv2MTPRowLimitedDraftsKernel(
-                    [draftIDs, rowLimit], grid: (k, 1, 1), threadGroup: (min(k, 256), 1, 1),
+                    [draftIDs, finalRowLimit], grid: (k, 1, 1), threadGroup: (min(k, 256), 1, 1),
                     outputShapes: [[1, k]], outputDTypes: [.int32])[0]
             } else { packetDrafts = draftIDs }
             var packetParts = [packetDrafts.reshaped([-1]), targetScores.reshaped([-1])]
