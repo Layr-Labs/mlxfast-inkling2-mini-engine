@@ -2934,7 +2934,7 @@ struct ink2e_mxsc3_regs { uint sw, baseP8; };
 
 template <int MODE, typename SC3T>
 __attribute__((always_inline))
-inline ink2e_mxsc3_regs ink2e_mxsc3_preload(const device SC3T* tileBase, uint rInTile, uint sub) {
+inline ink2e_mxsc3_regs ink2e_mxsc3_preload(const device SC3T* tileBase, uint rInTile, uint sub, uint lane = 0xFFFFFFFFu) {
     ink2e_mxsc3_regs r;
     const uint w = uint(tileBase[(rInTile << 3) | sub]);
     uint base;
@@ -2943,7 +2943,8 @@ inline ink2e_mxsc3_regs ink2e_mxsc3_preload(const device SC3T* tileBase, uint rI
         base = (sub & 1u) ? (other | (nib << 4)) : (nib | (other << 4));
     } else {
         const uint nib = w >> 12;
-        base = simd_shuffle(nib, ushort((rInTile << 3) | 4u)) | (simd_shuffle(nib, ushort((rInTile << 3) | 5u)) << 4);
+        const uint laneBase = (lane == 0xFFFFFFFFu) ? (rInTile << 3) : (lane & ~7u);
+        base = simd_shuffle(nib, ushort(laneBase | 4u)) | (simd_shuffle(nib, ushort(laneBase | 5u)) << 4);
     }
     r.sw = w; r.baseP8 = (base == 255u) ? 0u : (base + 8u);
     return r;
@@ -4118,6 +4119,10 @@ inline void ink2e_mxp6_dot_r1(
         var mx = source
         mx.replaceSubrange(start.lowerBound ..< end.lowerBound, with: """
             if (expert >= 0) {
+                const int sgPairs = (DT == 16 && PACK_PLAN && SINGLE && ROWS == 3 && TOPK == 8)
+                    ? int(ink2_pw >> 24u)
+                    : ((DT == 16 && PACK_PLAN && SINGLE && ROWS == 4 && TOPK == 8)
+                        ? (int(ink2_pw >> 30u) + 1) : pairs);
                 const auto ink2_list = ink2e_make_pair_list<PACK_PLAN, ROWS == 4>(order, ink2_pw, ink2_off);
                 const int sub = int(tid) % SK;
                 const int nl = int(tid) / SK;
@@ -4126,16 +4131,17 @@ inline void ink2e_mxp6_dot_r1(
                 const uint row = valid ? uint(n) : 0u;
                 const size_t r0 = size_t(expert) * uint(N) + row;
                 const auto tileBase = sc3 + (size_t(expert) * uint(N / 4) + (row >> 2)) * 32u;
-                const ink2e_mxsc3_regs scRegs = ink2e_mxsc3_preload<MODE>(tileBase, row & 3u, uint(sub));
+                const ink2e_mxsc3_regs scRegs = ink2e_mxsc3_preload<MODE>(tileBase, row & 3u, uint(sub), thread_index_in_simdgroup);
                 for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
-                    const int nb = SINGLE ? pairs : min(MAXP, pairs - first);
+                    const int nb = SINGLE ? sgPairs : min(MAXP, pairs - first);
+                    const int storePairs = SINGLE ? pairs : min(MAXP, pairs - first);
                     float acc[MAXP];
                     ink2e_group_mxfp8_sc3_r1<T, WT, K, SK, MAXP, 1, PF1, ALL_FIT, MXOPT, MX_U4, MX_PLANE>(
                         x, ink2_list + first, nb, w + (MX_PLANE ? (r0 >> 2) * (K + 32) : r0 * ink2_row_stride<2, K>()),
                         sc + r0 * ink2_scale_stride<2, K>(), scRegs, sub, acc, 1, row & 3u);
                     #pragma unroll
                     for (int p = 0; p < MAXP; p++) {
-                        if (p >= nb) break;
+                        if (p >= storePairs) break;
                         const float v = ink2e_chain_total<SK>(acc[p]);
                         if (valid && sub == 0) ysh[ink2_list[first + p]][nl] = static_cast<T>(v);
                     }
@@ -4293,7 +4299,7 @@ inline void ink2e_mxp6_dot_r1(
     static let mxActSublaneEnabled =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_W8_MX_ACT_SUBLANE"] != "0"
     private static let mxSc3SublaneEpilogue = """
-    if constexpr (PACK_PLAN && SINGLE && ACT_TABLE && SK == 8 && MAXP == 3) {
+    if constexpr (PACK_PLAN && SINGLE && ACT_TABLE && SK == 8 && (MAXP == 3 || MAXP == 4)) {
         float mine = ink2e_chain_total<SK>(acc[0]);
         #pragma unroll
         for (int p = 1; p < MAXP; ++p) {
@@ -5262,26 +5268,32 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                     req.rows == rows, groupRouting.count == 2, slots * downThreads <= 1024,
                     downThreads % 32 == 0, hidden % downPerTile == 0
                 {
+                    let useMxDT16 = fusedDownPostDT16Enabled && (rows == 3 || (rows == 4 && w12Rows4FastEnabled))
+                        && packedPlan && singleBlock
+                        && downThreads == 32 && downPerTile == 4 && hidden % 2 == 0
+                    let mxDT = useMxDT16 ? 16 : downThreads
+                    let mxPT = useMxDT16 ? 2 : downPerTile
                     let parTailShuf = fusedDownPostParallelRows && fusedDownPostParTailShuf
-                        && downPerTile * rows <= 32
+                        && mxPT * rows <= 32
                     let fusedKey = LaunchKey(
                         kernel: 197 + layoutFlags, dtype: x.dtype, weightType: down.weight.dtype,
                         a: downKey.a, b: hidden, c: intermediate, d: experts, e: topK,
                         f: rows + 100 * slots + 10_000 * (req.writeRT ? 1 : 0) + 20_000 * (req.referenceRounding ? 1 : 0)
                             + 40_000 * (fusedDownPostParallelRows ? 1 : 0)
-                            + 80_000 * (parTailShuf ? 1 : 0))
+                            + 80_000 * (parTailShuf ? 1 : 0)
+                            + 160_000 * (useMxDT16 ? 1 : 0))
                     let fusedLaunch = localLaunches.launch(fusedKey) {
                         let extra: [(String, any KernelTemplateArg)] =
                             [("MAXP", maxPairs), ("SINGLE", singleBlock), ("MODE", ps.mode), ("PF1", pf),
                              ("ALL_FIT", ps.allFit), ("MXOPT", mpOpt), ("MX_U4", moeBit4),
                              ("MX_PLANE", mxPlane != nil), ("PACK_PLAN", packedPlan),
-                             ("DT", downThreads), ("PT", downPerTile), ("H", hidden),
+                             ("DT", mxDT), ("PT", mxPT), ("H", hidden),
                              ("RR", req.referenceRounding), ("WRITE_RT", req.writeRT),
                              ("PARTAIL", fusedDownPostParallelRows), ("PARTAIL_SHUF", parTailShuf)]
                         return mxFusedKernel.prepare(
                             template: template(down, n: hidden, k: intermediate, pf: 1, shared: true) + extra,
-                            grid: (hidden / downPerTile * slots * downThreads, 1, 1),
-                            threadGroup: (slots * downThreads, 1, 1),
+                            grid: (hidden / mxPT * slots * mxDT, 1, 1),
+                            threadGroup: (slots * mxDT, 1, 1),
                             outputShapes: [[rows, hidden], req.writeRT ? [rows, hidden] : [1], [rows, 3, 2 * hidden]],
                             outputDTypes: [x.dtype, x.dtype, x.dtype])
                     }

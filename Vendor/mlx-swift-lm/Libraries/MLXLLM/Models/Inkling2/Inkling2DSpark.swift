@@ -5791,7 +5791,7 @@ public final class Inkling2DSparkModel: Module {
             let touchVectors = min(dsparkSlcBytes, o?.weight.nbytes ?? 0) / 128
             let attendedFlat: MLXArray
             var dsparkODep: MLXArray?
-            if touchVectors > 0, let o, o.fastKind == 7, c.headDim == 128 {
+            if touchVectors > 0, let o, (o.fastKind == 6 || o.fastKind == 7), c.headDim == 128 {
                 attendedFlat = Self.runCached(209, qRows, c.numAttentionHeads, touchVectors, sk,
                     [part[0], part[1], part[2], o.weight]) {
                     Self.sdpaMergeTouchKernel.prepare(
