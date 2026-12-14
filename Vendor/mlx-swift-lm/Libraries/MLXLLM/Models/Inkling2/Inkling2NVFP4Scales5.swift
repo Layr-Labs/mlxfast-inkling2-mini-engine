@@ -50,7 +50,7 @@ enum Inkling2ExpertWeightTiles {
     private static let lock = NSLock()
     nonisolated(unsafe) private static var entries: [UInt: Entry] = [:]
 
-    private static func identity(_ weight: MLXArray) -> UInt? {
+    fileprivate static func identity(_ weight: MLXArray) -> UInt? {
         var id: UInt = 0
         var cacheable = false
         guard _mlx_array_constant_cache_identity(&id, &cacheable, weight.ctx) == 0, cacheable
@@ -327,6 +327,9 @@ enum Inkling2NVFP4Scales5 {
                 let built = encodeAndVerify(sc, k: q.inputDimensions, format: q.format)
                 lock.withLock {
                     if banks[id] == nil { banks[id] = (sc, built) }
+                }
+                if built?.isMX == true {
+                    Inkling2MXPlane.warmDecode(q.weight, k: q.inputDimensions)
                 }
                 if bi == 0, mode6Enabled || logEnabled {
                     // One line per gate/up bank, through the lookup the launch sites use
@@ -1017,5 +1020,206 @@ if (bad != 0u) atomic_fetch_add_explicit((device atomic_uint*)stats, bad, memory
         let c1: UInt32 = (w1 >> 28) & 0xC
         let c2: UInt32 = (w2 >> 26) & 0x30
         return c0 | c1 | c2
+    }
+}
+
+/// Bit permutation of native E4M3 bytes. Each SIMD group keeps both the mixed
+/// planes and the constant planes, with the latter at the end of the buffer.
+enum Inkling2MXPlane {
+    static let enabled = true
+    static let promptWords = 32 + 2304 + 32
+
+    private struct Entry {
+        weak var owner: MLXArray?
+        let source: MLXArray
+        let layout: MLXArray
+    }
+
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var entries: [UInt: Entry] = [:]
+
+    static func decode(_ weight: MLXArray) -> MLXArray? {
+        guard enabled, let id = Inkling2ExpertWeightTiles.identity(weight) else { return nil }
+        return lock.withLock { entries[id]?.layout }
+    }
+
+    static func warmDecode(_ weight: MLXArray, k: Int) {
+        guard enabled, weight.ndim == 3, weight.dim(1) % 4 == 0, weight.dim(2) * 4 == k else {
+            return
+        }
+        let source = weight.sharingArray()
+        guard let id = Inkling2ExpertWeightTiles.identity(source) else { return }
+        lock.withLock {
+            entries = entries.filter { key, entry in
+                entry.owner != nil && (entry.owner !== weight || key == id)
+            }
+            guard entries[id] == nil, let layout = build(source, k: k, prompt: false) else {
+                return
+            }
+            entries[id] = Entry(owner: weight, source: source, layout: layout)
+        }
+    }
+
+    // K counts words in four decode rows or in the nine weight steps of a prompt chunk.
+    static let header = #"""
+        namespace ink2mx {
+        using namespace metal;
+
+        inline uint spread(uint nibble) {
+            return ((nibble & 15u) * 0x08102040u) & 0x40404040u;
+        }
+
+        template <uint K>
+        __attribute__((always_inline))
+        inline void load(const device uint* base, uint step, uint lane, thread uint4& lo, thread uint4& hi) {
+            constexpr uint count = K / 8u;
+            const uint width = (K == 1152u && step == 4u) ? 16u : 32u;
+            const uint2 meta = reinterpret_cast<const device uint2*>(base + K)[step];
+            const device uint* body = base + step * 224u;
+            const uint4 a = reinterpret_cast<const device uint4*>(body)[lane];
+            const uint2 b = reinterpret_cast<const device uint2*>(body + width * 4u)[lane];
+            const uint c = body[width * 6u + lane];
+            const uint flag = 1u << lane;
+            uint plane = 0xffffffffu;
+            if (meta.x & flag) {
+                plane = base[7u * count + meta.y + popcount(meta.x & (flag - 1u))];
+            }
+            constexpr uint m = 0x40404040u;
+            const uint last = ((a.x & m) >> 6u) | ((a.y & m) >> 5u) | ((a.z & m) >> 4u)
+                | ((a.w & m) >> 3u) | ((b.x & m) >> 2u) | ((b.y & m) >> 1u) | ((c & m) << 1u);
+            lo = (a & ~m) | uint4(spread(plane), spread(plane >> 4u), spread(plane >> 8u), spread(plane >> 12u));
+            hi = (uint4(b, c, last) & ~m) | uint4(spread(plane >> 16u), spread(plane >> 20u),
+                                                  spread(plane >> 24u), spread(plane >> 28u));
+        }
+        }
+        """#
+
+    private static let layoutHeader =
+        header + #"""
+
+            namespace ink2mx {
+            inline uint gather(uint x) {
+                return ((x >> 6u) & 1u) | ((x >> 13u) & 2u) | ((x >> 20u) & 4u) | ((x >> 27u) & 8u);
+            }
+            template <bool PROMPT, uint K>
+            inline uint sourceBlock(uint step, uint lane, uint width) {
+                if constexpr (PROMPT) return step * 32u + lane;
+                const uint perRow = width >> 2u;
+                return (lane / perRow) * (K / 32u) + step * 8u + lane % perRow;
+            }
+            }
+            """#
+
+    private static let pack = MLXFast.metalKernel(
+        name: "inkling2_mx_plane_permute", inputNames: ["raw"], outputNames: ["dst"],
+        source: #"""
+            constexpr uint prefix = PROMPT ? 32u : 0u, count = K / 8u;
+            const uint group = thread_position_in_grid.x >> 5u, lane = thread_index_in_simdgroup;
+            const device uint* src = raw + group * (K + prefix);
+            device uint* target = dst + group * (K + prefix + 32u);
+            if constexpr (PROMPT) target[lane] = src[lane];
+            const device uint4* values = reinterpret_cast<const device uint4*>(src + prefix);
+            device uint* base = target + prefix;
+            uint hot = 0u;
+            #pragma clang loop unroll(disable)
+            for (uint step = 0u; step * 32u < count; ++step) {
+                const uint width = min(32u, count - step * 32u);
+                const bool active = lane < width;
+                const uint block = ink2mx::sourceBlock<PROMPT, K>(step, lane, width);
+                uint plane = 0xffffffffu;
+                if (active) {
+                    const uint4 a = values[2u * block], b = values[2u * block + 1u];
+                    plane = ink2mx::gather(a.x) | (ink2mx::gather(a.y) << 4u)
+                          | (ink2mx::gather(a.z) << 8u) | (ink2mx::gather(a.w) << 12u)
+                          | (ink2mx::gather(b.x) << 16u) | (ink2mx::gather(b.y) << 20u)
+                          | (ink2mx::gather(b.z) << 24u) | (ink2mx::gather(b.w) << 28u);
+                    constexpr uint m = 0x40404040u;
+                    device uint* body = base + step * 224u;
+                    reinterpret_cast<device uint4*>(body)[lane] = (a & ~m)
+                        | (uint4(b.w << 6u, b.w << 5u, b.w << 4u, b.w << 3u) & m);
+                    reinterpret_cast<device uint2*>(body + width * 4u)[lane] = (b.xy & ~m)
+                        | (uint2(b.w << 2u, b.w << 1u) & m);
+                    body[width * 6u + lane] = (b.z & ~m) | ((b.w >> 1u) & m);
+                }
+                const uint flag = 1u << lane;
+                const uint mask = simd_sum(plane != 0xffffffffu ? flag : 0u);
+                if (lane == 0u) reinterpret_cast<device uint2*>(base + K)[step] = uint2(mask, hot);
+                if (active) {
+                    const uint rank = hot + popcount(mask & (flag - 1u));
+                    const uint cold = step * 32u + lane - rank;
+                    base[7u * count + ((mask & flag) ? rank : count - 1u - cold)] = plane;
+                }
+                hot += popcount(mask);
+            }
+            if (lane >= 2u * ((count + 31u) / 32u)) base[K + lane] = 0u;
+            """#, header: layoutHeader)
+
+    private static let verify = MLXFast.metalKernel(
+        name: "inkling2_mx_plane_check", inputNames: ["raw", "permuted"], outputNames: ["stats"],
+        source: #"""
+            constexpr uint prefix = PROMPT ? 32u : 0u, count = K / 8u;
+            const uint group = thread_position_in_grid.x >> 5u, lane = thread_index_in_simdgroup;
+            const device uint* src = raw + group * (K + prefix);
+            const device uint* target = permuted + group * (K + prefix + 32u);
+            const device uint* base = target + prefix;
+            const device uint4* values = reinterpret_cast<const device uint4*>(src + prefix);
+            uint bad = 0u, mixed = 0u;
+            if constexpr (PROMPT) bad += uint(src[lane] != target[lane]);
+            #pragma clang loop unroll(disable)
+            for (uint step = 0u; step * 32u < count; ++step) {
+                const uint width = min(32u, count - step * 32u);
+                const uint2 meta = reinterpret_cast<const device uint2*>(base + K)[step];
+                const uint n = popcount(meta.x);
+                if (meta.y != mixed || mixed + n > count || (width == 16u && (meta.x >> 16u))) {
+                    ++bad;
+                    break;
+                }
+                mixed += n;
+                if (lane < width) {
+                    const uint block = ink2mx::sourceBlock<PROMPT, K>(step, lane, width);
+                    uint4 lo, hi;
+                    ink2mx::load<K>(base, step, lane, lo, hi);
+                    bad += uint(any(lo != values[2u * block]) || any(hi != values[2u * block + 1u]));
+                }
+            }
+            for (uint i = mixed + lane; i < count; i += 32u) bad += uint(base[7u * count + i] != 0xffffffffu);
+            const uint errors = simd_sum(bad);
+            if (lane == 0u) {
+                if (errors) atomic_fetch_add_explicit((device atomic_uint*)stats, errors, memory_order_relaxed);
+                atomic_fetch_add_explicit((device atomic_uint*)(stats + 1), mixed, memory_order_relaxed);
+            }
+            """#, header: layoutHeader)
+
+    /// Keep the old layout if the bank fails the byte check or averages at least
+    /// twelve nonconstant lanes per 32. Count half tiles by their valid lanes.
+    static func build(_ raw: MLXArray, k: Int, prompt: Bool) -> MLXArray? {
+        guard enabled, raw.dtype == .uint32, Device.defaultDevice().deviceType == .gpu,
+            k == 2304 || k == 1152
+        else { return nil }
+        let words = prompt ? 2304 : k
+        let stride = words + (prompt ? 32 : 0)
+        guard raw.size > 0, raw.size % stride == 0 else { return nil }
+        let groups = raw.size / stride
+        guard groups <= Int(Int32.max) / (stride + 32) else { return nil }
+        let args: [(String, any KernelTemplateArg)] = [("PROMPT", prompt), ("K", words)]
+        let grid = (groups * 32, 1, 1)
+        let layout = pack(
+            [raw], template: args, grid: grid, threadGroup: (256, 1, 1),
+            outputShapes: [[groups, stride + 32]], outputDTypes: [.uint32])[0]
+        let stats = verify(
+            [raw, layout], template: args, grid: grid, threadGroup: (256, 1, 1),
+            outputShapes: [[2]], outputDTypes: [.uint32], initValue: 0)[0]
+        eval(layout, stats)
+        let result = stats.asArray(UInt32.self)
+        let lanes = groups * (words / 8)
+        let mixed = Int(result[1])
+        let ok = result[0] == 0 && mixed * 32 < lanes * 12
+        if Inkling2BytesProjection.codecLogEnabled || result[0] != 0 {
+            let stage = prompt ? "prompt" : "decode"
+            let rate = Double(mixed * 32) / Double(lanes)
+            let msg = "[MXPlane] \(stage) K=\(k) m=\(rate) mismatch=\(result[0]) enabled=\(ok)\n"
+            FileHandle.standardError.write(Data(msg.utf8))
+        }
+        return ok ? layout : nil
     }
 }

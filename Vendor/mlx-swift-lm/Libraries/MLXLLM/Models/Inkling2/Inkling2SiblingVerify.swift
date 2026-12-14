@@ -1,7 +1,13 @@
-// Wave 3A: Adaptive W=3 LoopSeer Root-Fork sibling verification carrier.
-// Propagates a device-resident `[1]` int32 flag (`0` = linear [carry, d0, d1],
-// `1` = sibling root-fork [carry, d0_top1, d0_top2]) through target attention
-// and short-convolution kernels with zero host sync and zero extra PSOs.
+// Wave 3A: Adaptive LoopSeer Root-Fork sibling verification carrier.
+// Propagates a device-resident `[1]` int32 flag through target attention and
+// short-convolution kernels with zero host sync and zero extra PSOs:
+// - W=3 (k=2): `0` = linear [carry, d0, d1], `1` = sibling [carry, d0_top1, d0_top2].
+// - W=4 (k=3): `0` = linear [carry, d0, d1, d2], `1` = sibling [carry, d0_top1, d1, d0_top2],
+//   `2` = depth-1 fork [carry, d0, d1_top1, d1_top2].
+// The sibling is always the last row. Flag `1`: logical position qstart + 1, attending the
+// keys up to qstart and its own key; its short-conv state is the one after the carry row.
+// Flag `2`: logical position qstart + 2 (second child of d0), attending the keys up to
+// qstart + 1 and its own key; its short-conv state is the one after the d0 row.
 import Foundation
 import MLX
 import MLXLMCommon
@@ -34,6 +40,37 @@ public enum Inkling2SiblingVerify {
         }
         return 0.28
     }()
+
+    /// Root fork for three-draft rounds (default on with `enabled`):
+    /// the last draft slot takes `d0_top2` when that beats the linear `d2` row.
+    public static let k3Enabled: Bool = enabled
+
+    /// Minimum `p(d0_top2)` for the three-draft fork.
+    public static let k3MinSecondProb: Float = 0.10
+
+    /// Minimum `p(d0_top2)` to upgrade `rowCount = 3 -> 4` with the fork (`2.0` = off).
+    public static let k3UpgradeThreshold: Float = 2.0
+
+    /// Minimum `p(d0_top2)` to fork with `rowCount = 2 -> 4` (`2.0` = off).
+    public static let k3Prev2Threshold: Float = 2.0
+
+    /// Minimum `p(d0_top2)` to fork with `rowCount = 1 -> 4` (`2.0` = off).
+    public static let k3Prev1Threshold: Float = 2.0
+
+    /// Fork when `p(d0_top2) * ratio > p(d0) p(d1) p(d2)`.
+    public static let k3Ratio: Float = 1.0
+
+    /// Depth-1 fork for three-draft rounds (default on with `k3Enabled`).
+    public static let k3Depth1Enabled: Bool = k3Enabled
+
+    /// Minimum `p(d0) p(d1_top2)` for the depth-1 fork.
+    public static let k3Depth1MinProb: Float = 0.10
+
+    /// Minimum `p(d0) p(d1_top2)` to upgrade `rowCount = 3 -> 4` (`2.0` = off).
+    public static let k3Depth1UpgradeThreshold: Float = 2.0
+
+    /// Depth-1 fork when `p(d0) p(d1_top2) * ratio > p(d0) p(d1) p(d2)`.
+    public static let k3Depth1Ratio: Float = 1.0
 
     /// Zero-overhead device-only `p1`-gated fork-vs-chain mode (`DARKBLOOM_INKLING2_P1_FORK=0..3`, default `1`):
     /// - `0`: exact baseline (`T=1.0, FB=1.0, minP=0.15, upT=0.28`, gate off)
