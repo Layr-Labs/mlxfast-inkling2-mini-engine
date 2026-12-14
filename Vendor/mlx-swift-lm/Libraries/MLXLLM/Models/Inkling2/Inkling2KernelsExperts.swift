@@ -3692,7 +3692,7 @@ inline void ink2e_mxp6_dot_r1(
                 ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, TOPK, (MODE == 6 ? 1 : MODE), PF1, MPOPT, ALL_FIT, SPLIT, NP4_OPT, WTILE, DEC_UNPACK, DEC_BITREV, SW_SHIFT, NARROW_MUL, UP_PLANE3>(
                     x, ink2_list + first, nb, wBase,
                     sc + r0 * ink2_scale_stride<1, K>(), scRegs, sub, acc, 1, row % (K == 2304 ? 8u : 4u), firstWeight);
-                if constexpr (PACK_PLAN && SINGLE && ACT_TABLE && SK == 8 && MAXP == 3) {
+                if constexpr (PACK_PLAN && SINGLE && ACT_TABLE && SK == 8 && MAXP >= 2 && MAXP <= 4) {
                     // The p-th ordered dot lands on sublane p in both halves.
                     float mine = ink2e_chain_total<SK>(acc[0]);
                     #pragma unroll
@@ -4179,7 +4179,7 @@ inline void ink2e_mxp6_dot_r1(
     static let mxActSublaneEnabled =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_W8_MX_ACT_SUBLANE"] != "0"
     private static let mxSc3SublaneEpilogue = """
-    if constexpr (PACK_PLAN && SINGLE && ACT_TABLE && SK == 8 && MAXP == 3) {
+    if constexpr (PACK_PLAN && SINGLE && ACT_TABLE && SK == 8 && MAXP >= 2 && MAXP <= 4) {
         float mine = ink2e_chain_total<SK>(acc[0]);
         #pragma unroll
         for (int p = 1; p < MAXP; ++p) {

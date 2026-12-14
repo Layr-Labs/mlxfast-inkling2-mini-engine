@@ -1396,7 +1396,7 @@ extension Inkling2Kernels {
     /// the row mix for `r`, keeps `gsel`'s gate input in threadgroup memory,
     /// and computes `OUTS` down outputs with `SK` lanes each (exact split-GEMV
     /// bits). Threadgroup `grid.x == 0` writes `hg` (and `res`/`an`).
-    private static func mixDownKernel(convolved: Bool, hoist: Bool = false, deferLiveRows: Bool = false) -> MLXFast.MLXFastKernel {
+    private static func mixDownKernel(convolved: Bool, hoist: Bool = false, deferLiveRows: Bool = false, coded: Bool = false) -> MLXFast.MLXFastKernel {
         let partialInputs = convolved ? ["a", "ap", "cw", "hid"] : ["p"]
         let outputs = ["hg", "dn"] + (convolved ? ["res", "an"] : [])
         var head = replacingOnce(
@@ -1418,7 +1418,34 @@ extension Inkling2Kernels {
             head, "const int rowsTotal = int(threadgroups_per_grid.x);",
             "const int rowsTotal = int(threadgroups_per_grid.y);\n    const bool writer = threadgroup_position_in_grid.x == 0;"
         )
-        head += """
+        head += coded ? """
+            constexpr bool MD_MMA_OK = MMA_DOWN && sizeof(PO) == 2 && metal::is_same_v<PO, DWT> && metal::is_same_v<OPT, PO>;
+            constexpr int MD_NITER = MD_MMA_OK ? ((KD / 32) / SK) : 1;
+            constexpr int MD_PF = (OUTS == 8 && MD_NITER >= 6) ? 6 : (MD_NITER < 3 ? MD_NITER : 3);
+            constexpr int MD_HOIST_PF = (HOIST_DW && MD_MMA_OK) ? (MD_PF < 3 ? MD_PF : 3) : 0;
+            constexpr int MD_NSB = KD / 32;
+            const int md_tgi = int(threadgroup_position_in_grid.x), md_nb0 = md_tgi * OUTS;
+            const int md_gsel = md_nb0 / RANK, md_nbLocal = md_nb0 % RANK;
+            const bool md_isMMA = sgi < OUTS;
+            const int md_tileI = sgi / SK, md_ks = sgi % SK;
+            const int md_qid = lane / 4, md_fm = (md_qid & 4) + ((lane / 2) % 4), md_fn = (md_qid & 2) * 2 + (lane % 2) * 2;
+            const int md_sub = md_fn / 2;
+            const uint md_wrow = uint(md_nb0 + md_tileI * 8 + md_fm);
+            const size_t md_sbBase = size_t(md_wrow) * (MD_NSB * 12u) + uint(md_sub) * 2u;
+            const uint md_cOff = 8u - uint(md_sub);
+            uint2 md_wbs[MD_PF];
+            uint md_wbc[MD_PF];
+            if constexpr (MD_HOIST_PF > 0) {
+                if (md_isMMA) {
+                    #pragma unroll
+                    for (int p = 0; p < MD_HOIST_PF; p++) {
+                        const size_t at = md_sbBase + size_t(md_ks + p * SK) * 12u;
+                        md_wbs[p] = *((const device uint2*)(dwPack + at));
+                        md_wbc[p] = dwPack[at + md_cOff];
+                    }
+                }
+            }
+            """ : """
             constexpr bool MD_MMA_OK = MMA_DOWN && sizeof(PO) == 2 && metal::is_same_v<PO, DWT> && metal::is_same_v<OPT, PO>;
             constexpr int MD_NITER = MD_MMA_OK ? ((KD / 32) / SK) : 1;
             constexpr int MD_PF = (OUTS == 8 && MD_NITER >= 6) ? 6 : (MD_NITER < 3 ? MD_NITER : 3);
@@ -1694,15 +1721,50 @@ if (tid < OUTS * SK) {
                 fallbackBody = "if (r >= min(rowsTotal, max(1, liveRows[0]))) return;\n" + fallbackBody
             }
         }
+        if coded {
+            mma = replacingOnce(mma, "    const device uint4* wp = md_wp;",
+                "    const uint wrow = md_wrow;\n    const size_t sbBase = md_sbBase;\n    const uint cOff = md_cOff;\n    const int sub = md_sub;")
+            mma = replacingOnce(mma, "            for (int p = MD_HOIST_PF; p < PF; p++) md_wb[p] = wp[(ks + p * SK) * 4];",
+                """
+                            for (int p = MD_HOIST_PF; p < PF; p++) {
+                                const size_t at = sbBase + size_t(ks + p * SK) * 12u;
+                                md_wbs[p] = *((const device uint2*)(dwPack + at));
+                                md_wbc[p] = dwPack[at + cOff];
+                            }
+                """)
+            mma = replacingOnce(mma,
+                """
+                                const uint4 cur = md_wb[p];
+                                if (i + PF < NITER) md_wb[p] = wp[(ks + (i + PF) * SK) * 4];
+                                const int s = ks + i * SK;
+                                const uint4 xw = *((const threadgroup uint4*)(xs + s * 32 + xoff));
+                                ink2_md_mma_4pairs<PO>(acc, cur, ushort4(xw >> sh));
+                """,
+                """
+                                const uint2 cs = md_wbs[p];
+                                const uint cc = md_wbc[p];
+                                if (i + PF < NITER) {
+                                    const size_t at = sbBase + size_t(ks + (i + PF) * SK) * 12u;
+                                    md_wbs[p] = *((const device uint2*)(dwPack + at));
+                                    md_wbc[p] = dwPack[at + cOff];
+                                }
+                                const int s = ks + i * SK;
+                                const uint4 xw = *((const threadgroup uint4*)(xs + s * 32 + xoff));
+                                const bfloat4 ub = as_type<bfloat4>(ushort4(xw >> sh));
+                                bytes_decode_mma_4x_bf16(acc, cs, cc, dwEsc, dwOffs, wrow, s * 32 + sub * 8, uint(BASE), ub, ub);
+                """)
+        }
         return MLXFast.metalKernel(
-            name: "inkling2_layer_mix_down_\(convolved ? "conv" : "given")" + (hoist ? (deferLiveRows ? "_h2" : "_h") : ""),
+            name: "inkling2_layer_mix_down_\(convolved ? "conv" : "given")" + (hoist ? (deferLiveRows ? "_h2" : "_h") : "") + (coded ? "_c12" : ""),
             inputNames: partialInputs + [
                 "b0", "b1", "b2", "b3", "b4", "b5", "qy", "nw0", "nw1", "nw2", "m", "prm",
-                "dw0", "dw1", "dw2",
-            ] + (convolved ? ["lp", "liveRows"] : ["liveRows"]),
+            ] + (coded ? ["dwPack", "dwEsc", "dwOffs"] : ["dw0", "dw1", "dw2"])
+              + (convolved ? ["lp", "liveRows"] : ["liveRows"]),
             outputNames: outputs,
-            source: head + "\n" + (convolved ? conv : mixPartialGiven) + "\n" + mma + "\n" + fallbackBody + "\n" + body,
-            header: rowHeader + stagedLoaderHeader + mmaHelper,
+            source: coded
+                ? (head + "\n" + (convolved ? conv : mixPartialGiven) + "\n" + mma)
+                : (head + "\n" + (convolved ? conv : mixPartialGiven) + "\n" + mma + "\n" + fallbackBody + "\n" + body),
+            header: rowHeader + stagedLoaderHeader + mmaHelper + (coded ? "\n" + Inkling2BytesRows.codecHelpers : ""),
             ensureRowContiguous: !convolved)
     }
 
@@ -1711,6 +1773,13 @@ if (tid < OUTS * SK) {
     ]
     private static let mixDownGivenHoistKernel = mixDownKernel(convolved: false, hoist: true)
     private static let mixDownGivenHoistV2Kernel = mixDownKernel(convolved: false, hoist: true, deferLiveRows: true)
+    private static let mixDownCodedKernels = [
+        mixDownKernel(convolved: false, coded: true), mixDownKernel(convolved: true, coded: true),
+    ]
+    private static let mixDownGivenHoistCodedKernel = mixDownKernel(convolved: false, hoist: true, coded: true)
+    private static let mixDownGivenHoistV2CodedKernel = mixDownKernel(convolved: false, hoist: true, deferLiveRows: true, coded: true)
+    private static let codedLayerWeightsEnabled: Bool =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_CODED_LAYER_WEIGHTS"] != "0"
 
     /// Down-projection outputs per threadgroup of the fused mix + down
     /// (`DARKBLOOM_INKLING2_MIXDOWN_OUTS`: 4, 8, 16 or 32; default adaptive
@@ -1749,6 +1818,7 @@ if (tid < OUTS * SK) {
         messages: MLXArray, msg0: Int, eps: Float, dtype: DType, rows: Int, hidden: Int,
         capture: Bool = false, flatWeight: MLXArray? = nil, convKernel: Int? = nil,
         preValidatedDown: (downs3: [MLXArray], rank: Int, dtype: DType)? = nil,
+        codedBank: Inkling2BytesRows? = nil,
         epsParams: MLXArray? = nil, tokensParams: MLXArray? = nil, launchCache: LocalLaunchCache? = nil
     ) -> [MLXArray]? {
         let nn = norms.count, maxRows = mixDownMultiRowEnabled ? 8 : 1
@@ -1781,18 +1851,22 @@ if (tid < OUTS * SK) {
         let normType = norms[0].dtype, partialType = partial?.dtype ?? .float32
         let downType: DType = referenceRounding ? dtype : .float32
         let ks = convKernel ?? convolved?.weight.dim(-1) ?? 0
-        var key = LaunchKey(kernel: 45, dtype: dtype, weightType: dwType, a: hidden, b: rank)
+        let useCoded = codedLayerWeightsEnabled && mmaDown && gateInputType == .bfloat16 && dwType == .bfloat16 && opt == .bfloat16 && codedBank != nil
+        var key = LaunchKey(kernel: useCoded ? 145 : 45, dtype: dtype, weightType: dwType, a: hidden, b: rank)
         key.c = s * 1000 + nq * 100 + nn * 10 + msg0
         key.d = (convolved == nil ? 0 : 1) + (capture ? 2 : 0) + (convolved?.boundary == true ? 4 : 0)
             + (partialType == .float32 ? 8 : 0) + (normType == .float32 ? 16 : 0)
             + (messages.dtype == .float32 ? 0 : messages.dtype == .bfloat16 ? 32 : 64)
+            + (useCoded ? (codedBank!.base << 10) : 0)
         key.e = (convolved?.tokens ?? 0) + 1000 * ks
         let hoistDW = mixDownHoistDW
         key.f = outs + 1000 * rows + (mmaDown ? 100_000 : 0) + (hoistDW ? 200_000 : 0)
         let mdHoist = (skHoist & 8) != 0 && convolved == nil && mmaDown && hoistDW
         let mdHoistV2 = mdHoist && (skHoist & 64) != 0
         if mdHoist { key.f += mdHoistV2 ? (2 << 20) : (1 << 20) }
-        let kernel = mdHoistV2 ? mixDownGivenHoistV2Kernel : (mdHoist ? mixDownGivenHoistKernel : mixDownKernels[convolved == nil ? 0 : 1])
+        let kernel = useCoded
+            ? (mdHoistV2 ? mixDownGivenHoistV2CodedKernel : (mdHoist ? mixDownGivenHoistCodedKernel : mixDownCodedKernels[convolved == nil ? 0 : 1]))
+            : (mdHoistV2 ? mixDownGivenHoistV2Kernel : (mdHoist ? mixDownGivenHoistKernel : mixDownKernels[convolved == nil ? 0 : 1]))
         let launch = (launchCache ?? LocalLaunchCache.current).launch(key) {
             var t: [(String, any KernelTemplateArg)] = [
                 ("T", dtype), ("NWT", normType), ("H", hidden), ("S", s), ("NQ", nq), ("NN", nn),
@@ -1800,6 +1874,7 @@ if (tid < OUTS * SK) {
                 ("RANK", rank), ("OUTS", outs), ("SK", sk), ("OPT", opt), ("DOT", downType),
                 ("MMA_DOWN", mmaDown), ("HOIST_DW", hoistDW),
             ]
+            if useCoded { t.append(("BASE", codedBank!.base)) }
             if let c = convolved { t += [("KS", ks), ("LC", c.tokens == 1 ? 1 : 0), ("RR", referenceRounding), ("BOUNDARY", c.boundary), ("CAP", capture)] }
             else { t.append(("PT", partialType)) }
             let outShapes = [[nn, rows, hidden], [rows, nn * rank]] + (convolved.map { [[rows, hidden], [capture ? rows : rows / $0.tokens, $0.state.dim(1), hidden]] } ?? [])
@@ -1812,7 +1887,11 @@ if (tid < OUTS * SK) {
         inp.reserveCapacity(convolved == nil ? 17 : 21)
         for i in 0 ..< 6 { inp.append(i < blocks.count ? blocks[i] : dT) }
         inp += [queries ?? layerConstants.dummy(.float32), norms[0], norms[min(1, ln)], norms[min(2, ln)], messages, epsParams ?? layerConstants.param(eps)]
-        inp += preValidatedDown?.downs3 ?? [gates[0].down, gates[min(1, ln)].down, gates[min(2, ln)].down]
+        if useCoded, let bank = codedBank {
+            inp += [bank.packed, bank.escapes, bank.rowOffsets]
+        } else {
+            inp += preValidatedDown?.downs3 ?? [gates[0].down, gates[min(1, ln)].down, gates[min(2, ln)].down]
+        }
         if let c = convolved { inp.append(tokensParams ?? layerConstants.tokenCount(c.tokens)) }
         inp.append(liveRowsScalar(allowSkip: rows > 1))
         return launch(inp)
@@ -2397,6 +2476,60 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
             }
             """
 
+    private static let fusedMlpRouterCodedHeader =
+        fusedMlpRouterHeader + "\n" + Inkling2BytesRows.codecHelpers
+
+    private static let fusedRouterCodedPrefetchDecl = """
+        if (tid < E) {
+            atomic_store_explicit(&mlo[tid], 0u, memory_order_relaxed);
+            if constexpr (PAIRS > 32) atomic_store_explicit(&mhi[tid], 0u, memory_order_relaxed);
+        }
+        const bool isMMA = (sgi < NG * SK);
+        const int og = sgi / SK, ks = sgi % SK, nb0 = grp * OPG + og * 8;
+        const int qid = lane / 4, fm = (qid & 4) + ((lane / 2) % 4), fn = (qid & 2) * 2 + (lane % 2) * 2;
+        const uint sh = (fm & 1) ? 16u : 0u;
+        const int sub = fn / 2, xoff = (fm / 2) * 8;
+        constexpr int NSB = H / 32;
+        const uint wrow = uint(nb0 + fm);
+        const size_t sbBase = size_t(wrow) * (NSB * 12u) + uint(sub) * 2u;
+        const uint cOff = 8u - uint(sub);
+        uint2 wbs[PF];
+        uint wbc[PF];
+        if (isMMA) {
+            #pragma unroll
+            for (int p = 0; p < PF; p++) {
+                const size_t at = sbBase + size_t(ks + p * SK) * 12u;
+                wbs[p] = *((const device uint2*)(rwPack + at));
+                wbc[p] = rwPack[at + cOff];
+            }
+        }
+        """
+
+    private static var fusedRouterCodedTail: String {
+        replacingOnce(
+            fusedRouterTail,
+            """
+                            const uint4 cur = wb[p];
+                            if (i + PF < NITER) wb[p] = wp[(ks + (i + PF) * SK) * 4];
+                            const int s = ks + i * SK;
+                            const uint4 xw = *((const threadgroup uint4*)(xs + s * 32 + xoff));
+                            ink2_fr_mma_4pairs<T>(acc, cur, ushort4(xw >> sh));
+            """,
+            """
+                            const uint2 cs = wbs[p];
+                            const uint cc = wbc[p];
+                            if (i + PF < NITER) {
+                                const size_t at = sbBase + size_t(ks + (i + PF) * SK) * 12u;
+                                wbs[p] = *((const device uint2*)(rwPack + at));
+                                wbc[p] = rwPack[at + cOff];
+                            }
+                            const int s = ks + i * SK;
+                            const uint4 xw = *((const threadgroup uint4*)(xs + s * 32 + xoff));
+                            const bfloat4 ub = as_type<bfloat4>(ushort4(xw >> sh));
+                            bytes_decode_mma_4x_bf16(acc, cs, cc, rwEsc, rwOffs, wrow, s * 32 + sub * 8, uint(BASE), ub, ub);
+            """)
+    }
+
     private static let fusedRouterPrefetchDecl = """
         if (tid < E) {
             atomic_store_explicit(&mlo[tid], 0u, memory_order_relaxed);
@@ -2613,7 +2746,7 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
 
     /// Fused (post-attention conv or given residual) + block-residual mix + MLP RMSNorm +
     /// multi-row router + expert plan for non-gate visits (`ROWS = 2..8`, `E = 128`, `SK = 8`).
-    private static func mixNormRouterKernel(convolved: Bool, hoist: Bool = false, deferLiveRows: Bool = false) -> MLXFast.MLXFastKernel {
+    private static func mixNormRouterKernel(convolved: Bool, hoist: Bool = false, deferLiveRows: Bool = false, coded: Bool = false) -> MLXFast.MLXFastKernel {
         let partialSrc: String
         if convolved {
             var conv = replacingOnce(
@@ -2748,16 +2881,21 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
         let partialInputs = convolved ? ["a", "ap", "cw", "hid"] : ["p"]
         let middleInputs = ["b0", "b1", "b2", "b3", "b4", "b5", "qy", "nw0", "prm"]
             + (convolved ? ["lp", "liveRows"] : ["liveRows"])
-            + ["rw", "rbias", "rparams", "counters"]
+            + (coded ? ["rwPack", "rwEsc", "rwOffs"] : ["rw"])
+            + ["rbias", "rparams", "counters"]
         let outputs = ["mlpOut"] + (convolved ? ["res", "an"] : [])
             + ["indices", "weights", "selection", "logits", "items", "order"]
-        var hd = head, bd = body, tl = fusedRouterTail
+        var hd = head, bd = body, tl = coded ? fusedRouterCodedTail : fusedRouterTail
+        let pfDecl = coded ? fusedRouterCodedPrefetchDecl : fusedRouterPrefetchDecl
+        if coded {
+            bd = replacingOnce(bd, fusedRouterPrefetchDecl, pfDecl)
+        }
         if hoist {
             // `SK_HOIST & 4`: router weight prefetch, queries and norm weights before the row mix.
-            bd = replacingOnce(bd, fusedRouterPrefetchDecl, "")
+            bd = replacingOnce(bd, pfDecl, "")
             bd = replacingOnce(bd, "qv[i] = e < H ? qy[e] : 0.0f;", "qv[i] = qvh[i];")
             bd = replacingOnce(bd, "float(nw0[e])", "nwh[i]")
-            hd += "\n" + fusedRouterPrefetchDecl + "\n" + """
+            hd += "\n" + pfDecl + "\n" + """
                 float qvh[EPT], nwh[EPT];
                 #pragma unroll
                 for (int i = 0; i < EPT; i++) {
@@ -2779,11 +2917,11 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
             }
         }
         return MLXFast.metalKernel(
-            name: (convolved ? "inkling2_mix_conv_norm_router" : "inkling2_mix_given_norm_router") + (hoist ? (deferLiveRows ? "_h2" : "_h") : ""),
+            name: (convolved ? "inkling2_mix_conv_norm_router" : "inkling2_mix_given_norm_router") + (hoist ? (deferLiveRows ? "_h2" : "_h") : "") + (coded ? "_c12" : ""),
             inputNames: partialInputs + middleInputs,
             outputNames: outputs,
             source: hd + "\n" + partialSrc + "\n" + bd + "\n" + tl,
-            header: fusedMlpRouterHeader,
+            header: coded ? fusedMlpRouterCodedHeader : fusedMlpRouterHeader,
             ensureRowContiguous: !convolved,
             mutableInputs: ["counters"])
     }
@@ -2792,6 +2930,10 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
     private static let mixGivenNormRouterKernel = mixNormRouterKernel(convolved: false)
     private static let mixGivenNormRouterHoistKernel = mixNormRouterKernel(convolved: false, hoist: true)
     private static let mixGivenNormRouterHoistV2Kernel = mixNormRouterKernel(convolved: false, hoist: true, deferLiveRows: true)
+    private static let mixConvNormRouterCodedKernel = mixNormRouterKernel(convolved: true, coded: true)
+    private static let mixGivenNormRouterCodedKernel = mixNormRouterKernel(convolved: false, coded: true)
+    private static let mixGivenNormRouterHoistCodedKernel = mixNormRouterKernel(convolved: false, hoist: true, coded: true)
+    private static let mixGivenNormRouterHoistV2CodedKernel = mixNormRouterKernel(convolved: false, hoist: true, deferLiveRows: true, coded: true)
 
     /// Fused `gate_tail_scale_reduce` + multi-row router + expert plan for MLP message-gate visits
     /// (`ROWS = 2..8`, `E = 128`, `SK = 8`): eliminates the standalone `gate_tail_scale_reduce`
@@ -2831,6 +2973,45 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
             return s
         }(),
         header: fusedMlpRouterHeader,
+        mutableInputs: ["counters"])
+
+    private static let gateTailScaleRouterCodedKernel = MLXFast.metalKernel(
+        name: "inkling2_gate_tail_scale_router_c12",
+        inputNames: ["vals", "nw", "prm", "liveRows", "rwPack", "rwEsc", "rwOffs", "rbias", "rparams", "counters"],
+        outputNames: ["mlpOut", "indices", "weights", "selection", "logits", "items", "order"],
+        source: gateTailScaleRouterBody + "\n" + fusedRouterCodedPrefetchDecl + "\n" + fusedRouterCodedTail,
+        header: fusedMlpRouterCodedHeader,
+        mutableInputs: ["counters"])
+
+    private static var gateTailScaleRouterHoistCodedSource: String {
+        var s = replacingOnce(gateTailScaleRouterHoistSource, fusedRouterPrefetchDecl, fusedRouterCodedPrefetchDecl)
+        s = replacingOnce(s, fusedRouterTail, fusedRouterCodedTail)
+        return s
+    }
+
+    private static let gateTailScaleRouterHoistCodedKernel = MLXFast.metalKernel(
+        name: "inkling2_gate_tail_scale_router_h_c12",
+        inputNames: ["vals", "nw", "prm", "liveRows", "rwPack", "rwEsc", "rwOffs", "rbias", "rparams", "counters"],
+        outputNames: ["mlpOut", "indices", "weights", "selection", "logits", "items", "order"],
+        source: gateTailScaleRouterHoistCodedSource,
+        header: fusedMlpRouterCodedHeader,
+        mutableInputs: ["counters"])
+
+    private static let gateTailScaleRouterHoistV2CodedKernel = MLXFast.metalKernel(
+        name: "inkling2_gate_tail_scale_router_h2_c12",
+        inputNames: ["vals", "nw", "prm", "liveRows", "rwPack", "rwEsc", "rwOffs", "rbias", "rparams", "counters"],
+        outputNames: ["mlpOut", "indices", "weights", "selection", "logits", "items", "order"],
+        source: {
+            var s = gateTailScaleRouterHoistCodedSource
+            s = replacingOnce(s, "const size_t rH = size_t(r) * H;",
+                "const size_t rH = size_t(r) * H;\n            const float rbi = tid < OPG ? rbias[grp * OPG + tid] : 0.0f;\n            const float epsH = prm[0];")
+            s = replacingOnce(s, "red[NSGP] = metal::precise::rsqrt(t / float(H) + prm[0]);",
+                "red[NSGP] = metal::precise::rsqrt(t / float(H) + epsH);")
+            s = replacingOnce(s, "atomic_store_explicit(&selOut[size_t(r) * E + e], sc + rbias[e], memory_order_relaxed);",
+                "atomic_store_explicit(&selOut[size_t(r) * E + e], sc + rbi, memory_order_relaxed);")
+            return s
+        }(),
+        header: fusedMlpRouterCodedHeader,
         mutableInputs: ["counters"])
 
     private static var gateTailScaleRouterHoistSource: String {
@@ -3954,7 +4135,7 @@ extension Inkling2Kernels {
 
     private static func rowMixGivenNormRouter(
         partial: MLXArray, blocks: [MLXArray], queries: MLXArray?, norm: MLXArray,
-        router: Inkling2Router, routerWeight w: MLXArray, eps: Float,
+        router: Inkling2Router, routerWeight w: MLXArray, routerCoded: Inkling2BytesRows? = nil, eps: Float,
         dtype: DType, rows: Int, hidden: Int, epsParams: MLXArray,
         packPlan: Bool = false, launchCache: LocalLaunchCache
     ) -> (mlpInput: MLXArray, indices: MLXArray, weights: MLXArray, selection: MLXArray)?
@@ -3975,19 +4156,26 @@ extension Inkling2Kernels {
         let descItems = (expertMoeR3Opt & 4) != 0
         let opg = fusedMlpRouterOPG
         let packed = packPlan && (rows <= 3 || (rows == 4 && w12Rows4FastEnabled)) && topK == 8
-        var key = LaunchKey(kernel: 68, dtype: dtype, weightType: norm.dtype, a: hidden, b: rows, c: s * 1000 + nq * 100 + topK)
+        let bank = (codedLayerWeightsEnabled && dtype == .bfloat16) ? routerCoded : nil
+        var key = LaunchKey(kernel: bank != nil ? 168 : 68, dtype: dtype, weightType: norm.dtype, a: hidden, b: rows, c: s * 1000 + nq * 100 + topK)
         key.d = slot + (descItems ? 4 : 0) + (packed ? 8 : 0)
         key.e = experts + 1000 * opg
+        if let bank { key.f = bank.base }
         let routerHoist = (skHoist & 4) != 0
         let routerHoistV2 = routerHoist && (skHoist & 64) != 0
         if routerHoist { key.e += routerHoistV2 ? (2 << 20) : (1 << 20) }
         let launch = launchCache.launch(key) {
-            (routerHoistV2 ? mixGivenNormRouterHoistV2Kernel : (routerHoist ? mixGivenNormRouterHoistKernel : mixGivenNormRouterKernel)).prepare(
-                template: [
-                    ("T", dtype), ("NWT", norm.dtype), ("H", hidden), ("S", s), ("NQ", nq),
-                    ("E", experts), ("TOPK", topK), ("SK", sk), ("OPG", opg), ("ROWS", rows), ("ITEMS", slots), ("SLOT", slot),
-                    ("DESC_ITEMS", descItems), ("PACK_PLAN", packed),
-                ],
+            let k = bank != nil
+                ? (routerHoistV2 ? mixGivenNormRouterHoistV2CodedKernel : (routerHoist ? mixGivenNormRouterHoistCodedKernel : mixGivenNormRouterCodedKernel))
+                : (routerHoistV2 ? mixGivenNormRouterHoistV2Kernel : (routerHoist ? mixGivenNormRouterHoistKernel : mixGivenNormRouterKernel))
+            var tpl: [(String, any KernelTemplateArg)] = [
+                ("T", dtype), ("NWT", norm.dtype), ("H", hidden), ("S", s), ("NQ", nq),
+                ("E", experts), ("TOPK", topK), ("SK", sk), ("OPG", opg), ("ROWS", rows), ("ITEMS", slots), ("SLOT", slot),
+                ("DESC_ITEMS", descItems), ("PACK_PLAN", packed),
+            ]
+            if let bank { tpl.append(("BASE", bank.base)) }
+            return k.prepare(
+                template: tpl,
                 grid: (rowThreads * (experts / opg), rows, 1), threadGroup: (rowThreads, 1, 1),
                 outputShapes: [
                     [rows, hidden], [rows, topK], [rows, topK], [rows, experts], [rows, experts],
@@ -3998,12 +4186,11 @@ extension Inkling2Kernels {
         let dT = layerConstants.dummy(dtype), dF = layerConstants.dummy(.float32)
         let bias = router.bias.dtype == .float32 ? router.bias : router.bias.asType(.float32)
         var inp: [MLXArray] = [partial]
-        inp.reserveCapacity(15)
+        inp.reserveCapacity(bank != nil ? 17 : 15)
         for i in 0 ..< 6 { inp.append(i < blocks.count ? blocks[i] : dT) }
-        inp += [
-            queries ?? dF, norm, epsParams, liveRowsScalar(allowSkip: true),
-            w, bias, routerParamsArray(router.routeScale), counters,
-        ]
+        inp += [queries ?? dF, norm, epsParams, liveRowsScalar(allowSkip: true)]
+        if let bank { inp += [bank.packed, bank.escapes, bank.rowOffsets] } else { inp.append(w) }
+        inp += [bias, routerParamsArray(router.routeScale), counters]
         let out = launch(inp)
         storeFusedPlan(indices: out[1], items: out[5], order: out[6], experts: experts, topK: topK, rows: rows, slots: slots, packed: packed)
         return (out[0], out[1], out[2], out[3])
@@ -4012,6 +4199,7 @@ extension Inkling2Kernels {
     private static func rowMixConvNormRouter(
         convolved: (a: MLXArray, state: MLXArray, weight: MLXArray, hidden: MLXArray, boundary: Bool, tokens: Int),
         blocks: [MLXArray], queries: MLXArray?, norm: MLXArray, router: Inkling2Router, routerWeight w: MLXArray,
+        routerCoded: Inkling2BytesRows? = nil,
         eps: Float, dtype: DType, rows: Int, hidden: Int, capture: Bool,
         flatWeight: MLXArray, convKernel ks: Int, epsParams: MLXArray, tokensParams: MLXArray,
         packPlan: Bool = false, launchCache: LocalLaunchCache
@@ -4034,19 +4222,23 @@ extension Inkling2Kernels {
         let descItems = (expertMoeR3Opt & 4) != 0
         let opg = fusedMlpRouterOPG
         let packed = packPlan && (rows <= 3 || (rows == 4 && w12Rows4FastEnabled)) && topK == 8
-        var key = LaunchKey(kernel: 65, dtype: dtype, weightType: norm.dtype, a: hidden, b: rows, c: s * 1000 + nq * 100 + topK)
+        let bank = (codedLayerWeightsEnabled && dtype == .bfloat16) ? routerCoded : nil
+        var key = LaunchKey(kernel: bank != nil ? 165 : 65, dtype: dtype, weightType: norm.dtype, a: hidden, b: rows, c: s * 1000 + nq * 100 + topK)
         key.d = (convolved.boundary ? 1 : 0) + (capture ? 2 : 0) + (referenceRounding ? 4 : 0)
             + (convolved.tokens == 1 ? 8 : 0) + 16 * slot + (descItems ? 64 : 0) + (packed ? 128 : 0)
         key.e = ks + 100 * experts + 100_000 * opg
+        if let bank { key.f = bank.base }
         let launch = launchCache.launch(key) {
-            mixConvNormRouterKernel.prepare(
-                template: [
-                    ("T", dtype), ("NWT", norm.dtype), ("H", hidden), ("S", s), ("NQ", nq),
-                    ("KS", ks), ("LC", convolved.tokens == 1 ? 1 : 0), ("RR", referenceRounding),
-                    ("BOUNDARY", convolved.boundary), ("CAP", capture),
-                    ("E", experts), ("TOPK", topK), ("SK", sk), ("OPG", opg), ("ROWS", rows), ("ITEMS", slots), ("SLOT", slot),
-                    ("DESC_ITEMS", descItems), ("PACK_PLAN", packed),
-                ],
+            var tpl: [(String, any KernelTemplateArg)] = [
+                ("T", dtype), ("NWT", norm.dtype), ("H", hidden), ("S", s), ("NQ", nq),
+                ("KS", ks), ("LC", convolved.tokens == 1 ? 1 : 0), ("RR", referenceRounding),
+                ("BOUNDARY", convolved.boundary), ("CAP", capture),
+                ("E", experts), ("TOPK", topK), ("SK", sk), ("OPG", opg), ("ROWS", rows), ("ITEMS", slots), ("SLOT", slot),
+                ("DESC_ITEMS", descItems), ("PACK_PLAN", packed),
+            ]
+            if let bank { tpl.append(("BASE", bank.base)) }
+            return (bank != nil ? mixConvNormRouterCodedKernel : mixConvNormRouterKernel).prepare(
+                template: tpl,
                 grid: (rowThreads * (experts / opg), rows, 1), threadGroup: (rowThreads, 1, 1),
                 outputShapes: [
                     [rows, hidden], [rows, hidden], [capture ? rows : rows / convolved.tokens, convolved.state.dim(1), hidden],
@@ -4058,12 +4250,11 @@ extension Inkling2Kernels {
         let dT = layerConstants.dummy(dtype), dF = layerConstants.dummy(.float32)
         let bias = router.bias.dtype == .float32 ? router.bias : router.bias.asType(.float32)
         var inp: [MLXArray] = [convolved.a, convolved.state, flatWeight, convolved.hidden]
-        inp.reserveCapacity(19)
+        inp.reserveCapacity(bank != nil ? 21 : 19)
         for i in 0 ..< 6 { inp.append(i < blocks.count ? blocks[i] : dT) }
-        inp += [
-            queries ?? dF, norm, epsParams, tokensParams, liveRowsScalar(allowSkip: true),
-            w, bias, routerParamsArray(router.routeScale), counters,
-        ]
+        inp += [queries ?? dF, norm, epsParams, tokensParams, liveRowsScalar(allowSkip: true)]
+        if let bank { inp += [bank.packed, bank.escapes, bank.rowOffsets] } else { inp.append(w) }
+        inp += [bias, routerParamsArray(router.routeScale), counters]
         let out = launch(inp)
         storeFusedPlan(indices: out[3], items: out[7], order: out[8], experts: experts, topK: topK, rows: rows, slots: slots, packed: packed)
         return (out[0], out[1], out[2], out[3], out[4], out[5])
@@ -4072,7 +4263,7 @@ extension Inkling2Kernels {
     private static func messageGatesFlatScaleAndRouter(
         _ gate: Inkling2MessageGate, pre: MLXArray?, down precomputed: MLXArray?,
         hg: MLXArray, messages: MLXArray, msg0: Int, norm: MLXArray,
-        router: Inkling2Router, routerWeight w: MLXArray, eps: Float,
+        router: Inkling2Router, routerWeight w: MLXArray, routerCoded: Inkling2BytesRows? = nil, eps: Float,
         dtype: DType, rows: Int, hidden: Int,
         precomputedFG: (arrays: [MLXArray], dtype: DType, rank: Int)?,
         epsParams: MLXArray, packPlan: Bool = false, launchCache: LocalLaunchCache
@@ -4118,19 +4309,26 @@ extension Inkling2Kernels {
         let descItems = (expertMoeR3Opt & 4) != 0
         let opg = fusedMlpRouterOPG
         let packed = packPlan && (rows <= 3 || (rows == 4 && w12Rows4FastEnabled)) && topK == 8
-        var rkey = LaunchKey(kernel: 66, dtype: dtype, weightType: norm.dtype, a: hidden, b: rows, c: experts * 100 + topK)
+        let bank = (codedLayerWeightsEnabled && dtype == .bfloat16) ? routerCoded : nil
+        var rkey = LaunchKey(kernel: bank != nil ? 166 : 66, dtype: dtype, weightType: norm.dtype, a: hidden, b: rows, c: experts * 100 + topK)
         rkey.d = slot + (descItems ? 4 : 0) + (packed ? 8 : 0)
         rkey.e = opg
+        if let bank { rkey.f = bank.base }
         let routerHoist = (skHoist & 2) != 0
         let routerHoistV2 = routerHoist && (skHoist & 64) != 0
         if routerHoist { rkey.e += routerHoistV2 ? (2 << 20) : (1 << 20) }
         let launch = launchCache.launch(rkey) {
-            (routerHoistV2 ? gateTailScaleRouterHoistV2Kernel : (routerHoist ? gateTailScaleRouterHoistKernel : gateTailScaleRouterKernel)).prepare(
-                template: [
-                    ("T", dtype), ("NWT", norm.dtype), ("H", hidden),
-                    ("E", experts), ("TOPK", topK), ("SK", sk), ("OPG", opg), ("ROWS", rows), ("ITEMS", slots), ("SLOT", slot),
-                    ("DESC_ITEMS", descItems), ("PACK_PLAN", packed),
-                ],
+            let k = bank != nil
+                ? (routerHoistV2 ? gateTailScaleRouterHoistV2CodedKernel : (routerHoist ? gateTailScaleRouterHoistCodedKernel : gateTailScaleRouterCodedKernel))
+                : (routerHoistV2 ? gateTailScaleRouterHoistV2Kernel : (routerHoist ? gateTailScaleRouterHoistKernel : gateTailScaleRouterKernel))
+            var tpl: [(String, any KernelTemplateArg)] = [
+                ("T", dtype), ("NWT", norm.dtype), ("H", hidden),
+                ("E", experts), ("TOPK", topK), ("SK", sk), ("OPG", opg), ("ROWS", rows), ("ITEMS", slots), ("SLOT", slot),
+                ("DESC_ITEMS", descItems), ("PACK_PLAN", packed),
+            ]
+            if let bank { tpl.append(("BASE", bank.base)) }
+            return k.prepare(
+                template: tpl,
                 grid: (rowThreads * (experts / opg), rows, 1), threadGroup: (rowThreads, 1, 1),
                 outputShapes: [
                     [rows, hidden], [rows, topK], [rows, topK], [rows, experts], [rows, experts],
@@ -4139,7 +4337,10 @@ extension Inkling2Kernels {
                 outputDTypes: [dtype, .uint32, .float32, .float32, .float32, .int32, .int32])
         }
         let bias = router.bias.dtype == .float32 ? router.bias : router.bias.asType(.float32)
-        let out = launch([vals, norm, epsParams, lrScalar, w, bias, routerParamsArray(router.routeScale), counters])
+        let rInputs: [MLXArray] = bank != nil
+            ? [vals, norm, epsParams, lrScalar, bank!.packed, bank!.escapes, bank!.rowOffsets, bias, routerParamsArray(router.routeScale), counters]
+            : [vals, norm, epsParams, lrScalar, w, bias, routerParamsArray(router.routeScale), counters]
+        let out = launch(rInputs)
         storeFusedPlan(indices: out[1], items: out[5], order: out[6], experts: experts, topK: topK, rows: rows, slots: slots, packed: packed)
         return (out[0], out[1], out[2], out[3])
     }
@@ -4223,6 +4424,7 @@ extension Inkling2Kernels {
         let inputNorms, tailNorms, mixNorms, mlpNorms, preparedViewsToEval: [MLXArray]
         let attnGateModules: [Inkling2MessageGate]?
         let attnGateDown, mlpGateDown: (downs3: [MLXArray], rank: Int, dtype: DType)?
+        let attnGateDownCoded, mlpGateDownCoded, routerCoded: Inkling2BytesRows?
         let attnGateFG, mlpGateFG: (arrays: [MLXArray], dtype: DType, rank: Int)?
         let projShared, projDistinct, woSpec: PreparedSegments?
         let epsParams, mlpEpsParams, zeroParams, attnPrepParams: MLXArray
@@ -4321,6 +4523,20 @@ extension Inkling2Kernels {
                 self.attnGateModules = nil; self.attnGateDown = nil; self.attnGateFG = nil; self.mlpGateDown = nil; self.mlpGateFG = nil
             }
             self.routerHalfWeight = hc.copy(layer.mlp.router.weight)
+            if Inkling2Kernels.codedLayerWeightsEnabled && Inkling2BytesProjection.enabled {
+                self.routerCoded = self.routerHalfWeight.dtype == .bfloat16 && self.routerHalfWeight.dim(1) % 32 == 0
+                    ? Inkling2BytesProjection.codedBank([self.routerHalfWeight]) : nil
+                if let c = layer.controllers {
+                    self.attnGateDownCoded = self.attnGateDown?.dtype == .bfloat16
+                        ? Inkling2BytesProjection.codedBank([c.query.down, c.key.down, c.value.down]) : nil
+                    self.mlpGateDownCoded = self.mlpGateDown?.dtype == .bfloat16
+                        ? Inkling2BytesProjection.codedBank([c.mlp.down]) : nil
+                } else {
+                    self.attnGateDownCoded = nil; self.mlpGateDownCoded = nil
+                }
+            } else {
+                self.routerCoded = nil; self.attnGateDownCoded = nil; self.mlpGateDownCoded = nil
+            }
             func mkSegs(_ dist: Bool) -> [Segment] {
                 var s = [Segment(input: 0, weight: wq), Segment(input: 0, weight: wr), Segment(input: 0, weight: wsink), Segment(input: 0, weight: wgate), Segment(input: dist ? 1 : 0, weight: wk)]
                 if let dyn { s.append(Segment(input: dist ? 1 : 0, weight: dyn.0)) }
@@ -4432,7 +4648,7 @@ extension Inkling2Kernels {
             let fusedDown = rowMixDown(
                 partial: flat, convolved: nil, blocks: blocks, queries: prep.attnQueryFP32, norms: prep.mixNorms,
                 gates: gateModules, messages: msg, msg0: 0, eps: eps, dtype: dtype, rows: rows, hidden: h,
-                preValidatedDown: prep.attnGateDown, epsParams: prep.epsParams, launchCache: lc)
+                preValidatedDown: prep.attnGateDown, codedBank: prep.attnGateDownCoded, epsParams: prep.epsParams, launchCache: lc)
             let prepOut = fusedDown ?? rowMix(
                 partial: flat, convolved: nil, blocks: blocks, queries: prep.attnQueryFP32, norms: prep.mixNorms,
                 gates: true, messages: msg, msg0: 0, eps: eps, dtype: dtype, rows: rows, hidden: h,
@@ -4661,7 +4877,7 @@ extension Inkling2Kernels {
                 let postDown = rowMixDown(
                     partial: mixInput, convolved: nil, blocks: mlpBlocks, queries: prep.mlpQueryFP32, norms: prep.mlpNorms,
                     gates: [mlpGate], messages: msg, msg0: 3, eps: mlpEps, dtype: dtype, rows: rows, hidden: h,
-                    preValidatedDown: prep.mlpGateDown, epsParams: prep.mlpEpsParams, launchCache: lc)
+                    preValidatedDown: prep.mlpGateDown, codedBank: prep.mlpGateDownCoded, epsParams: prep.mlpEpsParams, launchCache: lc)
                 let post = postDown ?? rowMix(
                     partial: mixInput, convolved: nil, blocks: mlpBlocks, queries: prep.mlpQueryFP32, norms: prep.mlpNorms,
                     gates: true, messages: msg, msg0: 3, eps: mlpEps, dtype: dtype, rows: rows, hidden: h,
@@ -4677,7 +4893,7 @@ extension Inkling2Kernels {
                 if rows >= 2, let fr = messageGatesFlatScaleAndRouter(
                     mlpGate, pre: postDown == nil ? post[0] : nil, down: postDown?[1],
                     hg: gateInput, messages: msg, msg0: 3, norm: prep.mlpNorms[0],
-                    router: router, routerWeight: prep.routerHalfWeight, eps: mlpEps,
+                    router: router, routerWeight: prep.routerHalfWeight, routerCoded: prep.routerCoded, eps: mlpEps,
                     dtype: dtype, rows: rows, hidden: h, precomputedFG: prep.mlpGateFG,
                     epsParams: prep.mlpEpsParams, packPlan: canPackPlan, launchCache: lc)
                 {
@@ -4701,7 +4917,7 @@ extension Inkling2Kernels {
                 }
             } else if let fr = rowMixGivenNormRouter(
                 partial: residual, blocks: mlpBlocks, queries: prep.mlpQueryFP32, norm: prep.mlpNorms[0],
-                router: router, routerWeight: prep.routerHalfWeight, eps: mlpEps,
+                router: router, routerWeight: prep.routerHalfWeight, routerCoded: prep.routerCoded, eps: mlpEps,
                 dtype: dtype, rows: rows, hidden: h, epsParams: prep.mlpEpsParams,
                 packPlan: canPackPlan, launchCache: lc)
             {
@@ -4749,7 +4965,7 @@ extension Inkling2Kernels {
                 let postDown = rowMixDown(partial: nil, convolved: postConv, blocks: mlpBlocks, queries: prep.mlpQueryFP32, norms: prep.mlpNorms,
                     gates: [mlpGate], messages: msg, msg0: 3, eps: mlpEps, dtype: dtype, rows: rows, hidden: h,
                     capture: capture, flatWeight: prep.postAttnConvFlat, convKernel: convKernel,
-                    preValidatedDown: prep.mlpGateDown, epsParams: prep.mlpEpsParams, tokensParams: step.tokensParams, launchCache: lc)
+                    preValidatedDown: prep.mlpGateDown, codedBank: prep.mlpGateDownCoded, epsParams: prep.mlpEpsParams, tokensParams: step.tokensParams, launchCache: lc)
                 let post = postDown ?? rowMix(
                     partial: nil, convolved: postConv, blocks: mlpBlocks, queries: prep.mlpQueryFP32, norms: prep.mlpNorms,
                     gates: true, messages: msg, msg0: 3, eps: mlpEps, dtype: dtype, rows: rows, hidden: h,
@@ -4760,7 +4976,7 @@ extension Inkling2Kernels {
                 if rows >= 2, let fr = messageGatesFlatScaleAndRouter(
                     mlpGate, pre: postDown == nil ? post[0] : nil, down: postDown?[1],
                     hg: postDown?[0] ?? post[1], messages: msg, msg0: 3, norm: prep.mlpNorms[0],
-                    router: router, routerWeight: prep.routerHalfWeight, eps: mlpEps,
+                    router: router, routerWeight: prep.routerHalfWeight, routerCoded: prep.routerCoded, eps: mlpEps,
                     dtype: dtype, rows: rows, hidden: h, precomputedFG: prep.mlpGateFG,
                     epsParams: prep.mlpEpsParams, packPlan: canPackPlan, launchCache: lc)
                 {
@@ -4784,7 +5000,7 @@ extension Inkling2Kernels {
                 }
             } else if let fr = rowMixConvNormRouter(
                 convolved: postConv, blocks: mlpBlocks, queries: prep.mlpQueryFP32, norm: prep.mlpNorms[0],
-                router: router, routerWeight: prep.routerHalfWeight, eps: mlpEps,
+                router: router, routerWeight: prep.routerHalfWeight, routerCoded: prep.routerCoded, eps: mlpEps,
                 dtype: dtype, rows: rows, hidden: h, capture: capture,
                 flatWeight: prep.postAttnConvFlat, convKernel: convKernel,
                 epsParams: prep.mlpEpsParams, tokensParams: step.tokensParams,
