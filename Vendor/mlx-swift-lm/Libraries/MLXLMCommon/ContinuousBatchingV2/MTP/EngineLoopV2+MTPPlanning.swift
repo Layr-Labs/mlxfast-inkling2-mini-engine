@@ -249,14 +249,15 @@ extension EngineLoopV2 {
                 rec.request.tokenConstraint == nil,
                 rec.request.stopStrings.isEmpty,
                 rec.request.sampling.topLogprobs == 0,
-                remainingToLength >= extK + 1,
-                1 + extK <= scheduler.config.maxBatchedTokensPerStep,
+                remainingToLength >= depth + 1,
+                1 + min(extK, remainingToLength - 1) <= scheduler.config.maxBatchedTokensPerStep,
                 capacity?.hasHeadroom(
                     additionalTokens: rec.capacityTokensForChunk(
-                        start: rec.numComputedTokens, count: 1 + extK)) ?? true
+                        start: rec.numComputedTokens, count: 1 + min(extK, remainingToLength - 1))) ?? true
             {
+                let effMaxK = min(extK, remainingToLength - 1)
                 let proposal = Self.mtpPromptLookup(
-                    rec.tokens, carry: carry.token, minK: depth, maxK: extK,
+                    rec.tokens, carry: carry.token, minK: depth, maxK: effMaxK,
                     requestID: rec.id.raw)
                 mtp.storePlannedLookup(
                     id: rec.id, tokensCount: rec.tokens.count, carryToken: carry.token,

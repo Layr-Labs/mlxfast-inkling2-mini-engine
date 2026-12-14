@@ -60,7 +60,7 @@ public enum Inkling2SiblingVerify {
 
     /// Minimum `p(d0_top2)` to upgrade `rowCount = 3 -> 4` with the fork when `RowSkip` would
     /// drop the `d2` row (`DARKBLOOM_INKLING2_SIBLING_K3_UPGRADE_T3`; capped at `threshold3`).
-    public static let k3UpgradeThreshold: Float = floatEnv("DARKBLOOM_INKLING2_SIBLING_K3_UPGRADE_T3", 2.0)
+    public static let k3UpgradeThreshold: Float = floatEnv("DARKBLOOM_INKLING2_SIBLING_K3_UPGRADE_T3", 0.26)
 
     /// Minimum `p(d0_top2)` to fork with `rowCount = 2 -> 4` (`[carry, d0, d1, d0_top2]`) when RowSkip
     /// dropped the `d1` row (`DARKBLOOM_INKLING2_SIBLING_K3_PREV2_T`; `2.0` = off).
@@ -89,7 +89,7 @@ public enum Inkling2SiblingVerify {
     /// would drop the `d2` row (capped at `threshold3`), or `2 -> 4` when it dropped the `d1_top1`
     /// row (uncapped) (`DARKBLOOM_INKLING2_SIBLING_K3_D1_UPGRADE_T3`; `2.0` = off).
     public static let k3Depth1UpgradeThreshold: Float =
-        floatEnv("DARKBLOOM_INKLING2_SIBLING_K3_D1_UPGRADE_T3", 2.0)
+        floatEnv("DARKBLOOM_INKLING2_SIBLING_K3_D1_UPGRADE_T3", 0.26)
 
     /// Depth-1 fork when `p(d0) p(d1_top2) * ratio > p(d0) p(d1) p(d2)`
     /// (`DARKBLOOM_INKLING2_SIBLING_K3_D1_RATIO`).
