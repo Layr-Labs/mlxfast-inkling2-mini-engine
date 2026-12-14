@@ -1651,7 +1651,7 @@ for (int e = int(thread_index_in_threadgroup); e < OUTPUTS; e += int(threads_per
         header: header + "\n" + Inkling2Kernels.liveRowsLoadHeader)
 
     /// Concurrent SLC weight pre-load touch kernel: streams `[0, NVEC4)` strided `uint4` elements in
-    /// 4x-unrolled coalesced bursts (`TGS × 256` threads, 0 B TG mem, 0 barriers) on idle GPU cores
+    /// 8x-unrolled coalesced bursts (`TGS × 256` threads, 0 B TG mem, 0 barriers) on idle GPU cores
     /// alongside an immediately preceding low-occupancy kernel.
     fileprivate static let slcTouchKernel = MLXFast.metalKernel(
         name: "inkling2_bytes_slc_touch",
@@ -1662,32 +1662,29 @@ for (int e = int(thread_index_in_threadgroup); e < OUTPUTS; e += int(threads_per
 const device uint4* src = (const device uint4*)buf;
 const uint gid = thread_position_in_grid.x;
 const uint stride = threads_per_grid.x;
-uint acc0 = 0u, acc1 = 0u, acc2 = 0u, acc3 = 0u;
+// Keep each loaded vector intact through the streaming loop. Horizontal
+// reduction is only needed once per worker before the SIMD reduction.
+uint4 folded = uint4(0u);
 uint i = gid;
 const uint end = uint(NVEC4);
-const uint s2 = stride * 2u, s3 = stride * 3u, s4 = stride * 4u;
-for (; i + s3 < end; i += s4) {
-    const uint4 v0 = src[i * uint(STRIDE)];
-    const uint4 v1 = src[(i + stride) * uint(STRIDE)];
-    const uint4 v2 = src[(i + s2) * uint(STRIDE)];
-    const uint4 v3 = src[(i + s3) * uint(STRIDE)];
-    acc0 ^= v0.x ^ v0.y ^ v0.z ^ v0.w;
-    acc1 ^= v1.x ^ v1.y ^ v1.z ^ v1.w;
-    acc2 ^= v2.x ^ v2.y ^ v2.z ^ v2.w;
-    acc3 ^= v3.x ^ v3.y ^ v3.z ^ v3.w;
+const uint block = 8u * stride;
+for (; i + (block - stride) < end; i += block) {
+    #pragma unroll
+    for (uint j = 0u; j < 8u; ++j) {
+        folded ^= src[(i + j * stride) * uint(STRIDE)];
+    }
 }
 for (; i < end; i += stride) {
-    const uint4 v = src[i * uint(STRIDE)];
-    acc0 ^= v.x ^ v.y ^ v.z ^ v.w;
+    folded ^= src[i * uint(STRIDE)];
 }
-const uint acc = simd_xor((acc0 ^ acc1) ^ (acc2 ^ acc3));
+const uint acc = simd_xor((folded.x ^ folded.y) ^ (folded.z ^ folded.w));
 if (thread_index_in_simdgroup == 0u) {
     out[threadgroup_position_in_grid.x * 8u + simdgroup_index_in_threadgroup] = acc;
 }
 """,
         ensureRowContiguous: false)
 
-    /// Support-ranked multi-row MoE expert SLC pre-load touch kernel: SIMD group 0 masks dead rows
+    /// Support-ranked multi-row MoE expert SLC pre-load touch kernel: each SIMD group masks dead rows
     /// via `predLiveRows`, ranks unique experts by distinct live-row support (router-rank + row-0
     /// tiebreak), selects top `N_EXP` via `simd_max`, and streams all 256 threads at cache-line stride.
     fileprivate static let slcTouchExpertsRankedKernel = MLXFast.metalKernel(
@@ -1697,27 +1694,33 @@ if (thread_index_in_simdgroup == 0u) {
         source: """
 (void)orderDep;
 const device uint4* base = (const device uint4*)weights + FIRST_V4;
-const uint tid = thread_index_in_threadgroup;
 const uint gid = thread_position_in_grid.x;
 const uint stride = threads_per_grid.x;
 const uint s2 = stride * 2u, s3 = stride * 3u, s4 = stride * 4u;
-threadgroup uint tg_eid[32];
-threadgroup uint tg_uniq[33];
-if (tid < 32u) {
+// Each SIMD group derives the same key order. All lanes are active for
+// the vote and shuffle operations, including lanes with no prediction.
+const uint lane = thread_index_in_simdgroup;
+const uint suffix = threads_per_grid.x / 32u;
+uint acc0 = 0u, acc1 = 0u, acc2 = 0u, acc3 = 0u;
+uint count = 0u;
+uint selected = 0u;
+if constexpr (READ_RANKS) {
+    count = uint(orderDep[suffix + N_EXP]);
+} else {
     const uint activeLen = min(uint(PRED_LEN >> 3), uint(max(1, predLiveRows[0]))) * 8u;
-    const uint my_eid = (tid < activeLen) ? min(uint(predIds[tid]), uint(NUM_EXPERTS - 1)) : 0xFFFFu;
+    const uint my_eid = (lane < activeLen) ? min(uint(predIds[lane]), uint(NUM_EXPERTS - 1)) : 0xFFFFu;
     uint my_key = 0u;
     if constexpr (NUM_EXPERTS > 0 && NUM_EXPERTS <= 128) {
         // Seven bit planes resolve equal expert IDs in all active slots.
         // Each live bit is initially present, including slot 31 when live.
-        uint matches = uint(simd_vote::vote_t(simd_ballot(tid < activeLen)));
+        uint matches = uint(simd_vote::vote_t(simd_ballot(lane < activeLen)));
         #pragma unroll
         for (uint j = 0u; j < 7u; j++) {
             const bool set = ((my_eid >> j) & 1u) != 0u;
             const uint bits = uint(simd_vote::vote_t(simd_ballot(set)));
             matches &= set ? bits : ~bits;
         }
-        if (tid < activeLen && ctz(matches) == tid) {
+        if (lane < activeLen && ctz(matches) == lane) {
             // Compress the four slot bytes to one bit per nonempty row.
             const uint q = (matches | (matches >> 4u)) & 0x0f0f0f0fu;
             const uint sup = uint(popcount((q + 0x0f0f0f0fu) & 0x10101010u));
@@ -1728,48 +1731,44 @@ if (tid < 32u) {
                 - 2u * uint(popcount(matches & 0xccccccccu))
                 - 4u * uint(popcount(matches & 0xf0f0f0f0u));
             const uint score = (sup << 16u) | ((7u - best_k) << 8u)
-                | (min(bonus, 31u) << 3u) | (3u - (tid >> 3u));
-            my_key = (score << 5u) | (31u - tid);
+                | (min(bonus, 31u) << 3u) | (3u - (lane >> 3u));
+            my_key = (score << 5u) | (31u - lane);
         }
     } else {
-        tg_eid[tid] = my_eid;
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid < activeLen) {
-            uint rmask = 0u, best_k = 7u, rbonus = 0u, first_j = 32u, first_r = 3u;
-            for (uint j = 0u; j < activeLen; j++) {
-                if (tg_eid[j] == my_eid) {
-                    const uint jr = j >> 3u, jk = j & 7u;
-                    rmask |= (1u << jr);
-                    if (jk < best_k) best_k = jk;
-                    rbonus += (8u - jk);
-                    if (first_j == 32u) { first_j = j; first_r = jr; }
-                }
-            }
-            if (first_j == tid) {
-                const uint sup = uint(popcount(rmask));
-                const uint score = (sup << 16u) | ((7u - best_k) << 8u)
-                    | (min(rbonus, 31u) << 3u) | (3u - first_r);
-                my_key = (score << 5u) | (31u - tid);
+        uint rmask = 0u, best_k = 7u, rbonus = 0u, first_j = 32u, first_r = 3u;
+        for (uint j = 0u; j < activeLen; j++) {
+            if (simd_shuffle(my_eid, ushort(j)) == my_eid) {
+                const uint jr = j >> 3u, jk = j & 7u;
+                rmask |= (1u << jr);
+                if (jk < best_k) best_k = jk;
+                rbonus += (8u - jk);
+                if (first_j == 32u) { first_j = j; first_r = jr; }
             }
         }
+        if (lane < activeLen && first_j == lane) {
+            const uint sup = uint(popcount(rmask));
+            const uint score = (sup << 16u) | ((7u - best_k) << 8u)
+                | (min(rbonus, 31u) << 3u) | (3u - first_r);
+            my_key = (score << 5u) | (31u - lane);
+        }
     }
-    uint count = 0u;
     for (uint sel = 0u; sel < uint(N_EXP); sel++) {
         const uint top_key = simd_max(my_key);
         if (top_key == 0u) break;
         const uint win_lane = 31u - (top_key & 31u);
         const uint win_eid = simd_shuffle(my_eid, ushort(win_lane));
-        if (tid == 0u) tg_uniq[sel] = win_eid;
-        if (tid == win_lane) my_key = 0u;
+        if (lane == sel) selected = win_eid;
+        if (lane == win_lane) my_key = 0u;
         count = sel + 1u;
     }
-    if (tid == 0u) tg_uniq[32] = count;
+    // Only the first N_EXP lanes and the count slot publish the suffix.
+    if (WRITE_RANKS && gid <= uint(N_EXP)) {
+        out[suffix + gid] = gid < count ? selected : count;
+    }
 }
-threadgroup_barrier(mem_flags::mem_threadgroup);
-uint acc0 = 0u, acc1 = 0u, acc2 = 0u, acc3 = 0u;
-const uint count = tg_uniq[32];
 for (uint e = 0u; e < count; e++) {
-    const device uint4* src = base + size_t(tg_uniq[e]) * size_t(EXP_V4);
+    const uint expert = READ_RANKS ? uint(orderDep[suffix + e]) : simd_shuffle(selected, ushort(e));
+    const device uint4* src = base + size_t(expert) * size_t(EXP_V4);
     uint i = gid;
     for (; i + s3 < uint(STEPS_PER_EXP); i += s4) {
         const uint4 v0 = src[i * uint(STRIDE)];
@@ -2793,15 +2792,22 @@ public enum Inkling2BytesProjection {
     private final class LaunchCache: @unchecked Sendable {
         private let lock = NSLock()
         private var launches: [LaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
+        private var front = Inkling2LaunchFront<LaunchKey, MLXFast.MLXFastKernel.Launch>()
 
         func launch(_ key: LaunchKey, _ make: () -> MLXFast.MLXFastKernel.Launch)
             -> MLXFast.MLXFastKernel.Launch
         {
             lock.withLock {
-                if let cached = launches[key] { return cached }
-                let created = make()
-                launches[key] = created
-                return created
+                let hint = key.kind &+ (key.rows &* 17) &+ key.flags
+                if let hit = front.lookup(key, hint: hint) { return hit }
+                if let hit = launches[key] {
+                    front.record(key, hint: hint, value: hit)
+                    return hit
+                }
+                let built = make()
+                launches[key] = built
+                front.record(key, hint: hint, value: built)
+                return built
             }
         }
     }
@@ -2962,11 +2968,18 @@ public enum Inkling2BytesProjection {
         return n
     }()
 
+    enum TouchRanks: Int {
+        case independent, write, read
+    }
+
+    static let shareTouchRanks =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SHARE_TOUCH_RANKS"] != "0"
+
     /// Issues `slcTouchExpertsRankedKernel` (`1024 KB`/expert, `STRIDE=8`, `TGS=8`, live-row
     /// support-ranked top-`slcMoeExp` experts) concurrently with the MLP router/mix stage (0-ULP).
     static func slcTouchExpertsRanked(
         _ weights: MLXArray, experts: Int, predIds: MLXArray, predLiveRows: MLXArray,
-        orderDep: MLXArray, startKB: Int = 0, spanKB: Int = 1024
+        orderDep: MLXArray, startKB: Int = 0, spanKB: Int = 1024, ranks: TouchRanks = .independent
     ) -> MLXArray? {
         let reqExp = slcMoeExp
         let predLen = predIds.size
@@ -2985,18 +2998,23 @@ public enum Inkling2BytesProjection {
         guard stepsPerExp > 0 else { return nil }
         // One unrolled group of four strided loads per worker.
         let tgs = max(1, min(8, stepsPerExp / 1024))
+        let rankWords = tgs * 8 + nExp + 1
+        let read = ranks == .read && orderDep.dtype == .uint32 && orderDep.size == rankWords
+        let write = ranks == .write
+        // Stride is fixed at 8. Its two low bits distinguish the three signatures.
         let key = LaunchKey(
             kind: 22, k: stepsPerExp, rows: tgs, total: expV4, base: nExp, sk: experts,
             sizesHash: dtypeCode(weights.dtype), sourcesHash: dtypeCode(orderDep.dtype),
-            flags: effStride | (predLen << 5) | (startKB << 12))
+            flags: effStride | (read ? 2 : (write ? 1 : 0)) | (predLen << 5) | (startKB << 12))
         let launch = launches.launch(key) {
             Inkling2BytesRows.slcTouchExpertsRankedKernel.prepare(
                 template: [
                     ("FIRST_V4", firstV4), ("N_EXP", nExp), ("NUM_EXPERTS", experts), ("EXP_V4", expV4),
                     ("STEPS_PER_EXP", stepsPerExp), ("STRIDE", effStride), ("PRED_LEN", predLen),
+                    ("WRITE_RANKS", write), ("READ_RANKS", read),
                 ],
                 grid: (tgs * 256, 1, 1), threadGroup: (256, 1, 1),
-                outputShapes: [[tgs * 8]], outputDTypes: [.uint32])
+                outputShapes: [[write ? rankWords : tgs * 8]], outputDTypes: [.uint32])
         }
         return launch([weights, predIds, predLiveRows, orderDep])[0]
     }
@@ -3165,6 +3183,10 @@ public enum Inkling2BytesProjection {
             else { return nil }
             self.spec = spec
             self.planes = planes
+        }
+
+        func zeroPairs() -> MLXArray {
+            MLXArray.zeros([planes, 4, spec.k], dtype: .bfloat16)
         }
 
         func isReady(planes: Int, k: Int, rows: Int) -> Bool {
