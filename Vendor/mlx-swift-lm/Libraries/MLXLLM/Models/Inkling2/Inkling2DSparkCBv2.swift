@@ -187,12 +187,13 @@ extension Inkling2DSparkDrafter {
         else {
             throw Inkling2DSparkError.target("drafter and target layer visits or width differ")
         }
+        target.model.prepareFirstVisit()
+        model.prepareSeedTable(target.dsparkEmbeddingParameters)
+        model.prepareMarkovZeroTable()
         let drafter = Inkling2DSparkDrafter(
             model: model, target: target,
             requiredVerificationMode: Inkling2DSparkDrafter.servingVerificationMode,
             commitsAcceptedPrefixPerRow: true)
-        target.model.prepareFirstVisit()
-        model.prepareSeedTable(target.dsparkEmbeddingParameters)
         model.prepareShortlistTouch(head: drafter.head)
         if CBv2PrewarmAll.enabled { model.prewarmShortlistTouch() }
         return drafter
