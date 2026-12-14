@@ -389,6 +389,10 @@ final class Inkling2Attention: Module {
 
     var hasDecodeProjections: Bool { decodeProjections != nil }
 
+    var prefillSharedWeight: MLXArray? {
+        decodeProjections.flatMap { $0.sharedPadded ?? $0.shared }
+    }
+
     /// Drops the concatenated buffers (parameters or modules replaced).
     func invalidateDecodeProjections() { _decodeProjections.clear() }
 
@@ -424,7 +428,8 @@ final class Inkling2Attention: Module {
     /// Inputs are `[B, L, hidden]` in the model dtype. Returns `[B, tailQueries ?? L, hidden]`.
     func callAsFunction(
         query x: MLXArray, key keyInput: MLXArray, value valueInput: MLXArray,
-        slot: Int, state: Inkling2StepState, tailQueries: Int? = nil
+        slot: Int, state: Inkling2StepState, tailQueries: Int? = nil,
+        prefillProducts: MLXArray? = nil
     ) -> MLXArray {
         let (b, l) = (x.dim(0), x.dim(1))
         let dtype = x.dtype
@@ -458,7 +463,17 @@ final class Inkling2Attention: Module {
             }
             return Inkling2RowExact.linear(layer, inp)
         }
-        let products = concatenatedProducts(query: xQuery, key: keyInput, value: valueInput)
+        let products: ConcatenatedProducts?
+        if qTail == nil, let prefillProducts, prefillProducts.ndim == 3,
+            prefillProducts.dim(0) == b, prefillProducts.dim(1) == qL,
+            prefillProducts.dim(2) == queryProjection.weight.dim(0) + relativeLinear.weight.dim(0)
+                + sinkProjection.weight.dim(0) + outputGate.weight.dim(0)
+                + keyProjection.weight.dim(0) + valueProjection.weight.dim(0)
+        {
+            products = splitConcatenatedProducts(prefillProducts)
+        } else {
+            products = concatenatedProducts(query: xQuery, key: keyInput, value: valueInput)
+        }
         // Prefill: Inkling2ProjectionFusion computes the same bits (unified on fresh prefill).
         let queryProducts = products?.query ?? project(queryProjection, xQuery)
         let relativeProducts = products?.relative ?? project(relativeLinear, xQuery)
@@ -589,6 +604,22 @@ final class Inkling2Attention: Module {
     /// Prefill: a row's result is the same at any chunk length and row
     /// company, as with the separate products (probed per device;
     /// Inkling2ConcatenatedProjectionTests), though not their bits.
+    private func splitConcatenatedProducts(_ y: MLXArray) -> ConcatenatedProducts {
+        let sizes = [
+            queryProjection.weight.dim(0), relativeLinear.weight.dim(0),
+            sinkProjection.weight.dim(0), outputGate.weight.dim(0),
+            keyProjection.weight.dim(0), valueProjection.weight.dim(0),
+        ]
+        var start = 0
+        let parts = sizes.map { n -> MLXArray in
+            defer { start += n }
+            return y[.ellipsis, start ..< start + n]
+        }
+        return ConcatenatedProducts(
+            query: parts[0], relative: parts[1], sink: parts[2], gate: parts[3],
+            key: parts[4], value: parts[5])
+    }
+
     private func concatenatedProducts(query x: MLXArray, key: MLXArray, value: MLXArray)
         -> ConcatenatedProducts?
     {

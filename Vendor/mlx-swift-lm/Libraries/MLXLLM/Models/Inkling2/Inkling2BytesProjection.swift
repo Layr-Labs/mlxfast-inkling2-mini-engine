@@ -1701,9 +1701,10 @@ const uint tid = thread_index_in_threadgroup;
 const uint gid = thread_position_in_grid.x;
 const uint stride = threads_per_grid.x;
 const uint s2 = stride * 2u, s3 = stride * 3u, s4 = stride * 4u;
+const uint suffix = threads_per_grid.x / 32u;
 threadgroup uint tg_eid[32];
 threadgroup uint tg_uniq[33];
-if (tid < 32u) {
+if (!READ_RANKS && tid < 32u) {
     const uint activeLen = min(uint(PRED_LEN >> 3), uint(max(1, predLiveRows[0]))) * 8u;
     const uint my_eid = (tid < activeLen) ? min(uint(predIds[tid]), uint(NUM_EXPERTS - 1)) : 0xFFFFu;
     uint my_key = 0u;
@@ -1753,23 +1754,62 @@ if (tid < 32u) {
             }
         }
     }
+    // One SIMD group owns each original checksum. Issue a winner's four
+    // independent reads while the next winner is being selected.
+    uint4 sum = uint4(0u);
     uint count = 0u;
     for (uint sel = 0u; sel < uint(N_EXP); sel++) {
         const uint top_key = simd_max(my_key);
         if (top_key == 0u) break;
         const uint win_lane = 31u - (top_key & 31u);
         const uint win_eid = simd_shuffle(my_eid, ushort(win_lane));
-        if (tid == 0u) tg_uniq[sel] = win_eid;
+        if constexpr (SIMD_WALK) {
+            if constexpr (WRITE_RANKS) {
+                if (threadgroup_position_in_grid.x == 0u && tid == 0u) out[suffix + sel] = win_eid;
+            }
+            const device uint4* src = base + size_t(win_eid) * size_t(EXP_V4);
+            sum ^= src[gid * uint(STRIDE)] ^ src[(gid + stride) * uint(STRIDE)]
+                 ^ src[(gid + s2) * uint(STRIDE)] ^ src[(gid + s3) * uint(STRIDE)];
+        } else if (tid == 0u) tg_uniq[sel] = win_eid;
         if (tid == win_lane) my_key = 0u;
         count = sel + 1u;
     }
-    if (tid == 0u) tg_uniq[32] = count;
+    if constexpr (SIMD_WALK) {
+        if constexpr (WRITE_RANKS) {
+            if (threadgroup_position_in_grid.x == 0u && tid == 0u) out[suffix + N_EXP] = count;
+        }
+        const uint checksum = simd_xor(sum.x ^ sum.y ^ sum.z ^ sum.w);
+        if (tid == 0u) out[threadgroup_position_in_grid.x] = checksum;
+    } else if (tid == 0u) tg_uniq[32] = count;
 }
-threadgroup_barrier(mem_flags::mem_threadgroup);
+if constexpr (SIMD_WALK) {
+    if constexpr (READ_RANKS) {
+        uint4 sum = uint4(0u);
+        const uint count = uint(orderDep[suffix + N_EXP]);
+        for (uint e = 0u; e < count; e++) {
+            const uint expert = uint(orderDep[suffix + e]);
+            const device uint4* src = base + size_t(expert) * size_t(EXP_V4);
+            sum ^= src[gid * uint(STRIDE)] ^ src[(gid + stride) * uint(STRIDE)]
+                 ^ src[(gid + s2) * uint(STRIDE)] ^ src[(gid + s3) * uint(STRIDE)];
+        }
+        const uint checksum = simd_xor(sum.x ^ sum.y ^ sum.z ^ sum.w);
+        if (tid == 0u) out[threadgroup_position_in_grid.x] = checksum;
+    }
+    return;
+}
+// The two equal spans share one prediction. Append its ordered IDs and
+// count to the first wave's checksums. Only group zero writes that suffix.
+if constexpr (!READ_RANKS) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (WRITE_RANKS && threadgroup_position_in_grid.x == 0u && tid <= uint(N_EXP)) {
+        out[suffix + tid] = (tid < tg_uniq[32]) ? tg_uniq[tid] : tg_uniq[32];
+    }
+}
 uint acc0 = 0u, acc1 = 0u, acc2 = 0u, acc3 = 0u;
-const uint count = tg_uniq[32];
+const uint count = READ_RANKS ? uint(orderDep[suffix + N_EXP]) : tg_uniq[32];
 for (uint e = 0u; e < count; e++) {
-    const device uint4* src = base + size_t(tg_uniq[e]) * size_t(EXP_V4);
+    const uint expert = READ_RANKS ? uint(orderDep[suffix + e]) : tg_uniq[e];
+    const device uint4* src = base + size_t(expert) * size_t(EXP_V4);
     uint i = gid;
     for (; i + s3 < uint(STEPS_PER_EXP); i += s4) {
         const uint4 v0 = src[i * uint(STRIDE)];
@@ -2763,6 +2803,9 @@ public enum Inkling2BytesProjection {
             return true
         }
 
+        static let testAllowSmallTables =
+            ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_TABLE_TEST_ALLOW_SMALL"] == "1"
+
         // Even idle multi-GB tables hurt residency on 64 GiB machines. Leave
         // space for the builder, paged KV, prompt workspaces and the engine.
         static func hasRoom(bytes: Int, largestBuffer: Int) -> Bool {
@@ -2771,10 +2814,15 @@ public enum Inkling2BytesProjection {
             let recommended = Int(clamping: gpu.maxRecommendedWorkingSetSize)
             let after = Memory.activeMemory + bytes
             // Match EngineV2's upper bound on the initial wired set.
-            let wire = min(64 << 30, Int(Double(recommended) * 0.80))
-            return gpu.architecture.hasSuffix("17s") && gpu.memorySize >= (96 << 30)
+            let wire = min(72 << 30, Int(Double(recommended) * 0.80))
+            if gpu.architecture.hasSuffix("17s") && gpu.memorySize >= (96 << 30)
                 && gpu.maxBufferSize >= largestBuffer && after <= wire
                 && after + (16 << 30) <= min(recommended, Memory.memoryLimit)
+            {
+                return true
+            }
+            return testAllowSmallTables && gpu.maxBufferSize >= largestBuffer
+                && bytes <= (256 << 20) && after <= Int(Double(recommended) * 0.80)
         }
     }
 
@@ -2793,15 +2841,22 @@ public enum Inkling2BytesProjection {
     private final class LaunchCache: @unchecked Sendable {
         private let lock = NSLock()
         private var launches: [LaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
+        private var front = Inkling2LaunchFront<LaunchKey, MLXFast.MLXFastKernel.Launch>()
 
         func launch(_ key: LaunchKey, _ make: () -> MLXFast.MLXFastKernel.Launch)
             -> MLXFast.MLXFastKernel.Launch
         {
             lock.withLock {
-                if let cached = launches[key] { return cached }
-                let created = make()
-                launches[key] = created
-                return created
+                let hint = key.kind &+ (key.rows &* 17) &+ key.flags
+                if let hit = front.lookup(key, hint: hint) { return hit }
+                if let hit = launches[key] {
+                    front.record(key, hint: hint, value: hit)
+                    return hit
+                }
+                let built = make()
+                launches[key] = built
+                front.record(key, hint: hint, value: built)
+                return built
             }
         }
     }
@@ -2962,11 +3017,21 @@ public enum Inkling2BytesProjection {
         return n
     }()
 
-    /// Issues `slcTouchExpertsRankedKernel` (`1024 KB`/expert, `STRIDE=8`, `TGS=8`, live-row
+    enum TouchRanks: Int {
+        case independent, write, read
+    }
+
+    static let shareTouchRanks =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SHARE_TOUCH_RANKS"] != "0"
+
+    private static let rankedSIMDWalk =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_RANKED_SIMD_WALK"] != "0"
+
+    /// Issues `slcTouchExpertsRankedKernel` (`1024 KB`/expert, `STRIDE=8`, live-row
     /// support-ranked top-`slcMoeExp` experts) concurrently with the MLP router/mix stage (0-ULP).
     static func slcTouchExpertsRanked(
         _ weights: MLXArray, experts: Int, predIds: MLXArray, predLiveRows: MLXArray,
-        orderDep: MLXArray, startKB: Int = 0, spanKB: Int = 1024
+        orderDep: MLXArray, startKB: Int = 0, spanKB: Int = 1024, ranks: TouchRanks = .independent
     ) -> MLXArray? {
         let reqExp = slcMoeExp
         let predLen = predIds.size
@@ -2985,18 +3050,26 @@ public enum Inkling2BytesProjection {
         guard stepsPerExp > 0 else { return nil }
         // One unrolled group of four strided loads per worker.
         let tgs = max(1, min(8, stepsPerExp / 1024))
+        let simdWalk = rankedSIMDWalk && (predLen == 24 || predLen == 32) && experts == 128 && nExp == 6
+            && tgs >= 5 && stepsPerExp == tgs * 1024
+        let rankWords = tgs * 8 + nExp + 1
+        let read = ranks == .read && orderDep.dtype == .uint32 && orderDep.size == rankWords
+        let write = ranks == .write
+        // Stride is fixed at 8. Its two low bits distinguish the three signatures.
         let key = LaunchKey(
             kind: 22, k: stepsPerExp, rows: tgs, total: expV4, base: nExp, sk: experts,
             sizesHash: dtypeCode(weights.dtype), sourcesHash: dtypeCode(orderDep.dtype),
-            flags: effStride | (predLen << 5) | (startKB << 12))
+            flags: effStride | (read ? 2 : (write ? 1 : 0)) | (predLen << 5)
+                | (simdWalk ? 1 << 11 : 0) | (startKB << 12))
         let launch = launches.launch(key) {
             Inkling2BytesRows.slcTouchExpertsRankedKernel.prepare(
                 template: [
                     ("FIRST_V4", firstV4), ("N_EXP", nExp), ("NUM_EXPERTS", experts), ("EXP_V4", expV4),
                     ("STEPS_PER_EXP", stepsPerExp), ("STRIDE", effStride), ("PRED_LEN", predLen),
+                    ("WRITE_RANKS", write), ("READ_RANKS", read), ("SIMD_WALK", simdWalk),
                 ],
-                grid: (tgs * 256, 1, 1), threadGroup: (256, 1, 1),
-                outputShapes: [[tgs * 8]], outputDTypes: [.uint32])
+                grid: (tgs * 256, 1, 1), threadGroup: (simdWalk ? 32 : 256, 1, 1),
+                outputShapes: [[write ? rankWords : tgs * 8]], outputDTypes: [.uint32])
         }
         return launch([weights, predIds, predLiveRows, orderDep])[0]
     }
@@ -3165,6 +3238,10 @@ public enum Inkling2BytesProjection {
             else { return nil }
             self.spec = spec
             self.planes = planes
+        }
+
+        func zeroPairs() -> MLXArray {
+            MLXArray.zeros([planes, 4, spec.k], dtype: .bfloat16)
         }
 
         func isReady(planes: Int, k: Int, rows: Int) -> Bool {
