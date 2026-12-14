@@ -860,7 +860,7 @@ extension EngineLoopV2 {
         guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_AGREE"],
             let v = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines)),
             (0 ... 2).contains(v)
-        else { return 0 }
+        else { return 1 }
         return v
     }()
     @TaskLocal public static var mtpLookupAgreeOverride: Int? = nil
@@ -947,7 +947,8 @@ extension EngineLoopV2 {
                 if foundStart >= 0 {
                     if ambiguous { return nil }
                     let avail = end - (foundStart + n)
-                    let take = (n >= mtpLookupExtendMinN && maxK > minK && avail >= maxK) ? maxK : minK
+                    let cap = n >= 12 ? maxK : (n >= mtpLookupExtendMinN ? min(maxK, minK + 2) : minK)
+                    let take = max(minK, min(cap, avail))
                     var out: [Int] = []
                     out.reserveCapacity(take)
                     for i in 0 ..< take {
@@ -1520,7 +1521,7 @@ extension EngineLoopV2 {
             requestedDepths.append(baseDepth)
         }
         if extK > baseDepth, mtp.drafter is any CBv2MTPExternalDraftBypassing {
-            requestedDepths.append(extK)
+            requestedDepths.append(contentsOf: (baseDepth + 1) ... extK)
         }
         guard !requestedDepths.isEmpty else { return }
         let targetID = mtp.model.mtpTargetIdentity ?? ObjectIdentifier(mtp.model)
@@ -1569,10 +1570,11 @@ extension EngineLoopV2 {
                         greedy: Array(repeating: true, count: width),
                         temperature: nil, noise: nil)
                 }()
+                let passRowLimit: MLXArray? = (pass == 0 && depth >= 4) ? nil : rowLimit
                 let siblingFlag: MLXArray? =
                     (pass == 1 && (depth == 2 || depth == 3) && supportsSibling) ? sibZero : nil
                 let output = CBv2MTPSiblingVerifyFlag.$current.withValue(siblingFlag.map { .init($0) }) {
-                    CBv2MTPVerificationRowLimit.$current.withValue(rowLimit.map { .init($0) }) {
+                    CBv2MTPVerificationRowLimit.$current.withValue(passRowLimit.map { .init($0) }) {
                         CBv2CertifiedTokenRequest.$current.withValue(certified) {
                             recurrentModel.forwardWithHiddenCaptured(
                                 tokens: tokens, caches: caches, recurrentState: [ev], positionIds: nil)
