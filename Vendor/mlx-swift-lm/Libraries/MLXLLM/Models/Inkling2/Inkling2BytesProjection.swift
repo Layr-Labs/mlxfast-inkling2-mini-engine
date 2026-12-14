@@ -2,6 +2,8 @@
 import Cmlx
 import Foundation
 import MLX
+import MLXLMCommon
+import os
 
 /// A BF16 `[N, K]` matrix stored in 75 % of the bytes as interleaved 48-byte superblocks
 /// (32 weights = 3 consecutive `uint4`s: pre-swizzled sign|mantissa bytes + pre-swizzled
@@ -1703,7 +1705,7 @@ const uint stride = threads_per_grid.x;
 const uint s2 = stride * 2u, s3 = stride * 3u, s4 = stride * 4u;
 threadgroup uint tg_eid[32];
 threadgroup uint tg_uniq[33];
-if (tid < 32u) {
+if (!READ_RANKS && tid < 32u) {
     const uint activeLen = min(uint(PRED_LEN >> 3), uint(max(1, predLiveRows[0]))) * 8u;
     const uint my_eid = (tid < activeLen) ? min(uint(predIds[tid]), uint(NUM_EXPERTS - 1)) : 0xFFFFu;
     uint my_key = 0u;
@@ -1765,11 +1767,20 @@ if (tid < 32u) {
     }
     if (tid == 0u) tg_uniq[32] = count;
 }
-threadgroup_barrier(mem_flags::mem_threadgroup);
+// The two equal spans share one prediction. Append its ordered IDs and
+// count to the first wave's checksums. Only group zero writes that suffix.
+const uint suffix = threads_per_grid.x / 32u;
+if constexpr (!READ_RANKS) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (WRITE_RANKS && threadgroup_position_in_grid.x == 0u && tid <= uint(N_EXP)) {
+        out[suffix + tid] = (tid < tg_uniq[32]) ? tg_uniq[tid] : tg_uniq[32];
+    }
+}
 uint acc0 = 0u, acc1 = 0u, acc2 = 0u, acc3 = 0u;
-const uint count = tg_uniq[32];
+const uint count = READ_RANKS ? uint(orderDep[suffix + N_EXP]) : tg_uniq[32];
 for (uint e = 0u; e < count; e++) {
-    const device uint4* src = base + size_t(tg_uniq[e]) * size_t(EXP_V4);
+    const uint expert = READ_RANKS ? uint(orderDep[suffix + e]) : tg_uniq[e];
+    const device uint4* src = base + size_t(expert) * size_t(EXP_V4);
     uint i = gid;
     for (; i + s3 < uint(STEPS_PER_EXP); i += s4) {
         const uint4 v0 = src[i * uint(STRIDE)];
@@ -2715,7 +2726,7 @@ public enum Inkling2BytesProjection {
         return raw.flatMap(Int.init).map { max(0, min($0, 32)) } ?? (d76Enabled ? 6 : 0)
     }()
 
-    private struct BankEntry {
+    fileprivate struct BankEntry {
         let snapshots: [MLXArray]
         let bank: Inkling2BytesRows?
     }
@@ -2763,6 +2774,8 @@ public enum Inkling2BytesProjection {
             return true
         }
 
+        static let testAllowSmallTables = false
+
         // Even idle multi-GB tables hurt residency on 64 GiB machines. Leave
         // space for the builder, paged KV, prompt workspaces and the engine.
         static func hasRoom(bytes: Int, largestBuffer: Int) -> Bool {
@@ -2771,10 +2784,15 @@ public enum Inkling2BytesProjection {
             let recommended = Int(clamping: gpu.maxRecommendedWorkingSetSize)
             let after = Memory.activeMemory + bytes
             // Match EngineV2's upper bound on the initial wired set.
-            let wire = min(64 << 30, Int(Double(recommended) * 0.80))
-            return gpu.architecture.hasSuffix("17s") && gpu.memorySize >= (96 << 30)
+            let wire = min(72 << 30, Int(Double(recommended) * 0.80))
+            if gpu.architecture.hasSuffix("17s") && gpu.memorySize >= (96 << 30)
                 && gpu.maxBufferSize >= largestBuffer && after <= wire
                 && after + (16 << 30) <= min(recommended, Memory.memoryLimit)
+            {
+                return true
+            }
+            return testAllowSmallTables && gpu.maxBufferSize >= largestBuffer
+                && bytes <= (256 << 20) && after <= Int(Double(recommended) * 0.80)
         }
     }
 
@@ -2791,17 +2809,24 @@ public enum Inkling2BytesProjection {
     }
 
     private final class LaunchCache: @unchecked Sendable {
-        private let lock = NSLock()
+        private let lock = OSAllocatedUnfairLock()
         private var launches: [LaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
+        private var front = Inkling2LaunchFront<LaunchKey, MLXFast.MLXFastKernel.Launch>()
 
         func launch(_ key: LaunchKey, _ make: () -> MLXFast.MLXFastKernel.Launch)
             -> MLXFast.MLXFastKernel.Launch
         {
-            lock.withLock {
-                if let cached = launches[key] { return cached }
-                let created = make()
-                launches[key] = created
-                return created
+            lock.withLockUnchecked {
+                let hint = key.kind &+ (key.rows &* 17) &+ key.flags
+                if let hit = front.lookup(key, hint: hint) { return hit }
+                if let hit = launches[key] {
+                    front.record(key, hint: hint, value: hit)
+                    return hit
+                }
+                let built = make()
+                launches[key] = built
+                front.record(key, hint: hint, value: built)
+                return built
             }
         }
     }
@@ -2962,11 +2987,15 @@ public enum Inkling2BytesProjection {
         return n
     }()
 
+    enum TouchRanks: Int {
+        case independent, write, read
+    }
+
     /// Issues `slcTouchExpertsRankedKernel` (`1024 KB`/expert, `STRIDE=8`, `TGS=8`, live-row
     /// support-ranked top-`slcMoeExp` experts) concurrently with the MLP router/mix stage (0-ULP).
     static func slcTouchExpertsRanked(
         _ weights: MLXArray, experts: Int, predIds: MLXArray, predLiveRows: MLXArray,
-        orderDep: MLXArray, startKB: Int = 0, spanKB: Int = 1024
+        orderDep: MLXArray, startKB: Int = 0, spanKB: Int = 1024, ranks: TouchRanks = .independent
     ) -> MLXArray? {
         let reqExp = slcMoeExp
         let predLen = predIds.size
@@ -2985,18 +3014,23 @@ public enum Inkling2BytesProjection {
         guard stepsPerExp > 0 else { return nil }
         // One unrolled group of four strided loads per worker.
         let tgs = max(1, min(8, stepsPerExp / 1024))
+        let rankWords = tgs * 8 + nExp + 1
+        let read = ranks == .read && orderDep.dtype == .uint32 && orderDep.size == rankWords
+        let write = ranks == .write
+        // Stride is fixed at 8. Its two low bits distinguish the three signatures.
         let key = LaunchKey(
             kind: 22, k: stepsPerExp, rows: tgs, total: expV4, base: nExp, sk: experts,
             sizesHash: dtypeCode(weights.dtype), sourcesHash: dtypeCode(orderDep.dtype),
-            flags: effStride | (predLen << 5) | (startKB << 12))
+            flags: effStride | (read ? 2 : (write ? 1 : 0)) | (predLen << 5) | (startKB << 12))
         let launch = launches.launch(key) {
             Inkling2BytesRows.slcTouchExpertsRankedKernel.prepare(
                 template: [
                     ("FIRST_V4", firstV4), ("N_EXP", nExp), ("NUM_EXPERTS", experts), ("EXP_V4", expV4),
                     ("STEPS_PER_EXP", stepsPerExp), ("STRIDE", effStride), ("PRED_LEN", predLen),
+                    ("WRITE_RANKS", write), ("READ_RANKS", read),
                 ],
                 grid: (tgs * 256, 1, 1), threadGroup: (256, 1, 1),
-                outputShapes: [[tgs * 8]], outputDTypes: [.uint32])
+                outputShapes: [[write ? rankWords : tgs * 8]], outputDTypes: [.uint32])
         }
         return launch([weights, predIds, predLiveRows, orderDep])[0]
     }
@@ -3098,6 +3132,9 @@ public enum Inkling2BytesProjection {
             let lmW = model.lmHead.weight
             if lmW.dtype == .bfloat16, lmW.ndim == 2, lmW.dim(0) >= 32768, lmW.dim(1) % 128 == 0 {
                 _ = coded(lmW, buildTile: false)
+                if CBv2PrewarmAll.enabled, model.invariantPrefillBlockRows == nil {
+                    eval(model.logits(MLXArray.zeros([1, 1, lmW.dim(1)], dtype: lmW.dtype)))
+                }
             }
         }
         Memory.clearCache()
@@ -3136,9 +3173,9 @@ public enum Inkling2BytesProjection {
     }
 
     final class PairedProjectionPlan: @unchecked Sendable {
-        private struct Binding {
+        struct Binding {
             let ids: [UInt]
-            let entry: BankEntry
+            fileprivate let entry: BankEntry
             let tile, escapes, offsets, mask: MLXArray
             let launch, launchWithTouch: MLXFast.MLXFastKernel.Launch
 
@@ -3152,7 +3189,7 @@ public enum Inkling2BytesProjection {
 
         private let spec: Inkling2Kernels.PreparedSegments
         private let planes: Int
-        private let lock = NSLock()
+        private let lock = OSAllocatedUnfairLock()
         private var binding: Binding?
         private var binding4: Binding?
 
@@ -3167,16 +3204,30 @@ public enum Inkling2BytesProjection {
             self.planes = planes
         }
 
-        func isReady(planes: Int, k: Int, rows: Int) -> Bool {
-            guard projectionPairsEnabled, self.planes == planes, spec.k == k else { return false }
-            return lock.withLock { (rows == 4 ? binding4 : binding)?.matches(spec.segments) == true }
+        func zeroPairs() -> MLXArray {
+            MLXArray.zeros([planes, 4, spec.k], dtype: .bfloat16)
         }
 
-        func product(_ pairs: MLXArray, rows: Int, touch: (bytes: Int, orderDep: MLXArray)?) -> MLXArray? {
+        func isReady(planes: Int, k: Int, rows: Int) -> Bool {
+            readyBinding(planes: planes, k: k, rows: rows) != nil
+        }
+
+        func readyBinding(planes: Int, k: Int, rows: Int) -> Binding? {
+            guard projectionPairsEnabled, self.planes == planes, spec.k == k else { return nil }
+            return lock.withLockUnchecked {
+                guard let ready = rows == 4 ? binding4 : binding, ready.matches(spec.segments) else { return nil }
+                return ready
+            }
+        }
+
+        func product(
+            _ pairs: MLXArray, rows: Int, touch: (bytes: Int, orderDep: MLXArray)?,
+            readyBinding: Binding? = nil, liveRows: MLXArray? = nil
+        ) -> MLXArray? {
             guard pairedRows(rows), projectionPairsEnabled, pairs.dtype == .bfloat16, pairs.ndim == 3,
                 pairs.dim(0) == planes, pairs.dim(1) == 4, pairs.dim(2) == spec.k
             else { return nil }
-            let bound: Binding? = lock.withLock {
+            let bound: Binding? = readyBinding ?? lock.withLockUnchecked {
                 if let ready = rows == 4 ? binding4 : binding, ready.matches(spec.segments) { return ready }
                 if rows == 4 { binding4 = nil } else { binding = nil }
                 for i in spec.segments.indices {
@@ -3203,7 +3254,7 @@ public enum Inkling2BytesProjection {
                 return result
             }
             guard let bound else { return nil }
-            let live = Inkling2Kernels.liveRowsScalar()
+            let live = liveRows ?? Inkling2Kernels.liveRowsScalar()
             if let touch, let dep = slcTouch(bound.tile, byteCount: touch.bytes, orderDep: touch.orderDep) {
                 return bound.launchWithTouch([
                     pairs, pairs, pairs, bound.tile, bound.escapes, bound.offsets, bound.mask, live, dep,
@@ -3388,7 +3439,8 @@ public enum Inkling2BytesProjection {
     /// or nil when it would decline (shared by the call and the attention pregate predicate).
     static func oProjPostAttnConvBank(
         rows: Int, k: Int, products: MLXArray, offset: Int, weight: MLXArray,
-        convState: MLXArray, convWeight: MLXArray, hidden: MLXArray, tokens: Int
+        convState: MLXArray, convWeight: MLXArray, hidden: MLXArray, tokens: Int,
+        preResolved: Inkling2BytesRows? = nil
     ) -> Inkling2BytesRows? {
         guard oProjPostAttnActive, active, Inkling2Kernels.narrowOperands,
             products.ndim == 2, products.dtype == .bfloat16,
@@ -3410,6 +3462,7 @@ public enum Inkling2BytesProjection {
         else { return nil }
         let opt = Inkling2Kernels.operandType(x: .bfloat16, weight: .bfloat16, dense: true)
         guard opt == .bfloat16 else { return nil }
+        if let preResolved { return preResolved }
         let oPre = (oProjPreEnabled && segPreEnabled && tileEnabled && n >= 2048 && n % 16 == 0) ? [n] : nil
         return codedBank([weight], preSizes: oPre)
     }
@@ -3445,7 +3498,8 @@ public enum Inkling2BytesProjection {
         pregated: Bool = false,
         prepacked: Bool = false,
         preResolvedBank: Inkling2BytesRows? = nil,
-        slcDep: MLXArray? = nil
+        slcDep: MLXArray? = nil,
+        liveRows: MLXArray? = nil
     ) -> (residual: MLXArray, convState: MLXArray)? {
         guard attended.ndim == 2, attended.dtype == .bfloat16, products.ndim == 2 else { return nil }
         let rows = products.dim(0)
@@ -3510,7 +3564,7 @@ public enum Inkling2BytesProjection {
             var args: [MLXArray] = [
                 attended, products, preTile, bank.escapes, bank.rowOffsets, escMask,
                 convState, convWeight, hidden, tokensParams,
-                Inkling2Kernels.liveRowsScalar(allowSkip: allowLiveRowsSkip),
+                liveRows ?? Inkling2Kernels.liveRowsScalar(allowSkip: allowLiveRowsSkip),
             ]
             if let slcDep { args.append(slcDep) }
             let res = launch(args)
@@ -3552,7 +3606,7 @@ public enum Inkling2BytesProjection {
         let res = launch([
             attended, products, bank.packed, bank.escapes, bank.rowOffsets,
             convState, convWeight, hidden, tokensParams,
-            Inkling2Kernels.liveRowsScalar(allowSkip: allowLiveRowsSkip),
+            liveRows ?? Inkling2Kernels.liveRowsScalar(allowSkip: allowLiveRowsSkip),
         ])
         return (res[0], res[1])
     }

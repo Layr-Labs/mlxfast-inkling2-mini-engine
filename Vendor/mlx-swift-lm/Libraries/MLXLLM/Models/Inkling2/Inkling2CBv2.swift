@@ -108,10 +108,11 @@ enum Inkling2EarlySubmit {
     static let verifyStride = max(0, requestedStride ?? (d74Enabled ? 6 : 4))
     static let prefillStride = max(0, env("DARKBLOOM_INKLING2_LAYER_SUBMIT_PREFILL") ?? verifyStride)
     static let serialStride = max(0, env("DARKBLOOM_INKLING2_LAYER_SUBMIT_SERIAL") ?? 0)
-    /// `DARKBLOOM_INKLING2_LAYER_SUBMIT_LATE=N`: verify stride after the midpoint flush (default `8`;
-    /// `0` keeps the uniform pre-midpoint stride, i.e. the `717fe705` fixed-6 schedule).
+    private static let requestedLateStride = env("DARKBLOOM_INKLING2_LAYER_SUBMIT_LATE")
+    /// `DARKBLOOM_INKLING2_LAYER_SUBMIT_LATE=N`: verify stride after the midpoint flush (default `12`;
+    /// `0` keeps the uniform pre-midpoint stride).
     private static let lateStride: Int? = {
-        guard let v = env("DARKBLOOM_INKLING2_LAYER_SUBMIT_LATE") else { return 12 }
+        guard let v = requestedLateStride else { return 12 }
         return v > 0 ? v : nil
     }()
     static let firstFlush: Int? = {
@@ -129,8 +130,8 @@ enum Inkling2EarlySubmit {
         else if prefill { guard length > 16 else { return nil }; s = prefillStride }
         else if rowExact {
             s = length >= 2 ? verifyStride : serialStride
-            // Only default multi-token verification takes the longer late interval.
-            useLate = length >= 2 && d74Enabled && requestedStride == nil
+            // Only multi-token verification takes the longer late interval.
+            useLate = length >= 2 && d74Enabled && (requestedStride == nil || requestedLateStride != nil)
         } else { return nil }
         return s > 0 ? (prefill ? s : (firstFlush ?? s), s, useLate ? (lateStride ?? s) : s) : nil
     }
@@ -138,6 +139,7 @@ enum Inkling2EarlySubmit {
 
 final class Inkling2EngineStepState: Inkling2StepState {
     var firstVisitProducts: MLXArray?
+    var firstVisitPrefillProducts: MLXArray?
 
     struct PackedConvSlot {
         let conv, postAttention, postMLP: MLXArray
@@ -495,8 +497,9 @@ extension Inkling2Model {
         recurrentState: [CBv2RecurrentStateEvaluation], positionIds: MLXArray?,
         capture: Set<Int> = [], capturesPositions: Bool = false, lastRowOnly: Bool = false
     ) -> (hidden: MLXArray, captured: Inkling2CapturedHidden) {
-        let first = capturesPositions && inputEmbedding == nil ? model.firstVisit(tokens) : nil
-        let embeddings = inputEmbedding ?? first?.hidden ?? model.embed(tokens)
+        let first = inputEmbedding == nil ? model.firstVisit(tokens) : nil
+        let firstPF = (first == nil && inputEmbedding == nil) ? model.firstVisitPrefill(tokens) : nil
+        let embeddings = inputEmbedding ?? first?.hidden ?? firstPF?.hidden ?? model.embed(tokens)
         Inkling2Diagnostics.step(
             self, Inkling2PrefillStep.active ? "prefill" : "forward", embeddings.dim(1))
         let (attending, kvs, paged) = resolveCaches(cache)
@@ -507,6 +510,7 @@ extension Inkling2Model {
             core: pagedAttentionCore, dtype: activationDType,
             capturesPositions: capturesPositions)
         state.firstVisitProducts = first?.products
+        state.firstVisitPrefillProducts = firstPF?.products
         let usePrefillLimits =
             Inkling2PrefillStep.active && embeddings.dim(1) > 16 && Inkling2Diagnostics.section == nil
         let runModel = {
