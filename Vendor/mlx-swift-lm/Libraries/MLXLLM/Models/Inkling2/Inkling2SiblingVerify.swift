@@ -44,7 +44,7 @@ public enum Inkling2SiblingVerify {
     public static let p1ForkMode: Int = {
         guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_P1_FORK"],
               let v = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines)), (0 ... 3).contains(v)
-        else { return 0 }
+        else { return 1 }
         return v
     }()
 
