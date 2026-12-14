@@ -218,6 +218,13 @@ public final class Inkling2TextModel: Module {
                 (ref.view(dtype: .uint16) .== sample.hidden.view(dtype: .uint16)).all().item(Bool.self),
                 (y.view(dtype: .uint16) .== sample.products.view(dtype: .uint16)).all().item(Bool.self)
             else { return }
+            if CBv2PrewarmAll.inkling2ExtraEnabled, Inkling2BytesProjection.slcTouchQkvMB > 0,
+                let touched = plan.product(pairs, rows: rows, touch: (
+                    bytes: Inkling2BytesProjection.slcTouchQkvMB * 1024 * 1024,
+                    orderDep: ref.reshaped(rows, h)))
+            {
+                eval(touched)
+            }
         }
         _prepared.firstVisit = table
     }

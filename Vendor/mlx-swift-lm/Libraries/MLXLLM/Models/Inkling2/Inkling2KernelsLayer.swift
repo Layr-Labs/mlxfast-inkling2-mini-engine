@@ -4789,11 +4789,19 @@ extension Inkling2Kernels {
             } else {
                 moeTouchW = prep.gateUp.weight
             }
-            func touch(_ dep: MLXArray, _ startKB: Int, _ spanKB: Int) -> MLXArray? {
+            func touch(_ dep: MLXArray, _ startKB: Int, _ spanKB: Int, publishRank: Bool = false) -> MLXArray? {
                 guard let prediction else { return nil }
                 return Inkling2BytesProjection.slcTouchExpertsRanked(
                     moeTouchW, experts: prep.gateUp.experts, predIds: prediction.ids,
-                    predLiveRows: prediction.liveRows, orderDep: dep, startKB: startKB, spanKB: spanKB)
+                    predLiveRows: prediction.liveRows, orderDep: dep, startKB: startKB, spanKB: spanKB,
+                    publishRank: publishRank)
+            }
+            func touchFromRanked(_ ranked: MLXArray, _ startKB: Int, _ spanKB: Int, orderDep: MLXArray? = nil)
+                -> MLXArray?
+            {
+                Inkling2BytesProjection.slcTouchExpertsFromRanked(
+                    moeTouchW, experts: prep.gateUp.experts, rankedOut: ranked,
+                    startKB: startKB, spanKB: spanKB, orderDep: orderDep)
             }
             let waves = (b == 1 && ((rows == 3 && canPackPlan) || rows == 4) && mlpGate != nil && msg != nil
                 && prep.gateUp.format == .nvfp4 && moeTouchW.nbytes == 128 * 2304 * 1152)
@@ -4802,7 +4810,8 @@ extension Inkling2Kernels {
             if let mlpGate, let msg {
                 // Depends aliases the original input. The next kernel binds only
                 // that buffer. The touch and the mix both read the residual.
-                let early = waves > 1 ? touch(residual, 0, 768) : nil
+                let reuseRank = Inkling2BytesProjection.slcRankReuseEnabled
+                let early = waves > 1 ? touch(residual, 0, 768, publishRank: reuseRank) : nil
                 let mixInput = early.map { depends(input: residual, dependencies: [$0]) } ?? residual
                 let postDown = rowMixDown(
                     partial: mixInput, convolved: nil, blocks: mlpBlocks, queries: prep.mlpQueryFP32, norms: prep.mlpNorms,
@@ -4813,12 +4822,19 @@ extension Inkling2Kernels {
                     gates: true, messages: msg, msg0: 3, eps: mlpEps, dtype: dtype, rows: rows, hidden: h,
                     epsParams: prep.mlpEpsParams, launchCache: lc)
                 let hg = postDown?[0] ?? post[1]
-                let middle = waves == 3 ? touch(hg, 768, 384) : nil
+                let middle: MLXArray?
+                if waves == 3, reuseRank, let early {
+                    middle = touchFromRanked(early, 768, 384, orderDep: hg)
+                } else {
+                    middle = waves == 3 ? touch(hg, 768, 384) : nil
+                }
                 let gateInput = middle.map { depends(input: hg, dependencies: [$0]) } ?? hg
                 // The last span retains the existing direct dependency into gate/up.
                 // Its predecessor has already crossed a mix or gate buffer barrier.
                 if let early {
-                    moeSlcDep = touch(middle ?? early, middle == nil ? 768 : 1152, 768)
+                    let startKB = middle == nil ? 768 : 1152
+                    moeSlcDep = reuseRank ? touchFromRanked(early, startKB, 768, orderDep: middle)
+                        : touch(middle ?? early, startKB, 768)
                 }
                 if rows >= 2, let fr = messageGatesFlatScaleAndRouter(
                     mlpGate, pre: postDown == nil ? post[0] : nil, down: postDown?[1],

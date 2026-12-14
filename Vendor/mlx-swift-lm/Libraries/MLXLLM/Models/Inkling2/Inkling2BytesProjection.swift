@@ -2,6 +2,7 @@
 import Cmlx
 import Foundation
 import MLX
+import MLXLMCommon
 
 /// A BF16 `[N, K]` matrix stored in 75 % of the bytes as interleaved 48-byte superblocks
 /// (32 weights = 3 consecutive `uint4`s: pre-swizzled sign|mantissa bytes + pre-swizzled
@@ -1768,6 +1769,9 @@ if (tid < 32u) {
 threadgroup_barrier(mem_flags::mem_threadgroup);
 uint acc0 = 0u, acc1 = 0u, acc2 = 0u, acc3 = 0u;
 const uint count = tg_uniq[32];
+if (PUBLISH_RANK && threadgroup_position_in_grid.x == 0u && tid < 33u) {
+    out[RANK_OFF + tid] = (tid < count || tid == 32u) ? tg_uniq[tid] : 0u;
+}
 for (uint e = 0u; e < count; e++) {
     const device uint4* src = base + size_t(tg_uniq[e]) * size_t(EXP_V4);
     uint i = gid;
@@ -1791,6 +1795,54 @@ if (thread_index_in_simdgroup == 0u) {
     out[threadgroup_position_in_grid.x * 8u + simdgroup_index_in_threadgroup] = acc;
 }
 """,
+        ensureRowContiguous: false)
+
+    private static let slcTouchExpertsFromRankedSource = """
+const device uint4* base = (const device uint4*)weights + FIRST_V4;
+const uint gid = thread_position_in_grid.x;
+const uint stride = threads_per_grid.x;
+const uint s2 = stride * 2u, s3 = stride * 3u, s4 = stride * 4u;
+uint acc0 = 0u, acc1 = 0u, acc2 = 0u, acc3 = 0u;
+const uint count = min(rankedOut[RANK_OFF + 32u], uint(N_EXP));
+for (uint e = 0u; e < count; e++) {
+    const uint eid = rankedOut[RANK_OFF + e];
+    if (eid >= uint(NUM_EXPERTS)) continue;
+    const device uint4* src = base + size_t(eid) * size_t(EXP_V4);
+    uint i = gid;
+    for (; i + s3 < uint(STEPS_PER_EXP); i += s4) {
+        const uint4 v0 = src[i * uint(STRIDE)];
+        const uint4 v1 = src[(i + stride) * uint(STRIDE)];
+        const uint4 v2 = src[(i + s2) * uint(STRIDE)];
+        const uint4 v3 = src[(i + s3) * uint(STRIDE)];
+        acc0 ^= v0.x ^ v0.y ^ v0.z ^ v0.w;
+        acc1 ^= v1.x ^ v1.y ^ v1.z ^ v1.w;
+        acc2 ^= v2.x ^ v2.y ^ v2.z ^ v2.w;
+        acc3 ^= v3.x ^ v3.y ^ v3.z ^ v3.w;
+    }
+    for (; i < uint(STEPS_PER_EXP); i += stride) {
+        const uint4 v = src[i * uint(STRIDE)];
+        acc0 ^= v.x ^ v.y ^ v.z ^ v.w;
+    }
+}
+const uint acc = simd_xor((acc0 ^ acc1) ^ (acc2 ^ acc3));
+if (thread_index_in_simdgroup == 0u) {
+    out[threadgroup_position_in_grid.x * 8u + simdgroup_index_in_threadgroup] = acc;
+}
+"""
+
+    fileprivate static let slcTouchExpertsFromRankedKernel = MLXFast.metalKernel(
+        name: "inkling2_bytes_slc_touch_experts_from_ranked",
+        inputNames: ["weights", "rankedOut"],
+        outputNames: ["out"],
+        source: slcTouchExpertsFromRankedSource,
+        ensureRowContiguous: false)
+
+    // Keep the three-wave schedule's mix and middle-wave buffers bound for Metal ordering.
+    fileprivate static let slcTouchExpertsFromRankedOrderedKernel = MLXFast.metalKernel(
+        name: "inkling2_bytes_slc_touch_experts_from_ranked_ordered",
+        inputNames: ["weights", "rankedOut", "orderDep"],
+        outputNames: ["out"],
+        source: "(void)orderDep;\n" + slcTouchExpertsFromRankedSource,
         ensureRowContiguous: false)
 
     /// Fused `outputGate` + coded BF16 `oProj` for `1 ... 8` rows (`NR = 2, PF = 2`, 144 TGs for N=2304;
@@ -2962,43 +3014,86 @@ public enum Inkling2BytesProjection {
         return n
     }()
 
-    /// Issues `slcTouchExpertsRankedKernel` (`1024 KB`/expert, `STRIDE=8`, `TGS=8`, live-row
-    /// support-ranked top-`slcMoeExp` experts) concurrently with the MLP router/mix stage (0-ULP).
+    static let slcRankReuseEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SLC_RANK_REUSE"] != "0"
+    private static let slcRankWords = 33
+
+    private struct ExpertTouchSlice {
+        static let stride = 8
+        let expV4: Int
+        let firstV4: Int
+        let stepsPerExp: Int
+        let tgs: Int
+
+        init?(bytes: Int, experts: Int, startKB: Int, spanKB: Int) {
+            guard experts > 0, bytes % (experts * 16) == 0 else { return nil }
+            expV4 = bytes / experts / 16
+            firstV4 = startKB * 64
+            guard firstV4 >= 0, firstV4 < expV4 else { return nil }
+            let touchV4 = min(expV4 - firstV4, spanKB * 64)
+            stepsPerExp = touchV4 / Self.stride
+            guard stepsPerExp > 0 else { return nil }
+            // One unrolled group of four strided loads per worker.
+            tgs = max(1, min(8, stepsPerExp / 1024))
+        }
+    }
+
+    /// Touches the support-ranked experts and optionally appends their IDs and count.
     static func slcTouchExpertsRanked(
         _ weights: MLXArray, experts: Int, predIds: MLXArray, predLiveRows: MLXArray,
-        orderDep: MLXArray, startKB: Int = 0, spanKB: Int = 1024
+        orderDep: MLXArray, startKB: Int = 0, spanKB: Int = 1024, publishRank: Bool = false
     ) -> MLXArray? {
-        let reqExp = slcMoeExp
         let predLen = predIds.size
-        guard reqExp > 0, experts > 0, predIds.dtype == .uint32, predLiveRows.dtype == .int32,
-            predLen > 0, predLen <= 32, predLen % 8 == 0
+        guard slcMoeExp > 0, predIds.dtype == .uint32, predLiveRows.dtype == .int32,
+            predLen > 0, predLen <= 32, predLen % 8 == 0,
+            let slice = ExpertTouchSlice(bytes: weights.nbytes, experts: experts, startKB: startKB, spanKB: spanKB)
         else { return nil }
-        let nExp = min(reqExp, predLen)
-        let bytesPerExpert = weights.nbytes / experts
-        guard bytesPerExpert >= 16, weights.nbytes % (experts * 16) == 0 else { return nil }
-        let expV4 = bytesPerExpert / 16
-        let firstV4 = startKB * 64
-        guard firstV4 >= 0, firstV4 < expV4 else { return nil }
-        let touchV4 = min(expV4 - firstV4, spanKB * 64)
-        let effStride = 8
-        let stepsPerExp = touchV4 / effStride
-        guard stepsPerExp > 0 else { return nil }
-        // One unrolled group of four strided loads per worker.
-        let tgs = max(1, min(8, stepsPerExp / 1024))
+        let nExp = min(slcMoeExp, predLen)
+        let rankOffset = slice.tgs * 8
         let key = LaunchKey(
-            kind: 22, k: stepsPerExp, rows: tgs, total: expV4, base: nExp, sk: experts,
-            sizesHash: dtypeCode(weights.dtype), sourcesHash: dtypeCode(orderDep.dtype),
-            flags: effStride | (predLen << 5) | (startKB << 12))
+            kind: publishRank ? 23 : 22, k: slice.stepsPerExp, rows: slice.tgs, total: slice.expV4,
+            base: nExp, sk: experts, sizesHash: dtypeCode(weights.dtype), sourcesHash: dtypeCode(orderDep.dtype),
+            flags: (predLen << 5) | (startKB << 12))
         let launch = launches.launch(key) {
             Inkling2BytesRows.slcTouchExpertsRankedKernel.prepare(
                 template: [
-                    ("FIRST_V4", firstV4), ("N_EXP", nExp), ("NUM_EXPERTS", experts), ("EXP_V4", expV4),
-                    ("STEPS_PER_EXP", stepsPerExp), ("STRIDE", effStride), ("PRED_LEN", predLen),
+                    ("FIRST_V4", slice.firstV4), ("N_EXP", nExp), ("NUM_EXPERTS", experts), ("EXP_V4", slice.expV4),
+                    ("STEPS_PER_EXP", slice.stepsPerExp), ("STRIDE", ExpertTouchSlice.stride), ("PRED_LEN", predLen),
+                    ("PUBLISH_RANK", publishRank), ("RANK_OFF", rankOffset),
                 ],
-                grid: (tgs * 256, 1, 1), threadGroup: (256, 1, 1),
-                outputShapes: [[tgs * 8]], outputDTypes: [.uint32])
+                grid: (slice.tgs * 256, 1, 1), threadGroup: (256, 1, 1),
+                outputShapes: [[rankOffset + (publishRank ? slcRankWords : 0)]], outputDTypes: [.uint32])
         }
         return launch([weights, predIds, predLiveRows, orderDep])[0]
+    }
+
+    static func slcTouchExpertsFromRanked(
+        _ weights: MLXArray, experts: Int, rankedOut: MLXArray,
+        startKB: Int, spanKB: Int, orderDep: MLXArray? = nil
+    ) -> MLXArray? {
+        let rankOffset = rankedOut.size - slcRankWords
+        guard slcMoeExp > 0, rankedOut.dtype == .uint32, rankedOut.ndim == 1,
+            (8 ... 64).contains(rankOffset), rankOffset % 8 == 0,
+            let slice = ExpertTouchSlice(bytes: weights.nbytes, experts: experts, startKB: startKB, spanKB: spanKB)
+        else { return nil }
+        let key = LaunchKey(
+            kind: 24, k: slice.stepsPerExp, rows: slice.tgs, total: slice.expV4, base: slcMoeExp, sk: experts,
+            sizesHash: dtypeCode(weights.dtype), sourcesHash: orderDep.map { dtypeCode($0.dtype) } ?? -1,
+            flags: rankOffset | (startKB << 7))
+        let launch = launches.launch(key) {
+            let kernel = orderDep == nil ? Inkling2BytesRows.slcTouchExpertsFromRankedKernel
+                : Inkling2BytesRows.slcTouchExpertsFromRankedOrderedKernel
+            return kernel.prepare(
+                template: [
+                    ("FIRST_V4", slice.firstV4), ("N_EXP", slcMoeExp), ("NUM_EXPERTS", experts),
+                    ("EXP_V4", slice.expV4), ("STEPS_PER_EXP", slice.stepsPerExp),
+                    ("STRIDE", ExpertTouchSlice.stride), ("RANK_OFF", rankOffset),
+                ],
+                grid: (slice.tgs * 256, 1, 1), threadGroup: (256, 1, 1),
+                outputShapes: [[slice.tgs * 8]], outputDTypes: [.uint32])
+        }
+        if let orderDep { return launch([weights, rankedOut, orderDep])[0] }
+        return launch([weights, rankedOut])[0]
     }
 
     /// Pre-encodes all BF16 attention input/output projections (and router/gate banks) of `model`
@@ -3098,6 +3193,9 @@ public enum Inkling2BytesProjection {
             let lmW = model.lmHead.weight
             if lmW.dtype == .bfloat16, lmW.ndim == 2, lmW.dim(0) >= 32768, lmW.dim(1) % 128 == 0 {
                 _ = coded(lmW, buildTile: false)
+                if CBv2PrewarmAll.inkling2ExtraEnabled, model.invariantPrefillBlockRows == nil {
+                    eval(model.logits(MLXArray.zeros([1, 1, lmW.dim(1)], dtype: lmW.dtype)))
+                }
             }
         }
         Memory.clearCache()

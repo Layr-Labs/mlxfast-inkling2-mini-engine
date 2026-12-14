@@ -195,6 +195,7 @@ extension Inkling2DSparkDrafter {
         model.prepareSeedTable(target.dsparkEmbeddingParameters)
         model.prepareShortlistTouch(head: drafter.head)
         if CBv2PrewarmAll.enabled { model.prewarmShortlistTouch() }
+        drafter.prewarmPostVerify()
         return drafter
     }
 }

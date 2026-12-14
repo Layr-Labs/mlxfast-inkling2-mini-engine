@@ -1535,8 +1535,18 @@ extension EngineLoopV2 {
         let supportsSibling = mtp.drafter is any CBv2MTPSiblingFlagProvider
         for depth in depthsToWarm {
             let width = depth + 1
-            guard let seqState = try? backend.makeSequenceState(
-                layerKinds: layerKinds, promptLength: width, maxLength: width * 2 + 16)
+            let warmExtra = CBv2PrewarmAll.inkling2ExtraEnabled && (depth == 2 || depth == 3)
+                && supportsSibling && mtp.drafter is any CBv2MTPVerificationRowLimitProvider
+            // A single partition of prior KV is enough to select the multi-partition verify PSO.
+            let history = 128
+            let canStageHistory = (backend as? PagedKVBackend).map { paged in
+                !paged.pool.usesStepOwnedAttention && paged.pool.config.maxPrefillChunk >= history
+                    && layerKinds.allSatisfy { $0.headDim == $0.valueHeadDim }
+            } ?? false
+            let historyState = warmExtra && canStageHistory ? try? backend.makeSequenceState(
+                layerKinds: layerKinds, promptLength: history, maxLength: history + width + 16) : nil
+            guard let seqState = historyState ?? (try? backend.makeSequenceState(
+                layerKinds: layerKinds, promptLength: width, maxLength: width * 2 + 16))
             else { continue }
             let storageRows = seqState.compactMap { $0 }
             guard let recState = try? CBv2RecurrentRequestState(spec: recSpec) else {
@@ -1550,12 +1560,28 @@ extension EngineLoopV2 {
                 c.mtpBatchesRectangularAttention = mtp.drafter.prefersBatchedRectangularAttention
             }
             let tokens = MLXArray((0 ..< width).map { Int32($0 + 1) }, [1, width])
-            let rowLimit: MLXArray? =
+            let fullRowLimit: MLXArray? =
                 (depth == 2 || depth == 3 || depth == 4) ? Self.mtpLookupRowLimit : nil
             let sibZero = MLXArray([Int32(0)])
-            // Two passes warm both router workspace slots (1 then 0), both empty and non-empty
-            // KV paged-attention paths, and both non-sibling and sibling-flag W=3/W=4 kernels.
-            for pass in 0 ..< 2 {
+            let hasSibling = (depth == 2 || depth == 3) && supportsSibling
+            // Keep the first two passes for both router slots and empty/short KV.
+            var variants = [(sibling: false, limited: true), (sibling: hasSibling, limited: true)]
+            if warmExtra { variants += [(false, false), (true, false)] }
+            let longHistoryStart = variants.count
+            if historyState != nil { variants += [(false, true), (true, true), (false, false), (true, false)] }
+            for (pass, variant) in variants.enumerated() {
+                if pass == longHistoryStart {
+                    // Seed disposable pages with shared zero K/V inputs; no prompt-sized model forward.
+                    var zeros: [PagedKVGroupKey: MLXArray] = [:]
+                    for case let row as PagedSequenceKV in storageRows {
+                        let key = row.groupKey
+                        let count = history - row.absoluteOffset
+                        guard count > 0 else { continue }
+                        let kv = zeros[key] ?? MLXArray.zeros([key.kvHeads, count, key.headDim], dtype: key.dtype)
+                        zeros[key] = kv
+                        row.write(keys: kv, values: kv)
+                    }
+                }
                 guard let ev = try? recState.bind() else { break }
                 let savedOffsets = storageRows.map(\.absoluteOffset)
                 for row in storageRows { row.beginSpeculativeWrite() }
@@ -1569,8 +1595,8 @@ extension EngineLoopV2 {
                         greedy: Array(repeating: true, count: width),
                         temperature: nil, noise: nil)
                 }()
-                let siblingFlag: MLXArray? =
-                    (pass == 1 && (depth == 2 || depth == 3) && supportsSibling) ? sibZero : nil
+                let siblingFlag: MLXArray? = variant.sibling ? sibZero : nil
+                let rowLimit = variant.limited ? fullRowLimit : nil
                 let output = CBv2MTPSiblingVerifyFlag.$current.withValue(siblingFlag.map { .init($0) }) {
                     CBv2MTPVerificationRowLimit.$current.withValue(rowLimit.map { .init($0) }) {
                         CBv2CertifiedTokenRequest.$current.withValue(certified) {

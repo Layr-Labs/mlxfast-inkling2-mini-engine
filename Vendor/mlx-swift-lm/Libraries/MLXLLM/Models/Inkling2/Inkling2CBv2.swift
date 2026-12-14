@@ -105,13 +105,13 @@ enum Inkling2EarlySubmit {
     private static let d74Enabled =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_D7_4"] != "0"
     private static let requestedStride = env("DARKBLOOM_INKLING2_LAYER_SUBMIT")
-    static let verifyStride = max(0, requestedStride ?? (d74Enabled ? 6 : 4))
-    static let prefillStride = max(0, env("DARKBLOOM_INKLING2_LAYER_SUBMIT_PREFILL") ?? verifyStride)
+    static let verifyStride = max(0, requestedStride ?? (d74Enabled ? 2 : 4))
+    static let prefillStride = max(0, env("DARKBLOOM_INKLING2_LAYER_SUBMIT_PREFILL") ?? 6)
     static let serialStride = max(0, env("DARKBLOOM_INKLING2_LAYER_SUBMIT_SERIAL") ?? 0)
-    /// `DARKBLOOM_INKLING2_LAYER_SUBMIT_LATE=N`: verify stride after the midpoint flush (default `8`;
-    /// `0` keeps the uniform pre-midpoint stride, i.e. the `717fe705` fixed-6 schedule).
+    private static let requestedLateStride = env("DARKBLOOM_INKLING2_LAYER_SUBMIT_LATE")
+    /// Verify stride after the midpoint flush. An explicit value works with a verify stride override.
     private static let lateStride: Int? = {
-        guard let v = env("DARKBLOOM_INKLING2_LAYER_SUBMIT_LATE") else { return 12 }
+        guard let v = requestedLateStride else { return 12 }
         return v > 0 ? v : nil
     }()
     static let firstFlush: Int? = {
@@ -129,8 +129,7 @@ enum Inkling2EarlySubmit {
         else if prefill { guard length > 16 else { return nil }; s = prefillStride }
         else if rowExact {
             s = length >= 2 ? verifyStride : serialStride
-            // Only default multi-token verification takes the longer late interval.
-            useLate = length >= 2 && d74Enabled && requestedStride == nil
+            useLate = length >= 2 && d74Enabled && (requestedStride == nil || requestedLateStride != nil)
         } else { return nil }
         return s > 0 ? (prefill ? s : (firstFlush ?? s), s, useLate ? (lateStride ?? s) : s) : nil
     }
